@@ -694,6 +694,8 @@ impl BoxStyle {
     pub const FLAG_CLIPPED_SR_ONLY: u8 = 1 << 0;
     const CLEAR_SHIFT: u8 = 1;
     const CLEAR_MASK: u8 = 0b11 << Self::CLEAR_SHIFT;
+    /// Set when a non-`none` CSS `transform` is specified (creates a stacking context).
+    pub const FLAG_HAS_TRANSFORM: u8 = 1 << 3;
 
     #[inline]
     pub const fn is_clipped_sr_only(&self) -> bool {
@@ -706,6 +708,20 @@ impl BoxStyle {
             self.extra_flags |= Self::FLAG_CLIPPED_SR_ONLY;
         } else {
             self.extra_flags &= !Self::FLAG_CLIPPED_SR_ONLY;
+        }
+    }
+
+    #[inline]
+    pub const fn has_transform(&self) -> bool {
+        (self.extra_flags & Self::FLAG_HAS_TRANSFORM) != 0
+    }
+
+    #[inline]
+    pub fn set_has_transform(&mut self, has: bool) {
+        if has {
+            self.extra_flags |= Self::FLAG_HAS_TRANSFORM;
+        } else {
+            self.extra_flags &= !Self::FLAG_HAS_TRANSFORM;
         }
     }
 

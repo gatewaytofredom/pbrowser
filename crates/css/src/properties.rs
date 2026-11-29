@@ -91,6 +91,9 @@ pub enum FontWeightSpec {
 pub enum TransformSpec {
     None,
     Translate(LengthSpec, LengthSpec),
+    /// Non-translation transform (e.g. `rotate(...)`, `scale(...)`, `matrix(...)`) that still
+    /// establishes a CSS stacking context.
+    Other,
 }
 
 /// Unresolved bound inside a CSS Grid `minmax(min, max)` track expression.
@@ -1055,6 +1058,20 @@ pub fn parse_length(val: &str, allow_auto: bool, allow_none: bool) -> Option<Len
             break;
         }
     }
+    // Optional scientific notation exponent (e.g. `3.40282e+38px`), without consuming `em`/`ex`.
+    if split > 0 && split < bytes.len() && (bytes[split] == b'e' || bytes[split] == b'E') {
+        let mut exp_end = split + 1;
+        if exp_end < bytes.len() && (bytes[exp_end] == b'+' || bytes[exp_end] == b'-') {
+            exp_end += 1;
+        }
+        let digit_start = exp_end;
+        while exp_end < bytes.len() && bytes[exp_end].is_ascii_digit() {
+            exp_end += 1;
+        }
+        if exp_end > digit_start {
+            split = exp_end;
+        }
+    }
     if split == 0 {
         return None;
     }
@@ -1865,6 +1882,7 @@ pub fn parse_transform(val: &str) -> Option<TransformSpec> {
 
     let mut tx: Option<LengthSpec> = None;
     let mut ty: Option<LengthSpec> = None;
+    let mut has_other = false;
 
     for tok in split_css_tokens(s) {
         let Some(open) = tok.find('(') else {
@@ -1916,6 +1934,13 @@ pub fn parse_transform(val: &str) -> Option<TransformSpec> {
                     ty = Some(y);
                 }
             }
+            "rotate" | "rotatex" | "rotatey" | "rotatez" | "rotate3d" | "scale" | "scalex"
+            | "scaley" | "scalez" | "scale3d" | "skew" | "skewx" | "skewy" | "matrix"
+            | "matrix3d" | "perspective"
+                if !inner.is_empty() =>
+            {
+                has_other = true;
+            }
             _ => {}
         }
     }
@@ -1925,6 +1950,8 @@ pub fn parse_transform(val: &str) -> Option<TransformSpec> {
             tx.unwrap_or(LengthSpec::Px(0.0)),
             ty.unwrap_or(LengthSpec::Px(0.0)),
         ))
+    } else if has_other {
+        Some(TransformSpec::Other)
     } else {
         None
     }

@@ -111,6 +111,30 @@ mod tests {
         // Rust Book `.light` theme callout colors
         assert_eq!(parse_color("hsl(197, 37%, 96%)"), Some(Color::rgb(241, 246, 249)));
         assert_eq!(parse_color("hsl(197, 37%, 91%)"), Some(Color::rgb(224, 236, 241)));
+        // CSS Color 4 hsl() edge cases: turn/rad/scientific notation/none
+        assert_eq!(parse_color("hsl(600deg, 75%, 50%)"), Some(Color::rgb(32, 32, 223)));
+        assert_eq!(parse_color("hsl(2.6666666666turn, 75%, 50%)"), Some(Color::rgb(32, 32, 223)));
+        assert_eq!(parse_color("hsl(1.2e2, 75%, 50%, 0.6)"), Some(Color::rgba(32, 223, 32, 153)));
+        assert_eq!(parse_color("hsl(none none none / none)"), Some(Color::rgba(0, 0, 0, 0)));
+        assert_eq!(parse_color("hsl(none 100% 50%)"), Some(Color::rgb(255, 0, 0)));
+        assert_eq!(parse_color("hsl(120 none 50%)"), Some(Color::rgb(128, 128, 128)));
+        assert_eq!(parse_color("hsl(120 80% none)"), Some(Color::rgb(0, 0, 0)));
+        assert_eq!(parse_color("hsl(120 100% 50% / none)"), Some(Color::rgba(0, 255, 0, 0)));
+        assert_eq!(parse_color("hsl(none, 100%, 50%)"), None);
+        // Scientific notation lengths (border-radius normalization)
+        assert_eq!(
+            properties::parse_length("3.40282e+38px", false, false),
+            Some(properties::LengthSpec::Px(3.40282e+38))
+        );
+        assert_eq!(
+            properties::parse_length("10em", false, false),
+            Some(properties::LengthSpec::Em(10.0))
+        );
+        // Non-translate transform functions parse as TransformSpec::Other
+        assert_eq!(
+            properties::parse_transform("rotate(0deg)"),
+            Some(properties::TransformSpec::Other)
+        );
     }
 
     #[test]

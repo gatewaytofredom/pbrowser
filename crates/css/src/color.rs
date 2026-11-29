@@ -121,8 +121,11 @@ fn parse_hex_color(hex: &str) -> Option<Color> {
     }
 }
 
-fn parse_channel(tok: &str) -> Option<u8> {
+fn parse_channel(tok: &str, allow_none: bool) -> Option<u8> {
     let t = tok.trim();
+    if allow_none && t == "none" {
+        return Some(0);
+    }
     if let Some(pct) = t.strip_suffix('%') {
         let v: f32 = pct.trim().parse().ok()?;
         Some((v.clamp(0.0, 100.0) * 2.55).round() as u8)
@@ -132,8 +135,11 @@ fn parse_channel(tok: &str) -> Option<u8> {
     }
 }
 
-fn parse_alpha(tok: &str) -> Option<u8> {
+fn parse_alpha(tok: &str, allow_none: bool) -> Option<u8> {
     let t = tok.trim();
+    if allow_none && t == "none" {
+        return Some(0);
+    }
     if let Some(pct) = t.strip_suffix('%') {
         let v: f32 = pct.trim().parse().ok()?;
         Some((v.clamp(0.0, 100.0) * 2.55).round() as u8)
@@ -143,9 +149,9 @@ fn parse_alpha(tok: &str) -> Option<u8> {
     }
 }
 
-fn parse_rgb_func(inner: &str) -> Option<Color> {
-    // Support both `r, g, b[, a]` and CSS4 `r g b [/ a]`
-    let parts: Vec<&str> = if inner.contains(',') {
+fn split_color_func_args(inner: &str) -> Option<(Vec<&str>, bool)> {
+    let is_comma = inner.contains(',');
+    let parts: Vec<&str> = if is_comma {
         inner.split(',').map(str::trim).filter(|s| !s.is_empty()).collect()
     } else {
         inner
@@ -156,19 +162,31 @@ fn parse_rgb_func(inner: &str) -> Option<Color> {
     if parts.len() < 3 || parts.len() > 4 {
         return None;
     }
-    let r = parse_channel(parts[0])?;
-    let g = parse_channel(parts[1])?;
-    let b = parse_channel(parts[2])?;
+    if !is_comma && parts.len() == 4 && !inner.contains('/') {
+        return None;
+    }
+    Some((parts, !is_comma))
+}
+
+fn parse_rgb_func(inner: &str) -> Option<Color> {
+    // Support both `r, g, b[, a]` and CSS4 `r g b [/ a]`
+    let (parts, allow_none) = split_color_func_args(inner)?;
+    let r = parse_channel(parts[0], allow_none)?;
+    let g = parse_channel(parts[1], allow_none)?;
+    let b = parse_channel(parts[2], allow_none)?;
     let a = if parts.len() == 4 {
-        parse_alpha(parts[3])?
+        parse_alpha(parts[3], allow_none)?
     } else {
         255
     };
     Some(Color::rgba(r, g, b, a))
 }
 
-fn parse_hue_degrees(tok: &str) -> Option<f32> {
+fn parse_hue_degrees(tok: &str, allow_none: bool) -> Option<f32> {
     let t = tok.trim();
+    if allow_none && t == "none" {
+        return Some(0.0);
+    }
     let deg = if let Some(v) = t.strip_suffix("deg") {
         v.trim().parse::<f32>().ok()?
     } else if let Some(v) = t.strip_suffix("turn") {
@@ -186,8 +204,11 @@ fn parse_hue_degrees(tok: &str) -> Option<f32> {
     Some(deg.rem_euclid(360.0))
 }
 
-fn parse_percent_unit(tok: &str) -> Option<f32> {
+fn parse_percent_unit(tok: &str, allow_none: bool) -> Option<f32> {
     let t = tok.trim();
+    if allow_none && t == "none" {
+        return Some(0.0);
+    }
     let raw = t.strip_suffix('%').unwrap_or(t).trim();
     let v: f32 = raw.parse().ok()?;
     if !v.is_finite() {
@@ -198,22 +219,12 @@ fn parse_percent_unit(tok: &str) -> Option<f32> {
 
 fn parse_hsl_func(inner: &str) -> Option<Color> {
     // Support both legacy `h, s%, l%[, a]` and CSS Color 4 `h s% l% [/ a]`
-    let parts: Vec<&str> = if inner.contains(',') {
-        inner.split(',').map(str::trim).filter(|s| !s.is_empty()).collect()
-    } else {
-        inner
-            .split(|c: char| c.is_ascii_whitespace() || c == '/')
-            .filter(|s| !s.is_empty())
-            .collect()
-    };
-    if parts.len() < 3 || parts.len() > 4 {
-        return None;
-    }
-    let h = parse_hue_degrees(parts[0])?;
-    let s = parse_percent_unit(parts[1])?;
-    let l = parse_percent_unit(parts[2])?;
+    let (parts, allow_none) = split_color_func_args(inner)?;
+    let h = parse_hue_degrees(parts[0], allow_none)?;
+    let s = parse_percent_unit(parts[1], allow_none)?;
+    let l = parse_percent_unit(parts[2], allow_none)?;
     let a = if parts.len() == 4 {
-        parse_alpha(parts[3])?
+        parse_alpha(parts[3], allow_none)?
     } else {
         255
     };

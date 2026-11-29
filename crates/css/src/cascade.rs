@@ -2424,13 +2424,23 @@ fn resolve_node_style(
                 has_mask_image = masked;
             }
             &PropertyValue::Transform(spec) => {
-                transform = match spec {
-                    TransformSpec::None => None,
-                    TransformSpec::Translate(x, y) => Some(Transform2D {
-                        translate_x: x.to_compact(em, root_font_size, vp),
-                        translate_y: y.to_compact(em, root_font_size, vp),
-                    }),
-                };
+                match spec {
+                    TransformSpec::None => {
+                        transform = None;
+                        bx.set_has_transform(false);
+                    }
+                    TransformSpec::Translate(x, y) => {
+                        transform = Some(Transform2D {
+                            translate_x: x.to_compact(em, root_font_size, vp),
+                            translate_y: y.to_compact(em, root_font_size, vp),
+                        });
+                        bx.set_has_transform(true);
+                    }
+                    TransformSpec::Other => {
+                        transform = None;
+                        bx.set_has_transform(true);
+                    }
+                }
             }
             PropertyValue::GridTemplateColumns(specs) => {
                 grid.get_or_insert_with(GridStyle::default).template_columns = specs
