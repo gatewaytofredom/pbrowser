@@ -1,0 +1,1341 @@
+//! `pjs::HostEnv` implementation over `DomArena` using zero-wrapper `HostHandle`s.
+
+use std::collections::HashMap;
+
+use core_arena::{DomArena, NodeId, NodeKind};
+use pjs::{AtomId, HostContext, HostEnv, HostHandle, JsError, Value};
+
+use crate::handles::{
+    CUSTOM_ELEMENTS_HANDLE, DOCUMENT_HANDLE, HISTORY_HANDLE, HandleKind, LOCAL_STORAGE_HANDLE,
+    LOCATION_HANDLE, NAVIGATOR_HANDLE, NodeTable, WINDOW_HANDLE,
+};
+use crate::helpers::{
+    LocationState, camel_to_kebab, collect_text_content, eval_match_media, find_element_by_id,
+    find_first_tag, get_inline_style_prop, serialize_inner_html, serialize_outer_html,
+    set_inline_style_prop,
+};
+
+#[derive(Clone, Debug)]
+pub struct EventListenerEntry {
+    pub target: HostHandle,
+    pub event_type: String,
+    pub callback: Value,
+}
+
+#[derive(Clone, Debug)]
+pub struct EventData {
+    pub event_type: String,
+    pub target: HostHandle,
+    pub current_target: HostHandle,
+    pub key: String,
+    pub key_code: u32,
+    pub default_prevented: bool,
+    pub propagation_stopped: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct MediaQueryData {
+    pub media: String,
+    pub matches: bool,
+}
+
+/// Persistent host state held by `JsRuntime` across `eval` and event dispatches.
+pub struct HostState {
+    pub nodes: NodeTable,
+    pub dom_dirty: bool,
+    pub viewport_w: f32,
+    pub viewport_h: f32,
+    pub location: LocationState,
+    pub local_storage: HashMap<String, String>,
+    pub local_storage_order: Vec<String>,
+    pub custom_elements: HashMap<String, Value>,
+    pub listeners: Vec<EventListenerEntry>,
+    pub on_handlers: HashMap<(HostHandle, String), Value>,
+    pub events: Vec<EventData>,
+    pub media_queries: Vec<MediaQueryData>,
+    pub pending_timers: Vec<Value>,
+    pub pending_upgrades: Vec<(String, Value)>,
+    pub logs: Vec<String>,
+    pub ready_state: &'static str,
+}
+
+impl HostState {
+    pub fn new(url: &str, viewport_w: f32, viewport_h: f32) -> Self {
+        Self {
+            nodes: NodeTable::new(),
+            dom_dirty: false,
+            viewport_w,
+            viewport_h,
+            location: LocationState::from_url(url),
+            local_storage: HashMap::new(),
+            local_storage_order: Vec::new(),
+            custom_elements: HashMap::new(),
+            listeners: Vec::new(),
+            on_handlers: HashMap::new(),
+            events: Vec::new(),
+            media_queries: Vec::new(),
+            pending_timers: Vec::new(),
+            pending_upgrades: Vec::new(),
+            logs: Vec::new(),
+            ready_state: "loading",
+        }
+    }
+}
+
+/// Borrowed bridge passed to `Vm::eval` and `Vm::call_value`.
+pub struct DomHost<'a> {
+    pub dom: &'a mut DomArena,
+    pub state: &'a mut HostState,
+}
+
+impl<'a> DomHost<'a> {
+    fn is_truthy(&self, v: Value, ctx: &HostContext<'_>) -> bool {
+        if v.is_nullish() {
+            false
+        } else if let Some(b) = v.as_bool() {
+            b
+        } else if let Some(i) = v.as_i32() {
+            i != 0
+        } else if let Some(n) = v.as_number() {
+            n != 0.0 && !n.is_nan()
+        } else if let Some(s) = ctx.value_as_str(v) {
+            !s.is_empty()
+        } else {
+            true
+        }
+    }
+
+    fn value_to_string(&self, v: Value, ctx: &HostContext<'_>) -> String {
+        if let Some(s) = ctx.value_as_str(v) {
+            s.to_string()
+        } else if let Some(b) = v.as_bool() {
+            if b { "true".to_string() } else { "false".to_string() }
+        } else if let Some(i) = v.as_i32() {
+            i.to_string()
+        } else if let Some(n) = v.as_number() {
+            if n.is_nan() {
+                "NaN".to_string()
+            } else if n.is_infinite() {
+                if n.is_sign_negative() { "-Infinity".into() } else { "Infinity".into() }
+            } else {
+                format!("{n}")
+            }
+        } else if v == Value::NULL {
+            "null".to_string()
+        } else if v == Value::UNDEFINED {
+            "undefined".to_string()
+        } else {
+            "[object Object]".to_string()
+        }
+    }
+
+    fn alloc_node_array(&mut self, nodes: &[NodeId], ctx: &mut HostContext<'_>) -> Value {
+        let vals: Vec<Value> = nodes
+            .iter()
+            .map(|&nid| Value::from_host(self.state.nodes.handle_for(nid)))
+            .collect();
+        Value::from_array(ctx.heap.alloc_array(vals))
+    }
+
+    fn node_handle_opt(&mut self, node: Option<NodeId>) -> Value {
+        match node {
+            Some(nid) if nid.is_some() => Value::from_host(self.state.nodes.handle_for(nid)),
+            _ => Value::NULL,
+        }
+    }
+
+    fn element_children(&self, node: NodeId) -> Vec<NodeId> {
+        self.dom
+            .children(node)
+            .filter(|&c| self.dom.kind(c) == NodeKind::Element)
+            .collect()
+    }
+
+    fn next_sibling(&self, node: NodeId) -> Option<NodeId> {
+        let p = NodeId(self.dom.parent[node.index()]);
+        if p.is_none() {
+            return None;
+        }
+        let next_idx = self.dom.subtree_end[node.index()];
+        if next_idx < self.dom.subtree_end[p.index()] {
+            Some(NodeId(next_idx))
+        } else {
+            None
+        }
+    }
+
+    fn next_element_sibling(&self, node: NodeId) -> Option<NodeId> {
+        let mut cur = self.next_sibling(node);
+        while let Some(c) = cur {
+            if self.dom.kind(c) == NodeKind::Element {
+                return Some(c);
+            }
+            cur = self.next_sibling(c);
+        }
+        None
+    }
+
+    fn prev_sibling(&self, node: NodeId) -> Option<NodeId> {
+        let p = NodeId(self.dom.parent[node.index()]);
+        if p.is_none() {
+            return None;
+        }
+        let mut prev = None;
+        for c in self.dom.children(p) {
+            if c == node {
+                return prev;
+            }
+            prev = Some(c);
+        }
+        None
+    }
+
+    fn prev_element_sibling(&self, node: NodeId) -> Option<NodeId> {
+        let p = NodeId(self.dom.parent[node.index()]);
+        if p.is_none() {
+            return None;
+        }
+        let mut prev = None;
+        for c in self.dom.children(p) {
+            if c == node {
+                return prev;
+            }
+            if self.dom.kind(c) == NodeKind::Element {
+                prev = Some(c);
+            }
+        }
+        None
+    }
+
+    fn add_listener(&mut self, target: HostHandle, args: &[Value], ctx: &HostContext<'_>) {
+        let Some(&ev_val) = args.first() else { return };
+        let Some(&cb) = args.get(1) else { return };
+        if !cb.is_callable() {
+            return;
+        }
+        let ev_type = self.value_to_string(ev_val, ctx);
+        self.state.listeners.push(EventListenerEntry {
+            target,
+            event_type: ev_type,
+            callback: cb,
+        });
+    }
+
+    fn remove_listener(&mut self, target: HostHandle, args: &[Value], ctx: &HostContext<'_>) {
+        let Some(&ev_val) = args.first() else { return };
+        let Some(&cb) = args.get(1) else { return };
+        let ev_type = self.value_to_string(ev_val, ctx);
+        self.state
+            .listeners
+            .retain(|e| !(e.target == target && e.event_type == ev_type && e.callback == cb));
+    }
+
+    fn get_node_property(
+        &mut self,
+        stable_id: u32,
+        key: &str,
+        ctx: &mut HostContext<'_>,
+    ) -> Result<Value, JsError> {
+        let Some(nid) = self.state.nodes.resolve(stable_id) else {
+            return Ok(Value::UNDEFINED);
+        };
+        let kind = self.dom.kind(nid);
+        match key {
+            "nodeType" => Ok(Value::from_i32(match kind {
+                NodeKind::Element => 1,
+                NodeKind::Text => 3,
+                NodeKind::Comment => 8,
+                NodeKind::Document => 9,
+            })),
+            "nodeName" | "tagName" => {
+                let name = match kind {
+                    NodeKind::Element => self.dom.tag_name(nid).to_ascii_uppercase(),
+                    NodeKind::Text => "#text".to_string(),
+                    NodeKind::Comment => "#comment".to_string(),
+                    NodeKind::Document => "#document".to_string(),
+                };
+                Ok(ctx.alloc_string(&name))
+            }
+            "id" => Ok(ctx.alloc_string(self.dom.attr_id(nid).unwrap_or(""))),
+            "className" => Ok(ctx.alloc_string(self.dom.attr_class(nid).unwrap_or(""))),
+            "classList" => Ok(Value::from_host(HandleKind::ClassList(stable_id).to_handle())),
+            "style" => Ok(Value::from_host(HandleKind::Style(stable_id).to_handle())),
+            "dataset" => Ok(Value::from_host(HandleKind::Dataset(stable_id).to_handle())),
+            "textContent" | "innerText" => {
+                let txt = collect_text_content(self.dom, nid);
+                Ok(ctx.alloc_string(&txt))
+            }
+            "innerHTML" => {
+                let html = serialize_inner_html(self.dom, nid);
+                Ok(ctx.alloc_string(&html))
+            }
+            "outerHTML" => {
+                let html = serialize_outer_html(self.dom, nid);
+                Ok(ctx.alloc_string(&html))
+            }
+            "value" => Ok(ctx.alloc_string(self.dom.attr_value(nid).unwrap_or(""))),
+            "checked" => Ok(Value::from_bool(self.dom.attr(nid, "checked").is_some())),
+            "disabled" => Ok(Value::from_bool(self.dom.attr(nid, "disabled").is_some())),
+            "hidden" => Ok(Value::from_bool(self.dom.attr(nid, "hidden").is_some())),
+            "href" => Ok(ctx.alloc_string(self.dom.attr_href(nid).unwrap_or(""))),
+            "src" => Ok(ctx.alloc_string(self.dom.attr_src(nid).unwrap_or(""))),
+            "type" => Ok(ctx.alloc_string(self.dom.attr_type(nid).unwrap_or(""))),
+            "name" => Ok(ctx.alloc_string(self.dom.attr_name(nid).unwrap_or(""))),
+            "placeholder" => Ok(ctx.alloc_string(self.dom.attr_placeholder(nid).unwrap_or(""))),
+            "parentElement" | "parentNode" => {
+                let p = NodeId(self.dom.parent[nid.index()]);
+                if p.is_none() || (key == "parentElement" && self.dom.kind(p) != NodeKind::Element) {
+                    Ok(Value::NULL)
+                } else {
+                    Ok(Value::from_host(self.state.nodes.handle_for(p)))
+                }
+            }
+            "children" => {
+                let kids = self.element_children(nid);
+                Ok(self.alloc_node_array(&kids, ctx))
+            }
+            "childNodes" => {
+                let kids: Vec<NodeId> = self.dom.children(nid).collect();
+                Ok(self.alloc_node_array(&kids, ctx))
+            }
+            "firstElementChild" => {
+                let first = self.dom.children(nid).find(|&c| self.dom.kind(c) == NodeKind::Element);
+                Ok(self.node_handle_opt(first))
+            }
+            "lastElementChild" => {
+                let last = self.dom.children(nid).filter(|&c| self.dom.kind(c) == NodeKind::Element).last();
+                Ok(self.node_handle_opt(last))
+            }
+            "firstChild" => Ok(self.node_handle_opt(self.dom.children(nid).next())),
+            "lastChild" => Ok(self.node_handle_opt(self.dom.children(nid).last())),
+            "nextElementSibling" => Ok(self.node_handle_opt(self.next_element_sibling(nid))),
+            "previousElementSibling" => Ok(self.node_handle_opt(self.prev_element_sibling(nid))),
+            "nextSibling" => Ok(self.node_handle_opt(self.next_sibling(nid))),
+            "previousSibling" => Ok(self.node_handle_opt(self.prev_sibling(nid))),
+            "ownerDocument" => Ok(Value::from_host(DOCUMENT_HANDLE)),
+            "scrollTop" | "scrollLeft" | "scrollWidth" | "scrollHeight" | "clientWidth"
+            | "clientHeight" | "offsetTop" | "offsetLeft" | "offsetWidth" | "offsetHeight" => {
+                Ok(Value::from_i32(0))
+            }
+            _ => {
+                if let Some(ev_name) = key.strip_prefix("on") {
+                    let h = HandleKind::Node(stable_id).to_handle();
+                    if let Some(&cb) = self.state.on_handlers.get(&(h, ev_name.to_string())) {
+                        return Ok(cb);
+                    }
+                    return Ok(Value::NULL);
+                }
+                Ok(Value::UNDEFINED)
+            }
+        }
+    }
+
+    fn set_node_property(
+        &mut self,
+        stable_id: u32,
+        key: &str,
+        value: Value,
+        ctx: &mut HostContext<'_>,
+    ) -> Result<(), JsError> {
+        let Some(nid) = self.state.nodes.resolve(stable_id) else {
+            return Ok(());
+        };
+        match key {
+            "id" => {
+                let s = self.value_to_string(value, ctx);
+                self.dom.set_attr(nid, "id", &s);
+                self.state.dom_dirty = true;
+            }
+            "className" => {
+                let s = self.value_to_string(value, ctx);
+                if s.is_empty() {
+                    self.dom.remove_attr(nid, "class");
+                } else {
+                    self.dom.set_attr(nid, "class", &s);
+                }
+                self.state.dom_dirty = true;
+            }
+            "textContent" | "innerText" => {
+                let s = if value.is_nullish() {
+                    String::new()
+                } else {
+                    self.value_to_string(value, ctx)
+                };
+                let nodes = &mut self.state.nodes;
+                self.dom.set_text_remap(nid, &s, &mut |moves| nodes.apply_moves(moves));
+                self.state.dom_dirty = true;
+            }
+            "innerHTML" => {
+                let s = if value.is_nullish() {
+                    String::new()
+                } else {
+                    self.value_to_string(value, ctx)
+                };
+                {
+                    let nodes = &mut self.state.nodes;
+                    self.dom.replace_children_remap(nid, &[], &mut |moves| nodes.apply_moves(moves));
+                }
+                if !s.is_empty() {
+                    let frag = html::parse_html_fragment(&s);
+                    let cur_nid = self.state.nodes.resolve(stable_id).unwrap_or(nid);
+                    let nodes = &mut self.state.nodes;
+                    self.dom.import_children_from_remap(
+                        &frag.dom,
+                        NodeId::ROOT,
+                        cur_nid,
+                        None,
+                        &mut |moves| nodes.apply_moves(moves),
+                    );
+                }
+                self.state.dom_dirty = true;
+            }
+            "value" => {
+                let s = if value.is_nullish() {
+                    String::new()
+                } else {
+                    self.value_to_string(value, ctx)
+                };
+                self.dom.set_attr(nid, "value", &s);
+                self.state.dom_dirty = true;
+            }
+            "checked" => {
+                if self.is_truthy(value, ctx) {
+                    self.dom.set_attr(nid, "checked", "");
+                } else {
+                    self.dom.remove_attr(nid, "checked");
+                }
+                self.state.dom_dirty = true;
+            }
+            "disabled" => {
+                if self.is_truthy(value, ctx) {
+                    self.dom.set_attr(nid, "disabled", "");
+                } else {
+                    self.dom.remove_attr(nid, "disabled");
+                }
+                self.state.dom_dirty = true;
+            }
+            "hidden" => {
+                if self.is_truthy(value, ctx) {
+                    self.dom.set_attr(nid, "hidden", "");
+                } else {
+                    self.dom.remove_attr(nid, "hidden");
+                }
+                self.state.dom_dirty = true;
+            }
+            "href" | "src" | "type" | "name" | "placeholder" => {
+                let s = self.value_to_string(value, ctx);
+                self.dom.set_attr(nid, key, &s);
+                self.state.dom_dirty = true;
+            }
+            _ => {
+                if let Some(ev_name) = key.strip_prefix("on") {
+                    let h = HandleKind::Node(stable_id).to_handle();
+                    if value.is_nullish() {
+                        self.state.on_handlers.remove(&(h, ev_name.to_string()));
+                    } else {
+                        self.state.on_handlers.insert((h, ev_name.to_string()), value);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn call_node_method(
+        &mut self,
+        stable_id: u32,
+        method: &str,
+        args: &[Value],
+        ctx: &mut HostContext<'_>,
+    ) -> Result<Value, JsError> {
+        let Some(nid) = self.state.nodes.resolve(stable_id) else {
+            return Ok(Value::UNDEFINED);
+        };
+        match method {
+            "getAttribute" => {
+                let Some(&name_val) = args.first() else {
+                    return Ok(Value::NULL);
+                };
+                let name = self.value_to_string(name_val, ctx);
+                match self.dom.attr(nid, &name) {
+                    Some(v) => Ok(ctx.alloc_string(v)),
+                    None => Ok(Value::NULL),
+                }
+            }
+            "setAttribute" => {
+                if let (Some(&name_val), Some(&val)) = (args.first(), args.get(1)) {
+                    let name = self.value_to_string(name_val, ctx);
+                    let v = self.value_to_string(val, ctx);
+                    self.dom.set_attr(nid, &name, &v);
+                    self.state.dom_dirty = true;
+                }
+                Ok(Value::UNDEFINED)
+            }
+            "removeAttribute" => {
+                if let Some(&name_val) = args.first() {
+                    let name = self.value_to_string(name_val, ctx);
+                    if self.dom.remove_attr(nid, &name) {
+                        self.state.dom_dirty = true;
+                    }
+                }
+                Ok(Value::UNDEFINED)
+            }
+            "hasAttribute" => {
+                let Some(&name_val) = args.first() else {
+                    return Ok(Value::FALSE);
+                };
+                let name = self.value_to_string(name_val, ctx);
+                Ok(Value::from_bool(self.dom.attr(nid, &name).is_some()))
+            }
+            "appendChild" => {
+                let Some(child_h) = args.first().and_then(|v| v.as_host()) else {
+                    return Ok(Value::UNDEFINED);
+                };
+                let Some(HandleKind::Node(child_sid)) = HandleKind::from_handle(child_h) else {
+                    return Ok(Value::UNDEFINED);
+                };
+                if let Some(child_nid) = self.state.nodes.resolve(child_sid) {
+                    let nodes = &mut self.state.nodes;
+                    self.dom.append_child_remap(nid, child_nid, &mut |moves| nodes.apply_moves(moves));
+                    self.state.dom_dirty = true;
+                }
+                Ok(args[0])
+            }
+            "removeChild" => {
+                let Some(child_h) = args.first().and_then(|v| v.as_host()) else {
+                    return Ok(Value::UNDEFINED);
+                };
+                let Some(HandleKind::Node(child_sid)) = HandleKind::from_handle(child_h) else {
+                    return Ok(Value::UNDEFINED);
+                };
+                if let Some(child_nid) = self.state.nodes.resolve(child_sid) {
+                    let nodes = &mut self.state.nodes;
+                    self.dom.remove_child_remap(nid, child_nid, &mut |moves| nodes.apply_moves(moves));
+                    self.state.dom_dirty = true;
+                }
+                Ok(args[0])
+            }
+            "insertBefore" => {
+                let Some(new_h) = args.first().and_then(|v| v.as_host()) else {
+                    return Ok(Value::UNDEFINED);
+                };
+                let Some(HandleKind::Node(new_sid)) = HandleKind::from_handle(new_h) else {
+                    return Ok(Value::UNDEFINED);
+                };
+                let ref_nid = args
+                    .get(1)
+                    .and_then(|v| v.as_host())
+                    .and_then(HandleKind::from_handle)
+                    .and_then(|k| match k {
+                        HandleKind::Node(s) => self.state.nodes.resolve(s),
+                        _ => None,
+                    });
+                if let Some(new_nid) = self.state.nodes.resolve(new_sid) {
+                    let nodes = &mut self.state.nodes;
+                    self.dom.insert_before_remap(nid, new_nid, ref_nid, &mut |moves| nodes.apply_moves(moves));
+                    self.state.dom_dirty = true;
+                }
+                Ok(args[0])
+            }
+            "replaceChild" => {
+                let Some(new_h) = args.first().and_then(|v| v.as_host()) else {
+                    return Ok(Value::UNDEFINED);
+                };
+                let Some(old_h) = args.get(1).and_then(|v| v.as_host()) else {
+                    return Ok(Value::UNDEFINED);
+                };
+                let (Some(HandleKind::Node(new_sid)), Some(HandleKind::Node(old_sid))) =
+                    (HandleKind::from_handle(new_h), HandleKind::from_handle(old_h))
+                else {
+                    return Ok(Value::UNDEFINED);
+                };
+                if let (Some(new_nid), Some(old_nid)) =
+                    (self.state.nodes.resolve(new_sid), self.state.nodes.resolve(old_sid))
+                {
+                    let nodes = &mut self.state.nodes;
+                    self.dom.insert_before_remap(nid, new_nid, Some(old_nid), &mut |moves| nodes.apply_moves(moves));
+                    if let (Some(cur_p), Some(cur_old)) =
+                        (self.state.nodes.resolve(stable_id), self.state.nodes.resolve(old_sid))
+                    {
+                        let nodes = &mut self.state.nodes;
+                        self.dom.remove_child_remap(cur_p, cur_old, &mut |moves| nodes.apply_moves(moves));
+                    }
+                    self.state.dom_dirty = true;
+                }
+                Ok(args[1])
+            }
+            "remove" => {
+                let p = NodeId(self.dom.parent[nid.index()]);
+                if p.is_some() {
+                    let nodes = &mut self.state.nodes;
+                    self.dom.remove_child_remap(p, nid, &mut |moves| nodes.apply_moves(moves));
+                    self.state.dom_dirty = true;
+                }
+                Ok(Value::UNDEFINED)
+            }
+            "append" => {
+                for &arg in args {
+                    if let Some(h) = arg.as_host()
+                        && let Some(HandleKind::Node(csid)) = HandleKind::from_handle(h)
+                        && let (Some(cur_p), Some(cnid)) =
+                            (self.state.nodes.resolve(stable_id), self.state.nodes.resolve(csid))
+                    {
+                        let nodes = &mut self.state.nodes;
+                        self.dom.append_child_remap(cur_p, cnid, &mut |moves| nodes.apply_moves(moves));
+                        self.state.dom_dirty = true;
+                    } else if !arg.is_nullish() {
+                        let s = self.value_to_string(arg, ctx);
+                        let t = self.dom.create_text(&s);
+                        if let Some(cur_p) = self.state.nodes.resolve(stable_id) {
+                            let nodes = &mut self.state.nodes;
+                            self.dom.append_child_remap(cur_p, t, &mut |moves| nodes.apply_moves(moves));
+                            self.state.dom_dirty = true;
+                        }
+                    }
+                }
+                Ok(Value::UNDEFINED)
+            }
+            "insertAdjacentHTML" => {
+                if let (Some(&pos_val), Some(&html_val)) = (args.first(), args.get(1)) {
+                    let pos = self.value_to_string(pos_val, ctx).to_ascii_lowercase();
+                    let html_str = self.value_to_string(html_val, ctx);
+                    let frag = html::parse_html_fragment(&html_str);
+                    let (dst_parent, ref_child) = match pos.as_str() {
+                        "beforebegin" => (NodeId(self.dom.parent[nid.index()]), Some(nid)),
+                        "afterbegin" => (nid, self.dom.children(nid).next()),
+                        "beforeend" => (nid, None),
+                        "afterend" => (NodeId(self.dom.parent[nid.index()]), self.next_sibling(nid)),
+                        _ => (NodeId::NONE, None),
+                    };
+                    if dst_parent.is_some() {
+                        let nodes = &mut self.state.nodes;
+                        self.dom.import_children_from_remap(
+                            &frag.dom,
+                            NodeId::ROOT,
+                            dst_parent,
+                            ref_child,
+                            &mut |moves| nodes.apply_moves(moves),
+                        );
+                        self.state.dom_dirty = true;
+                    }
+                }
+                Ok(Value::UNDEFINED)
+            }
+            "querySelector" => {
+                let Some(&sel_val) = args.first() else {
+                    return Ok(Value::NULL);
+                };
+                let sel = self.value_to_string(sel_val, ctx);
+                let found = css::query_selector(self.dom, nid, &sel);
+                Ok(self.node_handle_opt(found))
+            }
+            "querySelectorAll" => {
+                let Some(&sel_val) = args.first() else {
+                    return Ok(Value::from_array(ctx.heap.alloc_array(Vec::new())));
+                };
+                let sel = self.value_to_string(sel_val, ctx);
+                let found = css::query_selector_all(self.dom, nid, &sel);
+                Ok(self.alloc_node_array(&found, ctx))
+            }
+            "matches" => {
+                let Some(&sel_val) = args.first() else {
+                    return Ok(Value::FALSE);
+                };
+                let sel = self.value_to_string(sel_val, ctx);
+                Ok(Value::from_bool(css::element_matches(self.dom, nid, &sel)))
+            }
+            "closest" => {
+                let Some(&sel_val) = args.first() else {
+                    return Ok(Value::NULL);
+                };
+                let sel = self.value_to_string(sel_val, ctx);
+                let mut cur = nid;
+                while cur.is_some() {
+                    if self.dom.kind(cur) == NodeKind::Element
+                        && css::element_matches(self.dom, cur, &sel)
+                    {
+                        return Ok(Value::from_host(self.state.nodes.handle_for(cur)));
+                    }
+                    cur = NodeId(self.dom.parent[cur.index()]);
+                }
+                Ok(Value::NULL)
+            }
+            "getElementsByTagName" => {
+                let tag = args
+                    .first()
+                    .map(|&v| self.value_to_string(v, ctx))
+                    .unwrap_or_default();
+                let mut out = Vec::new();
+                for desc in self.dom.descendants(nid) {
+                    if desc != nid
+                        && self.dom.kind(desc) == NodeKind::Element
+                        && (tag == "*" || self.dom.tag_name(desc).eq_ignore_ascii_case(&tag))
+                    {
+                        out.push(desc);
+                    }
+                }
+                Ok(self.alloc_node_array(&out, ctx))
+            }
+            "getElementsByClassName" => {
+                let cls = args
+                    .first()
+                    .map(|&v| self.value_to_string(v, ctx))
+                    .unwrap_or_default();
+                let mut out = Vec::new();
+                for desc in self.dom.descendants(nid) {
+                    if desc != nid
+                        && self.dom.kind(desc) == NodeKind::Element
+                        && let Some(c) = self.dom.attr_class(desc)
+                        && c.split_ascii_whitespace().any(|t| t == cls)
+                    {
+                        out.push(desc);
+                    }
+                }
+                Ok(self.alloc_node_array(&out, ctx))
+            }
+            "addEventListener" => {
+                self.add_listener(HandleKind::Node(stable_id).to_handle(), args, ctx);
+                Ok(Value::UNDEFINED)
+            }
+            "removeEventListener" => {
+                self.remove_listener(HandleKind::Node(stable_id).to_handle(), args, ctx);
+                Ok(Value::UNDEFINED)
+            }
+            "focus" | "blur" | "scrollIntoView" | "select" => Ok(Value::UNDEFINED),
+            "dispatchEvent" => Ok(Value::TRUE),
+            "getBoundingClientRect" => {
+                let obj = ctx.heap.alloc_object();
+                for k in ["top", "left", "right", "bottom", "width", "height", "x", "y"] {
+                    let atom = ctx.intern(k);
+                    ctx.heap.set_object_prop(obj, atom, Value::from_i32(0), ctx.shapes);
+                }
+                Ok(Value::from_object(obj))
+            }
+            _ => Err(JsError::TypeError(format!(
+                "Element has no method '{method}'"
+            ))),
+        }
+    }
+}
+
+impl<'a> HostEnv for DomHost<'a> {
+    fn get_property(
+        &mut self,
+        handle: HostHandle,
+        key: AtomId,
+        ctx: &mut HostContext<'_>,
+    ) -> Result<Value, JsError> {
+        let name = ctx.atom_str(key).to_string();
+        let Some(kind) = HandleKind::from_handle(handle) else {
+            return Ok(Value::UNDEFINED);
+        };
+        match kind {
+            HandleKind::Node(sid) => self.get_node_property(sid, &name, ctx),
+            HandleKind::Window => match name.as_str() {
+                "window" | "self" | "globalThis" => Ok(Value::from_host(WINDOW_HANDLE)),
+                "document" => Ok(Value::from_host(DOCUMENT_HANDLE)),
+                "localStorage" | "sessionStorage" => Ok(Value::from_host(LOCAL_STORAGE_HANDLE)),
+                "location" => Ok(Value::from_host(LOCATION_HANDLE)),
+                "customElements" => Ok(Value::from_host(CUSTOM_ELEMENTS_HANDLE)),
+                "history" => Ok(Value::from_host(HISTORY_HANDLE)),
+                "navigator" => Ok(Value::from_host(NAVIGATOR_HANDLE)),
+                "innerWidth" => Ok(Value::from_number(self.state.viewport_w as f64)),
+                "innerHeight" => Ok(Value::from_number(self.state.viewport_h as f64)),
+                _ => {
+                    if let Some(ev) = name.strip_prefix("on") {
+                        return Ok(self
+                            .state
+                            .on_handlers
+                            .get(&(WINDOW_HANDLE, ev.to_string()))
+                            .copied()
+                            .unwrap_or(Value::NULL));
+                    }
+                    Ok(Value::UNDEFINED)
+                }
+            },
+            HandleKind::Document => match name.as_str() {
+                "nodeType" => Ok(Value::from_i32(9)),
+                "documentElement" => {
+                    let html = find_first_tag(self.dom, NodeId::ROOT, "html");
+                    Ok(self.node_handle_opt(html))
+                }
+                "head" => {
+                    let head = find_first_tag(self.dom, NodeId::ROOT, "head");
+                    Ok(self.node_handle_opt(head))
+                }
+                "body" => {
+                    let body = find_first_tag(self.dom, NodeId::ROOT, "body");
+                    Ok(self.node_handle_opt(body))
+                }
+                "location" => Ok(Value::from_host(LOCATION_HANDLE)),
+                "readyState" => Ok(ctx.alloc_string(self.state.ready_state)),
+                "title" => {
+                    let t = find_first_tag(self.dom, NodeId::ROOT, "title")
+                        .map(|n| collect_text_content(self.dom, n))
+                        .unwrap_or_default();
+                    Ok(ctx.alloc_string(&t))
+                }
+                "cookie" => Ok(ctx.alloc_string("")),
+                _ => Ok(Value::UNDEFINED),
+            },
+            HandleKind::LocalStorage => match name.as_str() {
+                "length" => Ok(Value::from_i32(self.state.local_storage_order.len() as i32)),
+                _ => Ok(self
+                    .state
+                    .local_storage
+                    .get(&name)
+                    .map(|s| ctx.alloc_string(s))
+                    .unwrap_or(Value::UNDEFINED)),
+            },
+            HandleKind::Location => {
+                let s = match name.as_str() {
+                    "href" => self.state.location.href.clone(),
+                    "hash" => self.state.location.hash.clone(),
+                    "pathname" => self.state.location.pathname.clone(),
+                    "host" => self.state.location.host.clone(),
+                    "hostname" => self.state.location.hostname.clone(),
+                    "port" => self.state.location.port.clone(),
+                    "protocol" => self.state.location.protocol.clone(),
+                    "search" => self.state.location.search.clone(),
+                    "origin" => self.state.location.origin(),
+                    _ => return Ok(Value::UNDEFINED),
+                };
+                Ok(ctx.alloc_string(&s))
+            }
+            HandleKind::ClassList(sid) => {
+                let Some(nid) = self.state.nodes.resolve(sid) else {
+                    return Ok(Value::UNDEFINED);
+                };
+                let cls = self.dom.attr_class(nid).unwrap_or("");
+                match name.as_str() {
+                    "length" => Ok(Value::from_i32(cls.split_ascii_whitespace().count() as i32)),
+                    "value" => Ok(ctx.alloc_string(cls)),
+                    _ => Ok(Value::UNDEFINED),
+                }
+            }
+            HandleKind::Style(sid) => {
+                let Some(nid) = self.state.nodes.resolve(sid) else {
+                    return Ok(Value::UNDEFINED);
+                };
+                if name == "cssText" {
+                    Ok(ctx.alloc_string(self.dom.attr_style(nid).unwrap_or("")))
+                } else {
+                    let v = get_inline_style_prop(self.dom, nid, &name);
+                    Ok(ctx.alloc_string(&v))
+                }
+            }
+            HandleKind::Dataset(sid) => {
+                let Some(nid) = self.state.nodes.resolve(sid) else {
+                    return Ok(Value::UNDEFINED);
+                };
+                let attr_name = format!("data-{}", camel_to_kebab(&name));
+                Ok(self
+                    .dom
+                    .attr(nid, &attr_name)
+                    .map(|v| ctx.alloc_string(v))
+                    .unwrap_or(Value::UNDEFINED))
+            }
+            HandleKind::Event(eid) => {
+                let Some(ev) = self.state.events.get(eid as usize) else {
+                    return Ok(Value::UNDEFINED);
+                };
+                match name.as_str() {
+                    "type" => {
+                        let t = ev.event_type.clone();
+                        Ok(ctx.alloc_string(&t))
+                    }
+                    "target" => Ok(Value::from_host(ev.target)),
+                    "currentTarget" => Ok(Value::from_host(ev.current_target)),
+                    "key" => {
+                        let k = ev.key.clone();
+                        Ok(ctx.alloc_string(&k))
+                    }
+                    "keyCode" | "which" => Ok(Value::from_i32(ev.key_code as i32)),
+                    "defaultPrevented" => Ok(Value::from_bool(ev.default_prevented)),
+                    _ => Ok(Value::UNDEFINED),
+                }
+            }
+            HandleKind::MediaQueryList(mq_id) => {
+                let Some(mq) = self.state.media_queries.get(mq_id as usize) else {
+                    return Ok(Value::UNDEFINED);
+                };
+                match name.as_str() {
+                    "matches" => Ok(Value::from_bool(mq.matches)),
+                    "media" => {
+                        let m = mq.media.clone();
+                        Ok(ctx.alloc_string(&m))
+                    }
+                    _ => Ok(Value::UNDEFINED),
+                }
+            }
+            HandleKind::Navigator => match name.as_str() {
+                "userAgent" => Ok(ctx.alloc_string("pbrowser/0.1")),
+                "language" => Ok(ctx.alloc_string("en-US")),
+                _ => Ok(Value::UNDEFINED),
+            },
+            HandleKind::History => match name.as_str() {
+                "length" => Ok(Value::from_i32(1)),
+                "state" => Ok(Value::NULL),
+                _ => Ok(Value::UNDEFINED),
+            },
+            HandleKind::CustomElements => Ok(Value::UNDEFINED),
+        }
+    }
+
+    fn set_property(
+        &mut self,
+        handle: HostHandle,
+        key: AtomId,
+        value: Value,
+        ctx: &mut HostContext<'_>,
+    ) -> Result<(), JsError> {
+        let name = ctx.atom_str(key).to_string();
+        let Some(kind) = HandleKind::from_handle(handle) else {
+            return Ok(());
+        };
+        match kind {
+            HandleKind::Node(sid) => self.set_node_property(sid, &name, value, ctx),
+            HandleKind::Window => {
+                if let Some(ev) = name.strip_prefix("on") {
+                    if value.is_nullish() {
+                        self.state.on_handlers.remove(&(WINDOW_HANDLE, ev.to_string()));
+                    } else {
+                        self.state.on_handlers.insert((WINDOW_HANDLE, ev.to_string()), value);
+                    }
+                }
+                Ok(())
+            }
+            HandleKind::Location => {
+                let s = self.value_to_string(value, ctx);
+                match name.as_str() {
+                    "hash" => self.state.location.set_hash(&s),
+                    "href" => self.state.location = LocationState::from_url(&s),
+                    _ => {}
+                }
+                Ok(())
+            }
+            HandleKind::Style(sid) => {
+                let Some(nid) = self.state.nodes.resolve(sid) else {
+                    return Ok(());
+                };
+                let s = if value.is_nullish() {
+                    String::new()
+                } else {
+                    self.value_to_string(value, ctx)
+                };
+                if name == "cssText" {
+                    if s.is_empty() {
+                        self.dom.remove_attr(nid, "style");
+                    } else {
+                        self.dom.set_attr(nid, "style", &s);
+                    }
+                } else {
+                    set_inline_style_prop(self.dom, nid, &name, &s);
+                }
+                self.state.dom_dirty = true;
+                Ok(())
+            }
+            HandleKind::Dataset(sid) => {
+                let Some(nid) = self.state.nodes.resolve(sid) else {
+                    return Ok(());
+                };
+                let attr_name = format!("data-{}", camel_to_kebab(&name));
+                let s = self.value_to_string(value, ctx);
+                self.dom.set_attr(nid, &attr_name, &s);
+                self.state.dom_dirty = true;
+                Ok(())
+            }
+            HandleKind::LocalStorage => {
+                let s = self.value_to_string(value, ctx);
+                if !self.state.local_storage.contains_key(&name) {
+                    self.state.local_storage_order.push(name.clone());
+                }
+                self.state.local_storage.insert(name, s);
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn call_method(
+        &mut self,
+        handle: HostHandle,
+        method: AtomId,
+        args: &[Value],
+        ctx: &mut HostContext<'_>,
+    ) -> Result<Value, JsError> {
+        let name = ctx.atom_str(method).to_string();
+        let Some(kind) = HandleKind::from_handle(handle) else {
+            return Ok(Value::UNDEFINED);
+        };
+        match kind {
+            HandleKind::Node(sid) => self.call_node_method(sid, &name, args, ctx),
+            HandleKind::Document => match name.as_str() {
+                "getElementById" => {
+                    let id = args
+                        .first()
+                        .map(|&v| self.value_to_string(v, ctx))
+                        .unwrap_or_default();
+                    let found = find_element_by_id(self.dom, NodeId::ROOT, &id);
+                    Ok(self.node_handle_opt(found))
+                }
+                "querySelector" => {
+                    let sel = args
+                        .first()
+                        .map(|&v| self.value_to_string(v, ctx))
+                        .unwrap_or_default();
+                    let found = css::query_selector(self.dom, NodeId::ROOT, &sel);
+                    Ok(self.node_handle_opt(found))
+                }
+                "querySelectorAll" => {
+                    let sel = args
+                        .first()
+                        .map(|&v| self.value_to_string(v, ctx))
+                        .unwrap_or_default();
+                    let found = css::query_selector_all(self.dom, NodeId::ROOT, &sel);
+                    Ok(self.alloc_node_array(&found, ctx))
+                }
+                "createElement" => {
+                    let tag = args
+                        .first()
+                        .map(|&v| self.value_to_string(v, ctx))
+                        .unwrap_or_else(|| "div".to_string());
+                    let nid = self.dom.create_element(&tag, &[]);
+                    Ok(Value::from_host(self.state.nodes.handle_for(nid)))
+                }
+                "createTextNode" => {
+                    let txt = args
+                        .first()
+                        .map(|&v| self.value_to_string(v, ctx))
+                        .unwrap_or_default();
+                    let nid = self.dom.create_text(&txt);
+                    Ok(Value::from_host(self.state.nodes.handle_for(nid)))
+                }
+                "createDocumentFragment" => {
+                    let nid = self.dom.create_element("fragment", &[]);
+                    Ok(Value::from_host(self.state.nodes.handle_for(nid)))
+                }
+                "getElementsByTagName" => {
+                    let tag = args
+                        .first()
+                        .map(|&v| self.value_to_string(v, ctx))
+                        .unwrap_or_default();
+                    let mut out = Vec::new();
+                    for desc in self.dom.descendants(NodeId::ROOT) {
+                        if self.dom.kind(desc) == NodeKind::Element
+                            && (tag == "*" || self.dom.tag_name(desc).eq_ignore_ascii_case(&tag))
+                        {
+                            out.push(desc);
+                        }
+                    }
+                    Ok(self.alloc_node_array(&out, ctx))
+                }
+                "getElementsByClassName" => {
+                    let cls = args
+                        .first()
+                        .map(|&v| self.value_to_string(v, ctx))
+                        .unwrap_or_default();
+                    let mut out = Vec::new();
+                    for desc in self.dom.descendants(NodeId::ROOT) {
+                        if self.dom.kind(desc) == NodeKind::Element
+                            && let Some(c) = self.dom.attr_class(desc)
+                            && c.split_ascii_whitespace().any(|t| t == cls)
+                        {
+                            out.push(desc);
+                        }
+                    }
+                    Ok(self.alloc_node_array(&out, ctx))
+                }
+                "addEventListener" => {
+                    self.add_listener(DOCUMENT_HANDLE, args, ctx);
+                    Ok(Value::UNDEFINED)
+                }
+                "removeEventListener" => {
+                    self.remove_listener(DOCUMENT_HANDLE, args, ctx);
+                    Ok(Value::UNDEFINED)
+                }
+                _ => Err(JsError::TypeError(format!("document has no method '{name}'"))),
+            },
+            HandleKind::Window => match name.as_str() {
+                "addEventListener" => {
+                    self.add_listener(WINDOW_HANDLE, args, ctx);
+                    Ok(Value::UNDEFINED)
+                }
+                "removeEventListener" => {
+                    self.remove_listener(WINDOW_HANDLE, args, ctx);
+                    Ok(Value::UNDEFINED)
+                }
+                "matchMedia" => {
+                    let q = args
+                        .first()
+                        .map(|&v| self.value_to_string(v, ctx))
+                        .unwrap_or_default();
+                    let matches = eval_match_media(&q, self.state.viewport_w, self.state.viewport_h);
+                    let id = self.state.media_queries.len() as u32;
+                    self.state.media_queries.push(MediaQueryData { media: q, matches });
+                    Ok(Value::from_host(HandleKind::MediaQueryList(id).to_handle()))
+                }
+                "setTimeout" | "requestAnimationFrame" => {
+                    if let Some(&cb) = args.first()
+                        && cb.is_callable()
+                    {
+                        self.state.pending_timers.push(cb);
+                    }
+                    Ok(Value::from_i32(self.state.pending_timers.len() as i32))
+                }
+                "clearTimeout" | "cancelAnimationFrame" | "scrollTo" | "alert" => {
+                    Ok(Value::UNDEFINED)
+                }
+                "getComputedStyle" => {
+                    if let Some(h) = args.first().and_then(|v| v.as_host())
+                        && let Some(HandleKind::Node(sid)) = HandleKind::from_handle(h)
+                    {
+                        return Ok(Value::from_host(HandleKind::Style(sid).to_handle()));
+                    }
+                    Ok(Value::UNDEFINED)
+                }
+                _ => Err(JsError::TypeError(format!("window has no method '{name}'"))),
+            },
+            HandleKind::LocalStorage => match name.as_str() {
+                "getItem" => {
+                    let k = args
+                        .first()
+                        .map(|&v| self.value_to_string(v, ctx))
+                        .unwrap_or_default();
+                    Ok(self
+                        .state
+                        .local_storage
+                        .get(&k)
+                        .map(|v| ctx.alloc_string(v))
+                        .unwrap_or(Value::NULL))
+                }
+                "setItem" => {
+                    if let (Some(&kv), Some(&vv)) = (args.first(), args.get(1)) {
+                        let k = self.value_to_string(kv, ctx);
+                        let v = self.value_to_string(vv, ctx);
+                        if !self.state.local_storage.contains_key(&k) {
+                            self.state.local_storage_order.push(k.clone());
+                        }
+                        self.state.local_storage.insert(k, v);
+                    }
+                    Ok(Value::UNDEFINED)
+                }
+                "removeItem" => {
+                    if let Some(&kv) = args.first() {
+                        let k = self.value_to_string(kv, ctx);
+                        self.state.local_storage.remove(&k);
+                        self.state.local_storage_order.retain(|x| x != &k);
+                    }
+                    Ok(Value::UNDEFINED)
+                }
+                "clear" => {
+                    self.state.local_storage.clear();
+                    self.state.local_storage_order.clear();
+                    Ok(Value::UNDEFINED)
+                }
+                "key" => {
+                    let idx = args.first().and_then(|v| v.as_i32()).unwrap_or(-1);
+                    if idx >= 0
+                        && let Some(k) = self.state.local_storage_order.get(idx as usize)
+                    {
+                        Ok(ctx.alloc_string(k))
+                    } else {
+                        Ok(Value::NULL)
+                    }
+                }
+                _ => Ok(Value::UNDEFINED),
+            },
+            HandleKind::Location => match name.as_str() {
+                "assign" | "replace" => {
+                    if let Some(&u) = args.first() {
+                        let s = self.value_to_string(u, ctx);
+                        self.state.location = LocationState::from_url(&s);
+                    }
+                    Ok(Value::UNDEFINED)
+                }
+                "toString" => {
+                    let href = self.state.location.href.clone();
+                    Ok(ctx.alloc_string(&href))
+                }
+                _ => Ok(Value::UNDEFINED),
+            },
+            HandleKind::ClassList(sid) => {
+                let Some(nid) = self.state.nodes.resolve(sid) else {
+                    return Ok(Value::UNDEFINED);
+                };
+                let current = self.dom.attr_class(nid).unwrap_or("");
+                let mut tokens: Vec<String> = current
+                    .split_ascii_whitespace()
+                    .map(str::to_string)
+                    .collect();
+                match name.as_str() {
+                    "contains" => {
+                        let tok = args
+                            .first()
+                            .map(|&v| self.value_to_string(v, ctx))
+                            .unwrap_or_default();
+                        Ok(Value::from_bool(tokens.iter().any(|t| t == &tok)))
+                    }
+                    "add" => {
+                        let mut changed = false;
+                        for &arg in args {
+                            let tok = self.value_to_string(arg, ctx);
+                            if !tok.is_empty() && !tokens.iter().any(|t| t == &tok) {
+                                tokens.push(tok);
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            let joined = tokens.join(" ");
+                            self.dom.set_attr(nid, "class", &joined);
+                            self.state.dom_dirty = true;
+                        }
+                        Ok(Value::UNDEFINED)
+                    }
+                    "remove" => {
+                        let mut changed = false;
+                        for &arg in args {
+                            let tok = self.value_to_string(arg, ctx);
+                            let before = tokens.len();
+                            tokens.retain(|t| t != &tok);
+                            if tokens.len() != before {
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            if tokens.is_empty() {
+                                self.dom.remove_attr(nid, "class");
+                            } else {
+                                let joined = tokens.join(" ");
+                                self.dom.set_attr(nid, "class", &joined);
+                            }
+                            self.state.dom_dirty = true;
+                        }
+                        Ok(Value::UNDEFINED)
+                    }
+                    "toggle" => {
+                        let tok = args
+                            .first()
+                            .map(|&v| self.value_to_string(v, ctx))
+                            .unwrap_or_default();
+                        let present = tokens.iter().any(|t| t == &tok);
+                        let force = args.get(1).map(|&v| self.is_truthy(v, ctx));
+                        let want = force.unwrap_or(!present);
+                        if want && !present && !tok.is_empty() {
+                            tokens.push(tok);
+                            let joined = tokens.join(" ");
+                            self.dom.set_attr(nid, "class", &joined);
+                            self.state.dom_dirty = true;
+                        } else if !want && present {
+                            tokens.retain(|t| t != &tok);
+                            if tokens.is_empty() {
+                                self.dom.remove_attr(nid, "class");
+                            } else {
+                                let joined = tokens.join(" ");
+                                self.dom.set_attr(nid, "class", &joined);
+                            }
+                            self.state.dom_dirty = true;
+                        }
+                        Ok(Value::from_bool(want))
+                    }
+                    "replace" => {
+                        if let (Some(&old_v), Some(&new_v)) = (args.first(), args.get(1)) {
+                            let old_s = self.value_to_string(old_v, ctx);
+                            let new_s = self.value_to_string(new_v, ctx);
+                            if let Some(pos) = tokens.iter().position(|t| t == &old_s) {
+                                tokens[pos] = new_s;
+                                let joined = tokens.join(" ");
+                                self.dom.set_attr(nid, "class", &joined);
+                                self.state.dom_dirty = true;
+                                return Ok(Value::TRUE);
+                            }
+                        }
+                        Ok(Value::FALSE)
+                    }
+                    "toString" => Ok(ctx.alloc_string(current)),
+                    _ => Ok(Value::UNDEFINED),
+                }
+            }
+            HandleKind::Style(sid) => {
+                let Some(nid) = self.state.nodes.resolve(sid) else {
+                    return Ok(Value::UNDEFINED);
+                };
+                match name.as_str() {
+                    "setProperty" => {
+                        if let (Some(&p), Some(&v)) = (args.first(), args.get(1)) {
+                            let ps = self.value_to_string(p, ctx);
+                            let vs = self.value_to_string(v, ctx);
+                            set_inline_style_prop(self.dom, nid, &ps, &vs);
+                            self.state.dom_dirty = true;
+                        }
+                        Ok(Value::UNDEFINED)
+                    }
+                    "getPropertyValue" => {
+                        let ps = args
+                            .first()
+                            .map(|&v| self.value_to_string(v, ctx))
+                            .unwrap_or_default();
+                        let val = get_inline_style_prop(self.dom, nid, &ps);
+                        Ok(ctx.alloc_string(&val))
+                    }
+                    "removeProperty" => {
+                        let ps = args
+                            .first()
+                            .map(|&v| self.value_to_string(v, ctx))
+                            .unwrap_or_default();
+                        let old = get_inline_style_prop(self.dom, nid, &ps);
+                        set_inline_style_prop(self.dom, nid, &ps, "");
+                        self.state.dom_dirty = true;
+                        Ok(ctx.alloc_string(&old))
+                    }
+                    _ => Ok(Value::UNDEFINED),
+                }
+            }
+            HandleKind::Event(eid) => match name.as_str() {
+                "preventDefault" => {
+                    if let Some(ev) = self.state.events.get_mut(eid as usize) {
+                        ev.default_prevented = true;
+                    }
+                    Ok(Value::UNDEFINED)
+                }
+                "stopPropagation" | "stopImmediatePropagation" => {
+                    if let Some(ev) = self.state.events.get_mut(eid as usize) {
+                        ev.propagation_stopped = true;
+                    }
+                    Ok(Value::UNDEFINED)
+                }
+                _ => Ok(Value::UNDEFINED),
+            },
+            HandleKind::CustomElements => match name.as_str() {
+                "define" => {
+                    if let (Some(&tag_v), Some(&ctor)) = (args.first(), args.get(1)) {
+                        let tag = self.value_to_string(tag_v, ctx).to_ascii_lowercase();
+                        self.state.custom_elements.insert(tag.clone(), ctor);
+                        self.state.pending_upgrades.push((tag, ctor));
+                    }
+                    Ok(Value::UNDEFINED)
+                }
+                "get" => {
+                    let tag = args
+                        .first()
+                        .map(|&v| self.value_to_string(v, ctx))
+                        .unwrap_or_default();
+                    Ok(self
+                        .state
+                        .custom_elements
+                        .get(&tag)
+                        .copied()
+                        .unwrap_or(Value::UNDEFINED))
+                }
+                _ => Ok(Value::UNDEFINED),
+            },
+            HandleKind::MediaQueryList(_) => Ok(Value::UNDEFINED),
+            HandleKind::History => Ok(Value::UNDEFINED),
+            HandleKind::Navigator | HandleKind::Dataset(_) => Ok(Value::UNDEFINED),
+        }
+    }
+
+    fn console_log(&mut self, text: &str) {
+        self.state.logs.push(text.to_string());
+    }
+}

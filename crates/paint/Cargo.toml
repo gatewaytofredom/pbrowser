@@ -1,0 +1,12 @@
+[package]
+name = "paint"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+layout = { path = "../layout" }
+fontdue = "0.9"
+png = "0.17"
+
+[dev-dependencies]
+css = { path = "../css" }

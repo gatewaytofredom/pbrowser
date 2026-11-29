@@ -1,0 +1,12 @@
+[package]
+name = "compat-audit"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+core-arena = { path = "../core-arena" }
+css = { path = "../css" }
+layout = { path = "../layout" }
+
+[dev-dependencies]
+html = { path = "../html" }

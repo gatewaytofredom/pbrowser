@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<link rel="match" href="../expected/hlist-pseudo-after-dots-ref.html">
+<style>
+  body { margin: 8px; font-size: 16px; }
+  ul { margin: 0; padding: 0; list-style: none; }
+  li { display: inline; }
+  li::after { content: "\a0 · "; font-weight: bold; }
+  li:last-child::after { content: none; }
+  p::before { content: "Note: "; font-weight: bold; }
+</style>
+<ul>
+  <li>Alpha</li>
+  <li>Beta</li>
+  <li>Gamma</li>
+</ul>
+<p>Hello world</p>

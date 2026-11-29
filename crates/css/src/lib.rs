@@ -1,0 +1,690 @@
+//! CSS 1 (+ practical CSS 2.1) parser, bloom-accelerated selector matcher, cascade,
+//! inheritance, UA stylesheet, and cache-line-aligned `StyleTable`.
+
+pub mod cascade;
+pub mod color;
+pub mod math;
+pub mod media;
+pub mod parser;
+pub mod properties;
+pub mod style;
+pub mod ua;
+pub mod vars;
+
+pub use cascade::{
+    CompiledStylesheet, InteractionState, compute_styles, compute_styles_compiled,
+    compute_styles_from_css, element_matches, query_selector, query_selector_all,
+};
+pub use color::{parse_color, parse_legacy_html_color};
+pub use math::{
+    MathContext, MathExpr, MathResult, eval_math_length, eval_math_px, parse_math_expr,
+    resolve_math_tokens,
+};
+pub use parser::{
+    AttrOp, AttrSelector, Combinator, ComplexSelector, CompoundSelector, Declaration, PseudoClass,
+    PseudoElement, Specificity, StyleRule, Stylesheet, extract_stylesheet_imports,
+    parse_complex_selector, parse_declarations, parse_inline_declarations, parse_selector_list,
+    parse_stylesheet,
+};
+pub use style::{
+    BorderCollapse, BorderStyle, BoxSizing, BoxStyle, Clear, Color, CompactLength, Display, Float,
+    FontFamily, FontStyle, GridStyle, GridTrack, InheritedStyle, ListStyleType, Overflow, Position,
+    PseudoElementStyle, StyleStats, StyleTable, TextAlign, TextDecoration, Transform2D,
+    VerticalAlign, Viewport, Visibility, WhiteSpace,
+};
+pub use ua::UA_STYLESHEET;
+pub use vars::{CustomPropertyTable, is_custom_property};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_arena::DomArena;
+
+    #[test]
+    fn struct_size_invariants() {
+        assert!(
+            std::mem::size_of::<InheritedStyle>() <= 32,
+            "InheritedStyle size {} > 32",
+            std::mem::size_of::<InheritedStyle>()
+        );
+        assert!(
+            std::mem::size_of::<BoxStyle>() <= 64,
+            "BoxStyle size {} > 64",
+            std::mem::size_of::<BoxStyle>()
+        );
+    }
+
+    #[test]
+    fn compact_length_roundtrip() {
+        assert!(CompactLength::AUTO.is_auto());
+        assert!(CompactLength::NONE.is_none());
+        assert_eq!(CompactLength::AUTO.resolve(800.0), None);
+
+        let px = CompactLength::px(123.5);
+        assert_eq!(px.to_px_raw(), Some(123.5));
+        assert_eq!(px.resolve(800.0), Some(123.5));
+
+        let neg = CompactLength::px(-42.0);
+        assert_eq!(neg.to_px_raw(), Some(-42.0));
+
+        let pct = CompactLength::percent(85.0);
+        assert_eq!(pct.to_percent_raw(), Some(85.0));
+        assert!((pct.resolve(1000.0).unwrap() - 850.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn color_parsing_formats() {
+        assert_eq!(parse_color("#f0a"), Some(Color::rgb(255, 0, 170)));
+        assert_eq!(parse_color("#112233"), Some(Color::rgb(0x11, 0x22, 0x33)));
+        assert_eq!(parse_color("#f008"), Some(Color::rgba(255, 0, 0, 0x88)));
+        assert_eq!(
+            parse_color("#11223380"),
+            Some(Color::rgba(0x11, 0x22, 0x33, 0x80))
+        );
+        assert_eq!(parse_color("rgb(10, 20, 30)"), Some(Color::rgb(10, 20, 30)));
+        assert_eq!(
+            parse_color("rgba(10, 20, 30, 0.5)"),
+            Some(Color::rgba(10, 20, 30, 128))
+        );
+        assert_eq!(parse_color("transparent"), Some(Color::TRANSPARENT));
+        assert_eq!(parse_color("rebeccapurple"), Some(Color::rgb(102, 51, 153)));
+        assert_eq!(
+            parse_legacy_html_color("ff6600"),
+            Some(Color::rgb(255, 102, 0))
+        );
+        assert_eq!(
+            parse_color("light-dark(#eee, #222)"),
+            Some(Color::rgb(0xee, 0xee, 0xee))
+        );
+        assert_eq!(
+            parse_color("light-dark(rgb(10, 20, 30), rgb(40, 50, 60))"),
+            Some(Color::rgb(10, 20, 30))
+        );
+        // HSL / HSLA (legacy comma and CSS Color 4 space/slash syntax)
+        assert_eq!(parse_color("hsl(0, 0%, 0%)"), Some(Color::rgb(0, 0, 0)));
+        assert_eq!(parse_color("hsl(0, 0%, 100%)"), Some(Color::rgb(255, 255, 255)));
+        assert_eq!(parse_color("hsl(0, 100%, 50%)"), Some(Color::rgb(255, 0, 0)));
+        assert_eq!(parse_color("hsl(120deg, 100%, 50%)"), Some(Color::rgb(0, 255, 0)));
+        assert_eq!(parse_color("hsl(0.5turn 100% 50% / 50%)"), Some(Color::rgba(0, 255, 255, 128)));
+        assert_eq!(parse_color("hsla(240, 100%, 50%, 0.5)"), Some(Color::rgba(0, 0, 255, 128)));
+        assert_eq!(parse_color("hsl(-120, 100%, 50%)"), Some(Color::rgb(0, 0, 255)));
+        // Rust Book `.light` theme callout colors
+        assert_eq!(parse_color("hsl(197, 37%, 96%)"), Some(Color::rgb(241, 246, 249)));
+        assert_eq!(parse_color("hsl(197, 37%, 91%)"), Some(Color::rgb(224, 236, 241)));
+    }
+
+    #[test]
+    fn ua_pre_font_size_and_table_text_align_reset() {
+        let mut dom = DomArena::new();
+        let doc = dom.push_document();
+        let html = dom.push_element(doc, "html", &[]);
+        let body = dom.push_element(html, "body", &[]);
+        let pre = dom.push_element(body, "pre", &[]);
+        let center = dom.push_element(body, "center", &[]);
+        let table_el = dom.push_element(center, "table", &[]);
+        let tr = dom.push_element(table_el, "tr", &[]);
+        let td = dom.push_element(tr, "td", &[]);
+        dom.finalize_tree();
+
+        let table = compute_styles_from_css(
+            &dom,
+            &["html { background: light-dark(#eee, #222); }"],
+            Viewport::default(),
+            InteractionState::default(),
+        );
+        assert_eq!(table.inherited(pre).font_size, 13.0);
+        assert_eq!(table.inherited(center).text_align, TextAlign::Center);
+        assert_eq!(table.inherited(table_el).text_align, TextAlign::Left);
+        assert_eq!(table.inherited(td).text_align, TextAlign::Left);
+        assert_eq!(
+            table.box_style(html).background_color,
+            Color::rgb(0xee, 0xee, 0xee)
+        );
+    }
+
+    #[test]
+    fn stylesheet_parser_media_and_error_recovery() {
+        let css = r#"
+            /* leading comment */
+            @charset "utf-8";
+            @keyframes spin { from { opacity: 0; } to { opacity: 1; } }
+            @font-face { font-family: "Test"; src: url("x.woff2"); }
+            @supports (display: subgrid) { .ignored { color: red; } }
+            @media print { body { color: purple; } }
+            @media screen and (min-width: 800px) {
+                div.card { width: 600px; margin: 0 auto; }
+            }
+            @media screen and (max-width: 500px) {
+                div.card { width: 100%; }
+            }
+            p { color: #333 !important; padding: 4px 8px; }
+        "#;
+        let sheet = parse_stylesheet(css, Viewport { width: 1280.0, height: 800.0 });
+        assert_eq!(sheet.rules.len(), 2);
+        assert_eq!(sheet.rules[0].declarations.len(), 2);
+        assert_eq!(sheet.rules[1].declarations[0].important, true);
+    }
+
+    #[test]
+    fn specificity_cascade_important_and_inline() {
+        let mut dom = DomArena::new();
+        let doc = dom.push_document();
+        let html = dom.push_element(doc, "html", &[]);
+        let body = dom.push_element(html, "body", &[]);
+        let p = dom.push_element(
+            body,
+            "p",
+            &[("id", "lead"), ("class", "intro"), ("style", "color: green")],
+        );
+        let p2 = dom.push_element(body, "p", &[("id", "lead2"), ("class", "intro")]);
+        dom.finalize_tree();
+
+        let css = r#"
+            p { color: black; font-size: 14px; }
+            .intro { color: blue; font-size: 18px !important; }
+            #lead { color: red; }
+            #lead2 { color: red; font-size: 20px; }
+        "#;
+        let table = compute_styles_from_css(
+            &dom,
+            &[css],
+            Viewport::default(),
+            InteractionState::default(),
+        );
+
+        // Inline style overrides #lead for `color`, while `!important` on `.intro` wins for `font-size`.
+        assert_eq!(table.inherited(p).color, Color::rgb(0, 128, 0));
+        assert_eq!(table.inherited(p).font_size, 18.0);
+
+        // `#lead2` beats `.intro` for `color`, but `.intro`'s `!important` beats `#lead2` for `font-size`.
+        assert_eq!(table.inherited(p2).color, Color::rgb(255, 0, 0));
+        assert_eq!(table.inherited(p2).font_size, 18.0);
+    }
+
+    #[test]
+    fn combinators_pseudo_classes_and_attrs() {
+        let mut dom = DomArena::new();
+        let doc = dom.push_document();
+        let html = dom.push_element(doc, "html", &[]);
+        let body = dom.push_element(html, "body", &[]);
+        let ul = dom.push_element(body, "ul", &[("class", "menu")]);
+        let li1 = dom.push_element(ul, "li", &[]);
+        let a1 = dom.push_element(li1, "a", &[("href", "https://example.com")]);
+        let li2 = dom.push_element(ul, "li", &[]);
+        let inp = dom.push_element(li2, "input", &[("type", "submit")]);
+        dom.finalize_tree();
+
+        let css = r#"
+            ul.menu > li:first-child { background-color: #eeeeee; }
+            li + li { margin-top: 10px; }
+            ul a[href]:link { color: #ff0000; }
+            input[type="submit"] { background-color: #cccccc; }
+        "#;
+        let table = compute_styles_from_css(
+            &dom,
+            &[css],
+            Viewport::default(),
+            InteractionState::default(),
+        );
+
+        assert_eq!(
+            table.box_style(li1).background_color,
+            Color::rgb(0xee, 0xee, 0xee)
+        );
+        assert_eq!(table.box_style(li2).margin_top().to_px_raw(), Some(10.0));
+        assert_eq!(table.inherited(a1).color, Color::rgb(255, 0, 0));
+        assert_eq!(
+            table.box_style(inp).background_color,
+            Color::rgb(0xcc, 0xcc, 0xcc)
+        );
+    }
+
+    #[test]
+    fn bloom_fast_reject_stats_and_no_false_negatives() {
+        let mut dom = DomArena::new();
+        let doc = dom.push_document();
+        let html = dom.push_element(doc, "html", &[]);
+        let body = dom.push_element(html, "body", &[]);
+        let mut target_nodes = Vec::new();
+        for i in 0..100 {
+            let cls = if i % 10 == 0 { "special" } else { "plain" };
+            let n = dom.push_element(body, "div", &[("class", cls)]);
+            if i % 10 == 0 {
+                target_nodes.push(n);
+            }
+        }
+        dom.finalize_tree();
+
+        let css = r#"
+            .special { background-color: #123456; }
+            .plain { color: #222222; }
+        "#;
+        let table = compute_styles_from_css(
+            &dom,
+            &[css],
+            Viewport::default(),
+            InteractionState::default(),
+        );
+
+        for n in target_nodes {
+            assert_eq!(
+                table.box_style(n).background_color,
+                Color::rgb(0x12, 0x34, 0x56)
+            );
+        }
+        assert!(table.stats.bloom_checks > 0);
+        assert!(table.stats.bloom_rejects > 0);
+        assert!(table.stats.bloom_reject_rate() > 0.3);
+    }
+
+    #[test]
+    fn ua_stylesheet_and_presentational_hints() {
+        let mut dom = DomArena::new();
+        let doc = dom.push_document();
+        let html = dom.push_element(doc, "html", &[]);
+        let head = dom.push_element(html, "head", &[]);
+        let script = dom.push_element(head, "script", &[]);
+        let body = dom.push_element(html, "body", &[("bgcolor", "#f6f6ef")]);
+        let table_el = dom.push_element(
+            body,
+            "table",
+            &[
+                ("width", "85%"),
+                ("align", "center"),
+                ("cellpadding", "4"),
+                ("cellspacing", "0"),
+                ("border", "1"),
+            ],
+        );
+        let tr = dom.push_element(table_el, "tr", &[]);
+        let td = dom.push_element(tr, "td", &[("bgcolor", "ff6600")]);
+        let h1 = dom.push_element(body, "h1", &[]);
+        dom.finalize_tree();
+
+        let table = compute_styles_from_css(
+            &dom,
+            &[],
+            Viewport::default(),
+            InteractionState::default(),
+        );
+
+        assert_eq!(table.box_style(head).display, Display::None);
+        assert_eq!(table.box_style(script).display, Display::None);
+        assert_eq!(
+            table.box_style(body).background_color,
+            Color::rgb(0xf6, 0xf6, 0xef)
+        );
+        assert_eq!(table.box_style(table_el).display, Display::Table);
+        assert_eq!(table.box_style(table_el).width.to_percent_raw(), Some(85.0));
+        assert!(table.box_style(table_el).margin_left().is_auto());
+        assert!(table.box_style(table_el).margin_right().is_auto());
+        assert_eq!(table.inherited(table_el).border_spacing_px(), 0.0);
+        assert_eq!(table.box_style(table_el).border_top_px(), 1.0);
+        assert_eq!(table.box_style(td).padding_left().to_px_raw(), Some(4.0));
+        assert_eq!(table.box_style(td).border_top_px(), 1.0);
+        assert_eq!(
+            table.box_style(td).background_color,
+            Color::rgb(0xff, 0x66, 0x00)
+        );
+        assert_eq!(table.inherited(h1).font_size, 32.0);
+        assert!(table.inherited(h1).line_height >= 35.0);
+        assert!(table.inherited(h1).is_bold());
+    }
+
+    #[test]
+    fn shorthands_and_inheritance() {
+        let mut dom = DomArena::new();
+        let doc = dom.push_document();
+        let html = dom.push_element(doc, "html", &[]);
+        let body = dom.push_element(html, "body", &[]);
+        let div = dom.push_element(body, "div", &[]);
+        let text = dom.push_text(div, "hello");
+        dom.finalize_tree();
+
+        let css = r#"
+            div {
+                margin: 10px 20px 30px;
+                padding: 5px 15px;
+                border: 2px solid #00ff00;
+                background: url(foo.png) no-repeat #abcdef;
+                font: italic bold 20px/1.5 monospace;
+                list-style: square inside;
+            }
+        "#;
+        let table = compute_styles_from_css(
+            &dom,
+            &[css],
+            Viewport::default(),
+            InteractionState::default(),
+        );
+
+        let b = table.box_style(div);
+        assert_eq!(b.margin_top().to_px_raw(), Some(10.0));
+        assert_eq!(b.margin_right().to_px_raw(), Some(20.0));
+        assert_eq!(b.margin_bottom().to_px_raw(), Some(30.0));
+        assert_eq!(b.margin_left().to_px_raw(), Some(20.0));
+        assert_eq!(b.padding_top().to_px_raw(), Some(5.0));
+        assert_eq!(b.padding_right().to_px_raw(), Some(15.0));
+        assert_eq!(b.border_top_px(), 2.0);
+        assert_eq!(b.border_color, Color::rgb(0, 255, 0));
+        assert_eq!(b.background_color, Color::rgb(0xab, 0xcd, 0xef));
+
+        let inh = table.inherited(text);
+        assert_eq!(inh.font_style, FontStyle::Italic);
+        assert_eq!(inh.font_weight, 700);
+        assert_eq!(inh.font_size, 20.0);
+        assert_eq!(inh.line_height, 30.0);
+        assert_eq!(inh.font_family, FontFamily::Monospace);
+        assert_eq!(inh.list_style_type, ListStyleType::Square);
+    }
+
+    #[test]
+    fn custom_properties_inheritance_fallback_and_cycles_e2e() {
+        let mut dom = DomArena::new();
+        let doc = dom.push_document();
+        let html = dom.push_element(doc, "html", &[]);
+        let body = dom.push_element(html, "body", &[]);
+        let card = dom.push_element(body, "div", &[("class", "card")]);
+        let badge = dom.push_element(
+            card,
+            "span",
+            &[("class", "badge"), ("style", "--fg: #00aa00")],
+        );
+        let cyclic = dom.push_element(body, "div", &[("class", "cyclic")]);
+        dom.finalize_tree();
+
+        let css = r#"
+            :root {
+                --bg: #f5f5f5;
+                --fg: #222222;
+                --pad: 12px;
+                --alias-bg: var(--bg);
+            }
+            .card {
+                background-color: var(--alias-bg);
+                color: var(--fg);
+                padding: var(--pad) var(--missing-pad, 24px);
+            }
+            .badge {
+                color: var(--fg);
+                background-color: var(--does-not-exist);
+            }
+            .cyclic {
+                --a: var(--b);
+                --b: var(--a);
+                color: var(--a, #ff0000);
+            }
+        "#;
+
+        let table = compute_styles_from_css(
+            &dom,
+            &[css],
+            Viewport::default(),
+            InteractionState::default(),
+        );
+
+        assert_eq!(
+            table.box_style(card).background_color,
+            Color::rgb(0xf5, 0xf5, 0xf5)
+        );
+        assert_eq!(table.inherited(card).color, Color::rgb(0x22, 0x22, 0x22));
+        assert_eq!(table.box_style(card).padding_top().to_px_raw(), Some(12.0));
+        assert_eq!(table.box_style(card).padding_right().to_px_raw(), Some(24.0));
+
+        // Inline `--fg: #00aa00` overrides inherited `--fg`
+        assert_eq!(table.inherited(badge).color, Color::rgb(0x00, 0xaa, 0x00));
+        // Unresolved `var(--does-not-exist)` without fallback is ignored (transparent default)
+        assert_eq!(table.box_style(badge).background_color, Color::TRANSPARENT);
+
+        // Cyclic custom properties fall back to #ff0000
+        assert_eq!(table.inherited(cyclic).color, Color::rgb(0xff, 0x00, 0x00));
+    }
+
+    #[test]
+    fn math_functions_calc_min_max_clamp_and_var_composition_e2e() {
+        let mut dom = DomArena::new();
+        let doc = dom.push_document();
+        let html = dom.push_element(doc, "html", &[]);
+        let body = dom.push_element(html, "body", &[]);
+        let box1 = dom.push_element(body, "div", &[("class", "box1")]);
+        let box2 = dom.push_element(body, "div", &[("class", "box2")]);
+        dom.finalize_tree();
+
+        let css = r#"
+            :root {
+                font-size: 20px;
+                --gutter: 1rem;
+            }
+            .box1 {
+                font-size: clamp(14px, 2vw, 24px);
+                width: calc(2em + var(--gutter));
+                padding-inline: min(50px, 2rem);
+                margin-top: max(10px, 5vh);
+            }
+            .box2 {
+                width: calc(100% / 4);
+                height: calc(50vh - 10px);
+            }
+        "#;
+
+        let vp = Viewport {
+            width: 1000.0,
+            height: 800.0,
+        };
+        let table = compute_styles_from_css(&dom, &[css], vp, InteractionState::default());
+
+        // 2vw of 1000px = 20px, clamped in [14, 24] -> 20px
+        assert_eq!(table.inherited(box1).font_size, 20.0);
+        // 2em (40px) + 1rem (20px) = 60px
+        assert_eq!(table.box_style(box1).width.to_px_raw(), Some(60.0));
+        // min(50px, 2rem=40px) = 40px
+        assert_eq!(table.box_style(box1).padding_left().to_px_raw(), Some(40.0));
+        assert_eq!(
+            table.box_style(box1).padding_right().to_px_raw(),
+            Some(40.0)
+        );
+        // max(10px, 5vh=40px) = 40px
+        assert_eq!(table.box_style(box1).margin_top().to_px_raw(), Some(40.0));
+
+        // Pure percentage calc preserved
+        assert_eq!(table.box_style(box2).width.to_percent_raw(), Some(25.0));
+        // 50vh (400px) - 10px = 390px
+        assert_eq!(table.box_style(box2).height.to_px_raw(), Some(390.0));
+    }
+
+    #[test]
+    fn grid_style_tracks_placement_gaps_and_supports_grid() {
+        let mut dom = DomArena::new();
+        let doc = dom.push_document();
+        let html = dom.push_element(doc, "html", &[]);
+        let body = dom.push_element(html, "body", &[]);
+        let grid = dom.push_element(body, "div", &[("class", "layout")]);
+        let inline_grid = dom.push_element(body, "div", &[("class", "inline-grid")]);
+        let item1 = dom.push_element(grid, "div", &[("class", "item1")]);
+        let item2 = dom.push_element(grid, "div", &[("class", "item2")]);
+        let item3 = dom.push_element(grid, "div", &[("class", "item3")]);
+        let plain = dom.push_element(body, "div", &[]);
+        dom.finalize_tree();
+
+        let css = r#"
+            @supports (display: grid) {
+                .layout {
+                    display: grid;
+                    grid-template-columns: 200px repeat(2, 1fr) minmax(100px, 300px) 25% auto;
+                    grid-template-rows: min-content minmax(0, 1fr) max-content;
+                    gap: 12px 24px;
+                }
+            }
+            .inline-grid {
+                display: inline-grid;
+                grid-template-columns: [start] repeat(3, minmax(0, 1fr)) [end];
+                row-gap: 8px;
+                column-gap: 16px;
+            }
+            .item1 {
+                grid-column: 1 / 3;
+                grid-row: 2;
+            }
+            .item2 {
+                grid-column: 2 / span 3;
+                grid-row: 1 / -1;
+            }
+            .item3 {
+                grid-column: span 2;
+            }
+        "#;
+
+        let table = compute_styles_from_css(
+            &dom,
+            &[css],
+            Viewport::default(),
+            InteractionState::default(),
+        );
+
+        assert_eq!(table.box_style(grid).display, Display::Grid);
+        assert!(table.box_style(grid).is_grid_container());
+        let gs = table.grid_style(grid).expect("grid should have GridStyle");
+        assert_eq!(
+            gs.template_columns,
+            vec![
+                GridTrack::Px(200.0),
+                GridTrack::Fr(1.0),
+                GridTrack::Fr(1.0),
+                GridTrack::MinMax(100.0, 300.0),
+                GridTrack::Percent(25.0),
+                GridTrack::Auto,
+            ]
+        );
+        assert_eq!(
+            gs.template_rows,
+            vec![
+                GridTrack::MinContent,
+                GridTrack::Fr(1.0),
+                GridTrack::MaxContent,
+            ]
+        );
+        assert_eq!(gs.row_gap, 12.0);
+        assert_eq!(gs.column_gap, 24.0);
+
+        assert_eq!(table.box_style(inline_grid).display, Display::InlineGrid);
+        let igs = table
+            .grid_style(inline_grid)
+            .expect("inline-grid should have GridStyle");
+        assert_eq!(
+            igs.template_columns,
+            vec![GridTrack::Fr(1.0), GridTrack::Fr(1.0), GridTrack::Fr(1.0)]
+        );
+        assert_eq!(igs.row_gap, 8.0);
+        assert_eq!(igs.column_gap, 16.0);
+
+        let g1 = table.grid_style(item1).expect("item1 should have GridStyle");
+        assert_eq!(g1.column_start, Some(1));
+        assert_eq!(g1.column_end, Some(3));
+        assert_eq!(g1.row_start, Some(2));
+        assert_eq!(g1.row_end, None);
+
+        let g2 = table.grid_style(item2).expect("item2 should have GridStyle");
+        assert_eq!(g2.column_start, Some(2));
+        assert_eq!(g2.column_end, Some(5));
+        assert_eq!(g2.row_start, Some(1));
+        assert_eq!(g2.row_end, Some(-1));
+
+        let g3 = table.grid_style(item3).expect("item3 should have GridStyle");
+        assert_eq!(g3.column_start, None);
+        assert_eq!(g3.column_end, Some(2));
+
+        // Sparse side-table: plain element has no GridStyle entry
+        assert_eq!(table.grid_style(plain), None);
+    }
+
+    #[test]
+    fn z_index_side_table_and_table_display_values() {
+        let mut dom = DomArena::new();
+        let doc = dom.push_document();
+        let html = dom.push_element(doc, "html", &[]);
+        let body = dom.push_element(html, "body", &[]);
+        let overlay = dom.push_element(body, "div", &[("class", "overlay")]);
+        let behind = dom.push_element(body, "div", &[("class", "behind")]);
+        let zero = dom.push_element(body, "div", &[("class", "zero")]);
+        let reset = dom.push_element(body, "div", &[("class", "overlay reset")]);
+        let row = dom.push_element(body, "div", &[("class", "tbl-row")]);
+        let cell = dom.push_element(row, "div", &[("class", "tbl-cell")]);
+        dom.finalize_tree();
+
+        let css = r#"
+            .overlay { position: absolute; z-index: 100; }
+            .behind { position: relative; z-index: -5; }
+            .zero { position: relative; z-index: 0; }
+            .reset { z-index: auto; }
+            .tbl-row { display: table-row; }
+            .tbl-cell { display: table-cell; }
+        "#;
+
+        let table = compute_styles_from_css(
+            &dom,
+            &[css],
+            Viewport::default(),
+            InteractionState::default(),
+        );
+
+        assert_eq!(table.z_index(overlay), Some(100));
+        assert_eq!(table.z_index(behind), Some(-5));
+        assert_eq!(table.z_index(zero), Some(0));
+        assert_eq!(table.z_index(reset), None);
+        assert_eq!(table.z_index(body), None);
+
+        assert_eq!(table.box_style(row).display, Display::TableRow);
+        assert_eq!(table.box_style(cell).display, Display::TableCell);
+    }
+
+    #[test]
+    fn python_and_sqlite_navbar_css_rules() {
+        // Verify python.org `<link media="not print, braille, embossed, speech, tty">`
+        assert!(media::media_query_matches(
+            "not print, braille, embossed, speech, tty",
+            Viewport::default()
+        ));
+
+        let mut dom = DomArena::new();
+        let doc = dom.push_document();
+        let html = dom.push_element(doc, "html", &[]);
+        let body = dom.push_element(html, "body", &[]);
+        let nav = dom.push_element(body, "nav", &[("class", "meta-navigation")]);
+        let ul = dom.push_element(nav, "ul", &[]);
+        let li = dom.push_element(ul, "li", &[]);
+        let subnav = dom.push_element(li, "ul", &[("class", "subnav")]);
+        let menu = dom.push_element(body, "div", &[("class", "menu mainmenu")]);
+        let mul = dom.push_element(menu, "ul", &[]);
+        let mli = dom.push_element(mul, "li", &[]);
+        let mobile = dom.push_element(mul, "li", &[("class", "mobileonly")]);
+        let search = dom.push_element(mul, "li", &[("class", "search")]);
+        dom.finalize_tree();
+
+        let css = r#"
+            @media (min-width: 40em) {
+                .meta-navigation li { float: left; width: 16.6666667%; }
+            }
+            .subnav { position: absolute; z-index: 100; }
+            .mainmenu ul { background-color: #044a64; border-radius: 8px; overflow: hidden; }
+            .mainmenu ul li { float: left; }
+            .mainmenu ul li.search { float: right; }
+            @media screen and (min-width: 600px) {
+                .mobileonly { display: none; }
+            }
+        "#;
+
+        let table = compute_styles_from_css(
+            &dom,
+            &[css],
+            Viewport::default(),
+            InteractionState::default(),
+        );
+
+        assert_eq!(table.box_style(li).float, Float::Left);
+        assert_eq!(table.box_style(li).width.to_percent_raw(), Some(16.7));
+        assert_eq!(table.z_index(subnav), Some(100));
+        assert_eq!(table.box_style(mli).float, Float::Left);
+        assert_eq!(table.box_style(search).float, Float::Right);
+        assert_eq!(table.box_style(mobile).display, Display::None);
+    }
+}

@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<link rel="match" href="../expected/clear-left-right-both-ref.html">
+<style>
+  body { margin: 0; }
+  .wrap { width: 300px; background: #eee; }
+  .fl { float: left; width: 100px; height: 60px; background: #4a90d9; }
+  .fr { float: right; width: 100px; height: 100px; background: #d94a4a; }
+  .after-left { clear: left; height: 20px; background: #4ad97a; }
+  .after-both { clear: both; height: 20px; background: #d9b44a; }
+</style>
+<div class="wrap">
+  <div class="fl"></div>
+  <div class="fr"></div>
+  <div class="after-left"></div>
+  <div class="after-both"></div>
+</div>

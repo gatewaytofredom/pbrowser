@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<link rel="match" href="../expected/grid-named-areas-min-content-col-ref.html">
+<style>
+  body { margin: 0; }
+  .grid {
+    display: grid;
+    width: 600px;
+    grid-template: min-content 1fr / minmax(0, 500px) min-content;
+    grid-template-areas:
+      'titlebar columnEnd'
+      'content columnEnd';
+  }
+  .titlebar { grid-area: titlebar; background: #cce; height: 40px; }
+  .content { grid-area: content; background: #cec; height: 100px; }
+  .end { grid-area: columnEnd; width: 40px; background: #ecc; height: 140px; }
+</style>
+<div class="grid">
+  <div class="titlebar">Title</div>
+  <div class="content">Main article content with lots of text that must not inflate column 1</div>
+  <div class="end">End</div>
+</div>

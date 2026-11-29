@@ -1,0 +1,8 @@
+/target
+Cargo.lock
+AGENTS.md
+CLAUDE.md
+*.png
+*.ppm
+*.bmp
+.DS_Store

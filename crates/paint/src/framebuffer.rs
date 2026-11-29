@@ -1,0 +1,747 @@
+//! Fast 2D software framebuffer and drawing primitives.
+
+/// Pixel format is `0xFF_RR_GG_BB` (opaque alpha in top byte, compatible with
+/// `softbuffer` and `minifb` zero-copy blitting).
+#[derive(Debug, Clone)]
+pub struct Framebuffer {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u32>,
+}
+
+/// Integer clipping rectangle in framebuffer coordinates (`x0..x1`, `y0..y1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClipRect {
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+}
+
+impl ClipRect {
+    #[inline]
+    pub const fn new(x0: i32, y0: i32, x1: i32, y1: i32) -> Self {
+        Self { x0, y0, x1, y1 }
+    }
+
+    #[inline]
+    pub const fn full(width: u32, height: u32) -> Self {
+        Self {
+            x0: 0,
+            y0: 0,
+            x1: width as i32,
+            y1: height as i32,
+        }
+    }
+
+    #[inline]
+    pub fn intersect(self, other: Self) -> Self {
+        Self {
+            x0: self.x0.max(other.x0),
+            y0: self.y0.max(other.y0),
+            x1: self.x1.min(other.x1),
+            y1: self.y1.min(other.y1),
+        }
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.x0 >= self.x1 || self.y0 >= self.y1
+    }
+}
+
+/// Border stroke style for each of the four sides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StrokeStyle {
+    #[default]
+    None,
+    Solid,
+    Dashed,
+    Dotted,
+    Double,
+}
+
+/// Pack RGB into `0xFF_RR_GG_BB`.
+#[inline]
+pub const fn pack_rgb(r: u8, g: u8, b: u8) -> u32 {
+    0xFF00_0000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+}
+
+/// Fast integer alpha blend of `(r, g, b, a)` over an opaque `dst` (`0xFF_RR_GG_BB`).
+#[inline]
+pub const fn blend_over(dst: u32, r: u8, g: u8, b: u8, a: u8) -> u32 {
+    if a == 255 {
+        return pack_rgb(r, g, b);
+    }
+    if a == 0 {
+        return dst;
+    }
+    let alpha = a as u32;
+    let inv = 255 - alpha;
+
+    let dr = (dst >> 16) & 0xFF;
+    let dg = (dst >> 8) & 0xFF;
+    let db = dst & 0xFF;
+
+    // Exact rounding approximation for / 255: (v + 1 + (v >> 8)) >> 8
+    let rr = r as u32 * alpha + dr * inv + 128;
+    let rg = g as u32 * alpha + dg * inv + 128;
+    let rb = b as u32 * alpha + db * inv + 128;
+
+    let out_r = (rr + (rr >> 8)) >> 8;
+    let out_g = (rg + (rg >> 8)) >> 8;
+    let out_b = (rb + (rb >> 8)) >> 8;
+
+    0xFF00_0000 | (out_r << 16) | (out_g << 8) | out_b
+}
+
+impl Framebuffer {
+    /// Allocate a framebuffer filled with `bg_rgba` (typically opaque white).
+    pub fn new(width: u32, height: u32, bg_rgba: [u8; 4]) -> Self {
+        let len = (width as usize).saturating_mul(height as usize);
+        let fill = pack_rgb(bg_rgba[0], bg_rgba[1], bg_rgba[2]);
+        Self {
+            width,
+            height,
+            pixels: vec![fill; len],
+        }
+    }
+
+    /// Resize the framebuffer in place and clear to `bg_rgba`.
+    pub fn resize(&mut self, width: u32, height: u32, bg_rgba: [u8; 4]) {
+        self.width = width;
+        self.height = height;
+        let len = (width as usize).saturating_mul(height as usize);
+        let fill = pack_rgb(bg_rgba[0], bg_rgba[1], bg_rgba[2]);
+        self.pixels.resize(len, fill);
+        self.pixels.fill(fill);
+    }
+
+    /// Clear the entire framebuffer to an opaque RGB color.
+    #[inline]
+    pub fn clear(&mut self, rgba: [u8; 4]) {
+        let fill = pack_rgb(rgba[0], rgba[1], rgba[2]);
+        self.pixels.fill(fill);
+    }
+
+    #[inline]
+    pub const fn full_clip(&self) -> ClipRect {
+        ClipRect::full(self.width, self.height)
+    }
+
+    /// Fill an axis-aligned rectangle clipped to `clip`.
+    pub fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, rgba: [u8; 4], clip: ClipRect) {
+        if rgba[3] == 0 || w <= 0.0 || h <= 0.0 || clip.is_empty() {
+            return;
+        }
+        let x0 = (x.floor() as i32).max(clip.x0).max(0);
+        let y0 = (y.floor() as i32).max(clip.y0).max(0);
+        let x1 = ((x + w).ceil() as i32)
+            .min(clip.x1)
+            .min(self.width as i32);
+        let y1 = ((y + h).ceil() as i32)
+            .min(clip.y1)
+            .min(self.height as i32);
+
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+
+        let stride = self.width as usize;
+        let ux0 = x0 as usize;
+        let ux1 = x1 as usize;
+
+        if rgba[3] == 255 {
+            let color = pack_rgb(rgba[0], rgba[1], rgba[2]);
+            for row in y0..y1 {
+                let start = (row as usize) * stride + ux0;
+                let end = (row as usize) * stride + ux1;
+                self.pixels[start..end].fill(color);
+            }
+        } else {
+            let [r, g, b, a] = rgba;
+            for row in y0..y1 {
+                let start = (row as usize) * stride + ux0;
+                let end = (row as usize) * stride + ux1;
+                for px in &mut self.pixels[start..end] {
+                    *px = blend_over(*px, r, g, b, a);
+                }
+            }
+        }
+    }
+
+    /// Fill an axis-aligned rectangle with anti-aliased uniform `border_radius`, clipped to `clip`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_rounded_rect(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        rgba: [u8; 4],
+        clip: ClipRect,
+    ) {
+        if rgba[3] == 0 || w <= 0.0 || h <= 0.0 || clip.is_empty() {
+            return;
+        }
+        let r = radius.clamp(0.0, (w * 0.5).min(h * 0.5));
+        if r <= 0.5 {
+            self.fill_rect(x, y, w, h, rgba, clip);
+            return;
+        }
+
+        let x0 = (x.floor() as i32).max(clip.x0).max(0);
+        let y0 = (y.floor() as i32).max(clip.y0).max(0);
+        let x1 = ((x + w).ceil() as i32)
+            .min(clip.x1)
+            .min(self.width as i32);
+        let y1 = ((y + h).ceil() as i32)
+            .min(clip.y1)
+            .min(self.height as i32);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+
+        let stride = self.width as usize;
+        let [cr, cg, cb, ca] = rgba;
+        let opaque_color = pack_rgb(cr, cg, cb);
+
+        // Corner circle centers in framebuffer coordinates.
+        let left_cx = x + r;
+        let right_cx = x + w - r;
+        let top_cy = y + r;
+        let bot_cy = y + h - r;
+
+        let mid_y0 = (top_cy.ceil() as i32).clamp(y0, y1);
+        let mid_y1 = (bot_cy.floor() as i32).clamp(mid_y0, y1);
+        let mid_x0 = (left_cx.ceil() as i32).clamp(x0, x1);
+        let mid_x1 = (right_cx.floor() as i32).clamp(mid_x0, x1);
+
+        // Fast-path middle horizontal band (no corner rounding needed).
+        if mid_y0 < mid_y1 {
+            let ux0 = x0 as usize;
+            let ux1 = x1 as usize;
+            if ca == 255 {
+                for row in mid_y0..mid_y1 {
+                    let start = (row as usize) * stride + ux0;
+                    let end = (row as usize) * stride + ux1;
+                    self.pixels[start..end].fill(opaque_color);
+                }
+            } else {
+                for row in mid_y0..mid_y1 {
+                    let start = (row as usize) * stride + ux0;
+                    let end = (row as usize) * stride + ux1;
+                    for px in &mut self.pixels[start..end] {
+                        *px = blend_over(*px, cr, cg, cb, ca);
+                    }
+                }
+            }
+        }
+
+        // Top and bottom corner bands.
+        let mut draw_corner_band = |row_start: i32, row_end: i32| {
+            for py in row_start..row_end {
+                let fy = py as f32 + 0.5;
+                let dy = if fy < top_cy {
+                    top_cy - fy
+                } else if fy > bot_cy {
+                    fy - bot_cy
+                } else {
+                    0.0
+                };
+                let dst_row = (py as usize) * stride;
+
+                // Middle straight span between left and right corners.
+                if mid_x0 < mid_x1 {
+                    let start = dst_row + mid_x0 as usize;
+                    let end = dst_row + mid_x1 as usize;
+                    if ca == 255 {
+                        self.pixels[start..end].fill(opaque_color);
+                    } else {
+                        for px in &mut self.pixels[start..end] {
+                            *px = blend_over(*px, cr, cg, cb, ca);
+                        }
+                    }
+                }
+
+                // Left corner pixels.
+                for px in x0..mid_x0 {
+                    let fx = px as f32 + 0.5;
+                    let dx = (left_cx - fx).max(0.0);
+                    let dist = dx.hypot(dy) - r;
+                    let cov = (0.5 - dist).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        let eff_a = (ca as f32 * cov + 0.5) as u8;
+                        if eff_a > 0 {
+                            let di = dst_row + px as usize;
+                            self.pixels[di] = blend_over(self.pixels[di], cr, cg, cb, eff_a);
+                        }
+                    }
+                }
+
+                // Right corner pixels.
+                for px in mid_x1..x1 {
+                    let fx = px as f32 + 0.5;
+                    let dx = (fx - right_cx).max(0.0);
+                    let dist = dx.hypot(dy) - r;
+                    let cov = (0.5 - dist).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        let eff_a = (ca as f32 * cov + 0.5) as u8;
+                        if eff_a > 0 {
+                            let di = dst_row + px as usize;
+                            self.pixels[di] = blend_over(self.pixels[di], cr, cg, cb, eff_a);
+                        }
+                    }
+                }
+            }
+        };
+
+        draw_corner_band(y0, mid_y0);
+        draw_corner_band(mid_y1, y1);
+    }
+
+    /// Draw a 4-sided box border with optional anti-aliased uniform `border_radius`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_rounded_border(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        widths: [f32; 4],
+        colors: [[u8; 4]; 4],
+        styles: [StrokeStyle; 4],
+        radius: f32,
+        clip: ClipRect,
+    ) {
+        if w <= 0.0 || h <= 0.0 || clip.is_empty() {
+            return;
+        }
+        let r = radius.clamp(0.0, (w * 0.5).min(h * 0.5));
+        if r <= 0.5 {
+            self.draw_border(x, y, w, h, widths, colors, styles, clip);
+            return;
+        }
+
+        let [wt, wr, wb, wl] = widths;
+        let uniform_solid = wt > 0.0
+            && (wt - wr).abs() < 0.01
+            && (wt - wb).abs() < 0.01
+            && (wt - wl).abs() < 0.01
+            && styles.iter().all(|&s| s == StrokeStyle::Solid)
+            && colors[0] == colors[1]
+            && colors[0] == colors[2]
+            && colors[0] == colors[3];
+
+        if !uniform_solid {
+            self.draw_border(x, y, w, h, widths, colors, styles, clip);
+            return;
+        }
+
+        let rgba = colors[0];
+        if rgba[3] == 0 {
+            return;
+        }
+        let bw = wt;
+        let x0 = (x.floor() as i32).max(clip.x0).max(0);
+        let y0 = (y.floor() as i32).max(clip.y0).max(0);
+        let x1 = ((x + w).ceil() as i32)
+            .min(clip.x1)
+            .min(self.width as i32);
+        let y1 = ((y + h).ceil() as i32)
+            .min(clip.y1)
+            .min(self.height as i32);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+
+        // Corner margin covers both the outer radius and border thickness.
+        let cs = r.max(bw);
+        let cx_left = ((x + cs).ceil() as i32).clamp(x0, x1);
+        let cx_right = ((x + w - cs).floor() as i32).clamp(cx_left, x1);
+        let cy_top = ((y + cs).ceil() as i32).clamp(y0, y1);
+        let cy_bot = ((y + h - cs).floor() as i32).clamp(cy_top, y1);
+
+        // Straight segments strictly outside the 4 corner squares (zero double-blending).
+        if cx_left < cx_right {
+            let top_clip = ClipRect::new(cx_left, y0, cx_right, y1).intersect(clip);
+            self.fill_rect(x, y, w, bw, rgba, top_clip);
+            self.fill_rect(x, y + h - bw, w, bw, rgba, top_clip);
+        }
+        if cy_top < cy_bot {
+            let side_clip = ClipRect::new(x0, cy_top, x1, cy_bot).intersect(clip);
+            self.fill_rect(x, y, bw, h, rgba, side_clip);
+            self.fill_rect(x + w - bw, y, bw, h, rgba, side_clip);
+        }
+
+        // Anti-aliased SDF ring in the 4 corner squares.
+        let outer_hx = w * 0.5;
+        let outer_hy = h * 0.5;
+        let mid_x = x + outer_hx;
+        let mid_y = y + outer_hy;
+        let inner_hx = (outer_hx - bw).max(0.0);
+        let inner_hy = (outer_hy - bw).max(0.0);
+        let inner_r = (r - bw).max(0.0).min(inner_hx.min(inner_hy));
+        let has_inner = inner_hx > 0.0 && inner_hy > 0.0;
+
+        let stride = self.width as usize;
+        let [cr, cg, cb, ca] = rgba;
+
+        let corner_boxes = [
+            (x0, y0, cx_left, cy_top),
+            (cx_right, y0, x1, cy_top),
+            (x0, cy_bot, cx_left, y1),
+            (cx_right, cy_bot, x1, y1),
+        ];
+
+        for (bx0, by0, bx1, by1) in corner_boxes {
+            if bx0 >= bx1 || by0 >= by1 {
+                continue;
+            }
+            for py in by0..by1 {
+                let ay = ((py as f32 + 0.5) - mid_y).abs();
+                let dst_row = (py as usize) * stride;
+                for px in bx0..bx1 {
+                    let ax = ((px as f32 + 0.5) - mid_x).abs();
+                    let sd_outer = sd_rounded_box(ax, ay, outer_hx, outer_hy, r);
+                    let cov_outer = (0.5 - sd_outer).clamp(0.0, 1.0);
+                    if cov_outer <= 0.0 {
+                        continue;
+                    }
+                    let cov_inner = if has_inner {
+                        let sd_inner = sd_rounded_box(ax, ay, inner_hx, inner_hy, inner_r);
+                        (0.5 - sd_inner).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let cov = (cov_outer - cov_inner).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        let eff_a = (ca as f32 * cov + 0.5) as u8;
+                        if eff_a > 0 {
+                            let di = dst_row + px as usize;
+                            self.pixels[di] = blend_over(self.pixels[di], cr, cg, cb, eff_a);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Draw a 4-sided box border (`widths` / `colors` / `styles` in `[top, right, bottom, left]` order).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_border(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        widths: [f32; 4],
+        colors: [[u8; 4]; 4],
+        styles: [StrokeStyle; 4],
+        clip: ClipRect,
+    ) {
+        if w <= 0.0 || h <= 0.0 || clip.is_empty() {
+            return;
+        }
+        let [wt, wr, wb, wl] = widths;
+        let [ct, cr, cb, cl] = colors;
+        let [st, sr, sb, sl] = styles;
+
+        // Top
+        if wt > 0.0 && st != StrokeStyle::None && ct[3] > 0 {
+            self.draw_horizontal_stroke(x, y, w, wt, ct, st, clip);
+        }
+        // Bottom
+        if wb > 0.0 && sb != StrokeStyle::None && cb[3] > 0 {
+            self.draw_horizontal_stroke(x, y + h - wb, w, wb, cb, sb, clip);
+        }
+        // Left
+        if wl > 0.0 && sl != StrokeStyle::None && cl[3] > 0 {
+            self.draw_vertical_stroke(x, y, wl, h, cl, sl, clip);
+        }
+        // Right
+        if wr > 0.0 && sr != StrokeStyle::None && cr[3] > 0 {
+            self.draw_vertical_stroke(x + w - wr, y, wr, h, cr, sr, clip);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_horizontal_stroke(
+        &mut self,
+        x: f32,
+        y: f32,
+        len: f32,
+        thickness: f32,
+        color: [u8; 4],
+        style: StrokeStyle,
+        clip: ClipRect,
+    ) {
+        match style {
+            StrokeStyle::None => {}
+            StrokeStyle::Solid => self.fill_rect(x, y, len, thickness, color, clip),
+            StrokeStyle::Double => {
+                if thickness < 3.0 {
+                    self.fill_rect(x, y, len, thickness, color, clip);
+                } else {
+                    let stripe = (thickness / 3.0).floor().max(1.0);
+                    self.fill_rect(x, y, len, stripe, color, clip);
+                    self.fill_rect(x, y + thickness - stripe, len, stripe, color, clip);
+                }
+            }
+            StrokeStyle::Dashed => {
+                let dash = (thickness * 3.0).max(4.0);
+                let gap = (thickness * 2.0).max(3.0);
+                let mut cx = x;
+                let end = x + len;
+                while cx < end {
+                    let seg = dash.min(end - cx);
+                    self.fill_rect(cx, y, seg, thickness, color, clip);
+                    cx += dash + gap;
+                }
+            }
+            StrokeStyle::Dotted => {
+                let dot = thickness.max(1.0);
+                let step = dot * 2.0;
+                let mut cx = x;
+                let end = x + len;
+                while cx < end {
+                    let seg = dot.min(end - cx);
+                    self.fill_rect(cx, y, seg, thickness, color, clip);
+                    cx += step;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_vertical_stroke(
+        &mut self,
+        x: f32,
+        y: f32,
+        thickness: f32,
+        len: f32,
+        color: [u8; 4],
+        style: StrokeStyle,
+        clip: ClipRect,
+    ) {
+        match style {
+            StrokeStyle::None => {}
+            StrokeStyle::Solid => self.fill_rect(x, y, thickness, len, color, clip),
+            StrokeStyle::Double => {
+                if thickness < 3.0 {
+                    self.fill_rect(x, y, thickness, len, color, clip);
+                } else {
+                    let stripe = (thickness / 3.0).floor().max(1.0);
+                    self.fill_rect(x, y, stripe, len, color, clip);
+                    self.fill_rect(x + thickness - stripe, y, stripe, len, color, clip);
+                }
+            }
+            StrokeStyle::Dashed => {
+                let dash = (thickness * 3.0).max(4.0);
+                let gap = (thickness * 2.0).max(3.0);
+                let mut cy = y;
+                let end = y + len;
+                while cy < end {
+                    let seg = dash.min(end - cy);
+                    self.fill_rect(x, cy, thickness, seg, color, clip);
+                    cy += dash + gap;
+                }
+            }
+            StrokeStyle::Dotted => {
+                let dot = thickness.max(1.0);
+                let step = dot * 2.0;
+                let mut cy = y;
+                let end = y + len;
+                while cy < end {
+                    let seg = dot.min(end - cy);
+                    self.fill_rect(x, cy, thickness, seg, color, clip);
+                    cy += step;
+                }
+            }
+        }
+    }
+
+    /// Draw a line from `(x0, y0)` to `(x1, y1)` with `thickness` pixels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_line(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        thickness: f32,
+        rgba: [u8; 4],
+        clip: ClipRect,
+    ) {
+        if rgba[3] == 0 || thickness <= 0.0 || clip.is_empty() {
+            return;
+        }
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        if dy.abs() < 0.01 {
+            let lx = x0.min(x1);
+            let lw = dx.abs();
+            self.fill_rect(lx, y0 - thickness * 0.5, lw, thickness, rgba, clip);
+            return;
+        }
+        if dx.abs() < 0.01 {
+            let ly = y0.min(y1);
+            let lh = dy.abs();
+            self.fill_rect(x0 - thickness * 0.5, ly, thickness, lh, rgba, clip);
+            return;
+        }
+        let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as i32;
+        let half = thickness * 0.5;
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let px = x0 + dx * t;
+            let py = y0 + dy * t;
+            self.fill_rect(px - half, py - half, thickness, thickness, rgba, clip);
+        }
+    }
+
+    /// Blit an RGBA8 image into `[dst_x, dst_y, dst_w, dst_h]` with clipping and
+    /// bilinear scaling (or 1:1 copy when dimensions match).
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_rgba(
+        &mut self,
+        dst_x: f32,
+        dst_y: f32,
+        dst_w: f32,
+        dst_h: f32,
+        src_w: u32,
+        src_h: u32,
+        src_rgba: &[u8],
+        clip: ClipRect,
+    ) {
+        if src_w == 0 || src_h == 0 || dst_w <= 0.0 || dst_h <= 0.0 || clip.is_empty() {
+            return;
+        }
+        let expected_len = (src_w as usize).saturating_mul(src_h as usize).saturating_mul(4);
+        if src_rgba.len() < expected_len {
+            return;
+        }
+
+        let x0 = (dst_x.floor() as i32).max(clip.x0).max(0);
+        let y0 = (dst_y.floor() as i32).max(clip.y0).max(0);
+        let x1 = ((dst_x + dst_w).ceil() as i32)
+            .min(clip.x1)
+            .min(self.width as i32);
+        let y1 = ((dst_y + dst_h).ceil() as i32)
+            .min(clip.y1)
+            .min(self.height as i32);
+
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+
+        let stride = self.width as usize;
+        let sw = src_w as usize;
+        let sh = src_h as usize;
+
+        let is_exact_1to1 = (dst_w - src_w as f32).abs() < 0.01
+            && (dst_h - src_h as f32).abs() < 0.01
+            && (dst_x - dst_x.floor()).abs() < 0.01
+            && (dst_y - dst_y.floor()).abs() < 0.01;
+
+        if is_exact_1to1 {
+            let ox = dst_x.floor() as i32;
+            let oy = dst_y.floor() as i32;
+            for py in y0..y1 {
+                let sy = (py - oy).clamp(0, sh as i32 - 1) as usize;
+                let dst_row = (py as usize) * stride;
+                let src_row = sy * sw * 4;
+                for px in x0..x1 {
+                    let sx = (px - ox).clamp(0, sw as i32 - 1) as usize;
+                    let si = src_row + sx * 4;
+                    let a = src_rgba[si + 3];
+                    if a == 0 {
+                        continue;
+                    }
+                    let di = dst_row + px as usize;
+                    self.pixels[di] = blend_over(
+                        self.pixels[di],
+                        src_rgba[si],
+                        src_rgba[si + 1],
+                        src_rgba[si + 2],
+                        a,
+                    );
+                }
+            }
+            return;
+        }
+
+        // Bilinear scaling for smooth downscaling/upscaling.
+        let scale_x = src_w as f32 / dst_w;
+        let scale_y = src_h as f32 / dst_h;
+        let max_sx = (sw - 1) as f32;
+        let max_sy = (sh - 1) as f32;
+
+        for py in y0..y1 {
+            let fy = ((py as f32 + 0.5 - dst_y) * scale_y - 0.5).clamp(0.0, max_sy);
+            let sy0 = fy.floor() as usize;
+            let sy1 = (sy0 + 1).min(sh - 1);
+            let ty = fy - sy0 as f32;
+            let ity = 1.0 - ty;
+
+            let dst_row = (py as usize) * stride;
+            let src_row0 = sy0 * sw * 4;
+            let src_row1 = sy1 * sw * 4;
+
+            for px in x0..x1 {
+                let fx = ((px as f32 + 0.5 - dst_x) * scale_x - 0.5).clamp(0.0, max_sx);
+                let sx0 = fx.floor() as usize;
+                let sx1 = (sx0 + 1).min(sw - 1);
+                let tx = fx - sx0 as f32;
+                let itx = 1.0 - tx;
+
+                let i00 = src_row0 + sx0 * 4;
+                let i10 = src_row0 + sx1 * 4;
+                let i01 = src_row1 + sx0 * 4;
+                let i11 = src_row1 + sx1 * 4;
+
+                let w00 = itx * ity;
+                let w10 = tx * ity;
+                let w01 = itx * ty;
+                let w11 = tx * ty;
+
+                let a = (src_rgba[i00 + 3] as f32 * w00
+                    + src_rgba[i10 + 3] as f32 * w10
+                    + src_rgba[i01 + 3] as f32 * w01
+                    + src_rgba[i11 + 3] as f32 * w11)
+                    .round() as u8;
+                if a == 0 {
+                    continue;
+                }
+                let r = (src_rgba[i00] as f32 * w00
+                    + src_rgba[i10] as f32 * w10
+                    + src_rgba[i01] as f32 * w01
+                    + src_rgba[i11] as f32 * w11)
+                    .round() as u8;
+                let g = (src_rgba[i00 + 1] as f32 * w00
+                    + src_rgba[i10 + 1] as f32 * w10
+                    + src_rgba[i01 + 1] as f32 * w01
+                    + src_rgba[i11 + 1] as f32 * w11)
+                    .round() as u8;
+                let b = (src_rgba[i00 + 2] as f32 * w00
+                    + src_rgba[i10 + 2] as f32 * w10
+                    + src_rgba[i01 + 2] as f32 * w01
+                    + src_rgba[i11 + 2] as f32 * w11)
+                    .round() as u8;
+
+                let di = dst_row + px as usize;
+                self.pixels[di] = blend_over(self.pixels[di], r, g, b, a);
+            }
+        }
+    }
+}
+
+/// Exact signed distance from `(ax, ay)` (non-negative offsets from box center) to a rounded box
+/// with half-extents `(hx, hy)` and corner radius `r`. Negative inside, positive outside.
+#[inline]
+fn sd_rounded_box(ax: f32, ay: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let qx = ax - (hx - r);
+    let qy = ay - (hy - r);
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+}

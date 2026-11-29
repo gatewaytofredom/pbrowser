@@ -1,0 +1,10 @@
+[package]
+name = "js-bridge"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+pjs = { path = "../../../pjs" }
+core-arena = { path = "../core-arena" }
+html = { path = "../html" }
+css = { path = "../css" }

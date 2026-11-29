@@ -1,0 +1,14 @@
+<!DOCTYPE html>
+<link rel="match" href="../expected/inline-span-padding-bg-ref.html">
+<style>
+  body { margin: 8px; font-size: 16px; line-height: 20px; }
+  .bar { background: red; padding-right: 40px; }
+  ul.cslist { margin: 8px 0 0 0; padding: 0; list-style: none; }
+  ul.cslist li { display: inline-block; padding: 0 4px 0 0; }
+  ul.cslist li::after { content: ", "; }
+  ul.cslist li:last-child::after { content: none; }
+</style>
+<div><span class="bar">&nbsp;</span></div>
+<ul class="cslist">
+  <li>Alpha</li><li>Beta</li><li>Gamma</li>
+</ul>

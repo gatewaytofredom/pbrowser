@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core-arena",
+    "crates/net",
+    "crates/html",
+    "crates/css",
+    "crates/layout",
+    "crates/paint",
+    "crates/compat-audit",
+    "crates/js-bridge",
+    "crates/app",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

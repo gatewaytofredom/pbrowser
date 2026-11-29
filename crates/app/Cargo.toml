@@ -1,0 +1,20 @@
+[package]
+name = "app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "pbrowser"
+path = "src/main.rs"
+
+[dependencies]
+core-arena = { path = "../core-arena" }
+net = { path = "../net" }
+html = { path = "../html" }
+css = { path = "../css" }
+layout = { path = "../layout" }
+paint = { path = "../paint" }
+compat-audit = { path = "../compat-audit" }
+js-bridge = { path = "../js-bridge" }
+winit = "0.30"
+softbuffer = "0.4"

@@ -1,0 +1,10 @@
+[package]
+name = "net"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif"] }
+paint = { path = "../paint" }
+ureq = { version = "2", default-features = false, features = ["tls", "gzip"] }
+url = "2"

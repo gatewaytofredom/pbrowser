@@ -1,0 +1,15 @@
+# pbrowser Compatibility Audit Corpus
+# One URL per line; lines starting with '#' are ignored.
+# Mix of classic HTML, table-driven sites, encyclopedias, docs, and modern CSS layouts.
+
+https://laindex.net/
+https://example.com/
+https://info.cern.ch/
+http://textfiles.com/
+https://news.ycombinator.com/
+https://lobste.rs/
+https://lite.duckduckgo.com/lite/
+https://en.wikipedia.org/wiki/Main_Page
+https://en.wikipedia.org/wiki/Serial_Experiments_Lain
+https://doc.rust-lang.org/book/
+https://github.com/dwmkerr/hacker-laws

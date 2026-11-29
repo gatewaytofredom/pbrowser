@@ -1,0 +1,14 @@
+<!DOCTYPE html>
+<link rel="match" href="../expected/clear-floated-sidebar-stacking-ref.html">
+<style>
+  body { margin: 0; }
+  .wrap { width: 400px; background: #f8f9fa; }
+  .s1 { float: right; clear: right; width: 120px; height: 50px; background: #6b8afd; }
+  .s2 { float: right; clear: right; width: 120px; height: 50px; background: #fd6b8a; }
+  .clearfix { clear: both; }
+</style>
+<div class="wrap">
+  <div class="s1"></div>
+  <div class="s2"></div>
+  <div class="clearfix"></div>
+</div>

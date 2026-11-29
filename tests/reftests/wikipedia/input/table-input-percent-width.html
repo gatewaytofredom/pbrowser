@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<link rel="match" href="../expected/table-input-percent-width-ref.html">
+<style>
+  body { margin: 8px; }
+  .wrap { width: 400px; background: #222; padding: 8px; }
+  table { width: 100%; border-collapse: collapse; }
+  td { padding: 0; }
+  td.in { width: 80%; }
+  td.in input { width: 100%; box-sizing: border-box; }
+  td.btn { width: 20%; }
+</style>
+<div class="wrap">
+  <table>
+    <tr>
+      <td class="in"><input type="text" size="10" value=""></td>
+      <td class="btn"><input type="submit" value="Search"></td>
+    </tr>
+  </table>
+</div>

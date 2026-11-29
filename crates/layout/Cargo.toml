@@ -1,0 +1,9 @@
+[package]
+name = "layout"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+core-arena = { path = "../core-arena" }
+css = { path = "../css" }
+fontdue = "0.9"
