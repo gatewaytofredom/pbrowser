@@ -2415,4 +2415,68 @@ mod tests {
             Some("200|hello-data|true|0|4")
         );
     }
+
+    #[test]
+    fn multi_script_global_state_and_es_dom_conformance() {
+        let mut doc = parse_html(
+            r#"<!doctype html><html><body>
+                <ul id="items">
+                    <li class="row">Alpha</li>
+                    <li class="row">Beta</li>
+                    <li class="row">Gamma</li>
+                </ul>
+                <div id="out"></div>
+            </body></html>"#,
+        );
+        let mut rt = JsRuntime::new("https://example.com/", 1280.0, 720.0);
+
+        // Script 1: declare global var, function, and implicit global
+        rt.exec_script(
+            &mut doc.dom,
+            r#"
+            var sharedCount = 10;
+            function sharedScale(n) { return n * 2; }
+            implicitVal = "persisted";
+            "#,
+        )
+        .expect("script 1 should succeed");
+
+        // Script 2: verify globals persist, var hoisting doesn't clobber, and ES5/ES6 stdlib works with DOM NodeLists
+        rt.exec_script(
+            &mut doc.dom,
+            r#"
+            var sharedCount; // hoisted redecl must not reset existing global
+            const beforeLocal = hoistedLocal;
+            var hoistedLocal = "ok";
+
+            const rows = document.querySelectorAll(".row");
+            const hasBeta = Array.prototype.some.call(rows, function(el) {
+                return el.textContent.substring(0, 4) === "Beta";
+            });
+            const labels = Array.prototype.map.call(rows, function(el) {
+                return el.textContent.substring(0, 2);
+            }).join(",");
+
+            function fmt(prefix) { return prefix + ":" + this.tag; }
+            const boundFmt = fmt.bind({ tag: "DOM" });
+            const fmtOut = fmt.call({ tag: "C" }, "1") + "/" + fmt.apply({ tag: "A" }, ["2"]) + "/" + boundFmt("3");
+
+            const meta = Object.create({ base: 5 });
+            Object.defineProperty(meta, "own", { value: 7, enumerable: true });
+
+            const out = document.getElementById("out");
+            out.setAttribute(
+                "data-res",
+                `${sharedCount}|${sharedScale(4)}|${implicitVal}|${beforeLocal}|${hoistedLocal}|${hasBeta}|${labels}|${fmtOut}|${meta.base + meta.own}`
+            );
+            "#,
+        )
+        .expect("script 2 should succeed");
+
+        let out = css::query_selector(&doc.dom, NodeId::ROOT, "#out").unwrap();
+        assert_eq!(
+            doc.dom.attr(out, "data-res"),
+            Some("10|8|persisted|undefined|ok|true|Al,Be,Ga|1:C/2:A/3:DOM|12")
+        );
+    }
 }
