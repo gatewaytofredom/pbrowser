@@ -68,6 +68,10 @@ pub enum DrawCmd {
     PushClip { rect: [f32; 4] },
     /// Pop the most recently pushed clip rectangle.
     PopClip,
+    /// Push a rounded-rectangle clip (`rect = [x, y, w, h]`, `radii = [tl, tr, br, bl]`).
+    PushRoundedClip { rect: [f32; 4], radii: [f32; 4] },
+    /// Pop the most recently pushed rounded-rectangle clip.
+    PopRoundedClip,
 }
 
 /// Intrinsic image dimensions `(width, height)` keyed by the image's `src` string.

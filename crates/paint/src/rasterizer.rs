@@ -76,6 +76,7 @@ pub fn paint_display_list(
 
     let mut clip_stack: Vec<ClipRect> = Vec::with_capacity(16);
     clip_stack.push(base_clip);
+    let mut rounded_clip_stack: Vec<RoundedClipLayer> = Vec::with_capacity(4);
 
     for cmd in &layout.display_list {
         let clip = *clip_stack.last().unwrap_or(&base_clip);
@@ -95,6 +96,29 @@ pub fn paint_display_list(
             DrawCmd::PopClip => {
                 if clip_stack.len() > 1 {
                     clip_stack.pop();
+                }
+            }
+            DrawCmd::PushRoundedClip { rect, radii } => {
+                let tx = rect[0] + ox;
+                let ty = rect[1] + oy;
+                let r = radii[0].max(radii[1]).max(radii[2]).max(radii[3]);
+                let layer = begin_rounded_clip(fb, [tx, ty, rect[2], rect[3]], r, clip);
+                rounded_clip_stack.push(layer);
+                let next = ClipRect::new(
+                    tx.floor() as i32,
+                    ty.floor() as i32,
+                    (tx + rect[2]).ceil() as i32,
+                    (ty + rect[3]).ceil() as i32,
+                )
+                .intersect(clip);
+                clip_stack.push(next);
+            }
+            DrawCmd::PopRoundedClip => {
+                if clip_stack.len() > 1 {
+                    clip_stack.pop();
+                }
+                if let Some(layer) = rounded_clip_stack.pop() {
+                    end_rounded_clip(fb, layer);
                 }
             }
             DrawCmd::FillRect {
