@@ -622,9 +622,17 @@ fn run_page_scripts(
     base_url: &str,
     script_sources: &HashMap<String, String>,
 ) {
+    // Map each extracted `ScriptTag` (document order) to its `<script>` `NodeId` in `dom`.
+    let script_nodes: Vec<NodeId> = dom
+        .descendants(NodeId::ROOT)
+        .filter(|&nid| {
+            dom.kind(nid) == NodeKind::Element && dom.tag(nid) == TagId::Script
+        })
+        .collect();
+
     // Execute non-module scripts in document order: non-deferred first, then `defer`.
     for deferred in [false, true] {
-        for script in scripts {
+        for (idx, script) in scripts.iter().enumerate() {
             if script.is_module || script.defer != deferred {
                 continue;
             }
@@ -642,10 +650,25 @@ fn run_page_scripts(
             } else {
                 None
             };
-            if let Some(src) = source_opt
-                && let Err(err) = js.exec_script(dom, src)
-            {
-                eprintln!("[js] script error: {err}");
+            if let Some(src) = source_opt {
+                let cur_node = script_nodes
+                    .get(idx)
+                    .copied()
+                    .filter(|&nid| nid.index() < dom.len())
+                    .or_else(|| {
+                        script.src.as_deref().and_then(|raw_src| {
+                            dom.descendants(NodeId::ROOT).find(|&nid| {
+                                dom.kind(nid) == NodeKind::Element
+                                    && dom.tag(nid) == TagId::Script
+                                    && dom.attr_src(nid) == Some(raw_src)
+                            })
+                        })
+                    });
+                js.set_current_script(cur_node);
+                if let Err(err) = js.exec_script(dom, src) {
+                    eprintln!("[js] script error: {err}");
+                }
+                js.set_current_script(None);
             }
         }
     }

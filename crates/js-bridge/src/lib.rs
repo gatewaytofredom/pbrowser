@@ -896,6 +896,11 @@ impl JsRuntime {
         res
     }
 
+    /// Sets the currently executing `<script>` element exposed as `document.currentScript`.
+    pub fn set_current_script(&mut self, node: Option<NodeId>) {
+        self.state.current_script = node.map(|nid| self.state.nodes.intern(nid));
+    }
+
     /// Attaches a shared `net::NetClient` (with its session `CookieJar`) for `XMLHttpRequest.send()`.
     pub fn set_net_client(&mut self, client: net::NetClient) {
         self.state.net_client = Some(client);
@@ -2478,5 +2483,61 @@ mod tests {
             doc.dom.attr(out, "data-res"),
             Some("10|8|persisted|undefined|ok|true|Al,Be,Ga|1:C/2:A/3:DOM|12")
         );
+    }
+
+    #[test]
+    fn wave2_default_view_current_script_and_expando_props() {
+        let mut doc = parse_html(
+            r#"<!doctype html><html><head>
+                <script id="sc1" data-domain="python.org" src="https://analytics.python.org/js/script.js"></script>
+            </head><body><div id="out"></div></body></html>"#,
+        );
+        let mut rt = JsRuntime::new("https://www.python.org/", 1280.0, 900.0);
+        let sc1 = css::query_selector(&doc.dom, NodeId::ROOT, "#sc1").unwrap();
+
+        rt.set_current_script(Some(sc1));
+        rt.exec_script(
+            &mut doc.dom,
+            r#"
+            const out = document.getElementById("out");
+            const dvSame = document.defaultView === window;
+            const cs = document.defaultView.getComputedStyle(out);
+            const cur = document.currentScript;
+            const domain = cur ? cur.getAttribute("data-domain") : "none";
+            const src = cur ? cur.src : "none";
+            const scriptsLen = document.scripts.length;
+            const compat = document.compatMode;
+            const cmt = document.createComment("note");
+            const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+
+            // Expando properties on Element and Document (jQuery / library pattern)
+            out._expando = { count: 3 };
+            out["jQuery182"] = 42;
+            document._docFlag = "ready";
+
+            out.setAttribute(
+                "data-w2",
+                `${dvSame}|${typeof cs === "object"}|${domain}|${src}|${scriptsLen}|${compat}|${cmt.nodeType}|${svg.tagName}|${out._expando.count}|${out["jQuery182"]}|${document._docFlag}`
+            );
+            "#,
+        )
+        .expect("wave2 defaultView/currentScript/expando script should succeed");
+        rt.set_current_script(None);
+
+        rt.exec_script(
+            &mut doc.dom,
+            r#"
+            const out = document.getElementById("out");
+            out.setAttribute("data-after", String(document.currentScript));
+            "#,
+        )
+        .unwrap();
+
+        let out = css::query_selector(&doc.dom, NodeId::ROOT, "#out").unwrap();
+        assert_eq!(
+            doc.dom.attr(out, "data-w2"),
+            Some("true|true|python.org|https://analytics.python.org/js/script.js|1|CSS1Compat|3|SVG|3|42|ready")
+        );
+        assert_eq!(doc.dom.attr(out, "data-after"), Some("null"));
     }
 }

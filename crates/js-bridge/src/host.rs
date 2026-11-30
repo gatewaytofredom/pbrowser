@@ -73,6 +73,9 @@ pub struct HostState {
     pub written_cookies: Vec<String>,
     pub pending_navigation: Option<String>,
     pub net_client: Option<net::NetClient>,
+    pub current_script: Option<u32>,
+    pub node_props: HashMap<(u32, String), Value>,
+    pub doc_props: HashMap<String, Value>,
     pub window_props: HashMap<String, Value>,
     pub pending_upgrades: Vec<(String, Value)>,
     pub logs: Vec<String>,
@@ -105,6 +108,9 @@ impl HostState {
             written_cookies: Vec::new(),
             pending_navigation: None,
             net_client: None,
+            current_script: None,
+            node_props: HashMap::new(),
+            doc_props: HashMap::new(),
             window_props: HashMap::new(),
             pending_upgrades: Vec::new(),
             logs: Vec::new(),
@@ -688,7 +694,12 @@ impl<'a> DomHost<'a> {
                     }
                     return Ok(Value::NULL);
                 }
-                Ok(Value::UNDEFINED)
+                Ok(self
+                    .state
+                    .node_props
+                    .get(&(stable_id, key.to_string()))
+                    .copied()
+                    .unwrap_or(Value::UNDEFINED))
             }
         }
     }
@@ -836,6 +847,10 @@ impl<'a> DomHost<'a> {
                     } else {
                         self.state.on_handlers.insert((h, ev_name.to_string()), value);
                     }
+                } else {
+                    self.state
+                        .node_props
+                        .insert((stable_id, key.to_string()), value);
                 }
             }
         }
@@ -1340,6 +1355,8 @@ impl<'a> HostEnv for DomHost<'a> {
                     Ok(self.node_handle_opt(body))
                 }
                 "location" => Ok(Value::from_host(LOCATION_HANDLE)),
+                "defaultView" => Ok(Value::from_host(WINDOW_HANDLE)),
+                "compatMode" => Ok(ctx.alloc_string("CSS1Compat")),
                 "readyState" => Ok(ctx.alloc_string(self.state.ready_state)),
                 "title" => {
                     let t = find_first_tag(self.dom, NodeId::ROOT, "title")
@@ -1356,7 +1373,23 @@ impl<'a> HostEnv for DomHost<'a> {
                         .collect();
                     Ok(ctx.alloc_string(&joined.join("; ")))
                 }
-                "currentScript" => Ok(Value::NULL),
+                "currentScript" => Ok(self
+                    .state
+                    .current_script
+                    .map(|sid| Value::from_host(HandleKind::Node(sid).to_handle()))
+                    .unwrap_or(Value::NULL)),
+                "scripts" => {
+                    let mut out = Vec::new();
+                    for desc in self.dom.descendants(NodeId::ROOT) {
+                        if self.dom.kind(desc) == NodeKind::Element
+                            && self.dom.tag_name(desc).eq_ignore_ascii_case("script")
+                        {
+                            out.push(desc);
+                        }
+                    }
+                    Ok(self.alloc_node_array(&out, ctx))
+                }
+                "styleSheets" => Ok(Value::from_array(ctx.heap.alloc_array(Vec::new()))),
                 "children" => {
                     let kids = self.element_children(NodeId::ROOT);
                     Ok(self.alloc_node_array(&kids, ctx))
@@ -1371,7 +1404,9 @@ impl<'a> HostEnv for DomHost<'a> {
                 | "getElementsByTagName"
                 | "getElementsByClassName"
                 | "createElement"
+                | "createElementNS"
                 | "createTextNode"
+                | "createComment"
                 | "createDocumentFragment"
                 | "addEventListener"
                 | "removeEventListener"
@@ -1383,7 +1418,12 @@ impl<'a> HostEnv for DomHost<'a> {
                     let nid = ctx.heap.alloc_native_fn(atom, DOCUMENT_HANDLE.0);
                     Ok(Value::from_native_fn(nid))
                 }
-                _ => Ok(Value::UNDEFINED),
+                _ => Ok(self
+                    .state
+                    .doc_props
+                    .get(&name)
+                    .copied()
+                    .unwrap_or(Value::UNDEFINED)),
             },
             HandleKind::LocalStorage => match name.as_str() {
                 "length" => Ok(Value::from_i32(self.state.local_storage_order.len() as i32)),
@@ -1555,6 +1595,8 @@ impl<'a> HostEnv for DomHost<'a> {
                             }
                         }
                     }
+                } else {
+                    self.state.doc_props.insert(name, value);
                 }
                 Ok(())
             }
@@ -1672,7 +1714,15 @@ impl<'a> HostEnv for DomHost<'a> {
                     let nid = self.dom.create_element(&tag, &[]);
                     Ok(Value::from_host(self.state.nodes.handle_for(nid)))
                 }
-                "createTextNode" => {
+                "createElementNS" => {
+                    let tag = args
+                        .get(1)
+                        .map(|&v| self.value_to_string(v, ctx))
+                        .unwrap_or_else(|| "div".to_string());
+                    let nid = self.dom.create_element(&tag, &[]);
+                    Ok(Value::from_host(self.state.nodes.handle_for(nid)))
+                }
+                "createTextNode" | "createComment" => {
                     let txt = args
                         .first()
                         .map(|&v| self.value_to_string(v, ctx))
