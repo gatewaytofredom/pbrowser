@@ -2032,6 +2032,169 @@ pub fn parse_overflow(val: &str) -> Option<Overflow> {
     }
 }
 
+/// Parses CSS `quotes` (`auto`, `none`, or pairs of quoted strings).
+pub fn parse_quotes(val: &str) -> Option<crate::style::Quotes> {
+    let s = val.trim();
+    if s.eq_ignore_ascii_case("auto") {
+        return Some(crate::style::Quotes::Auto);
+    }
+    if s.eq_ignore_ascii_case("none") {
+        return Some(crate::style::Quotes::None);
+    }
+    let mut strings = Vec::new();
+    let mut chars = s.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_ascii_whitespace() {
+            chars.next();
+            continue;
+        }
+        if ch != '"' && ch != '\'' {
+            return None;
+        }
+        let quote = chars.next().unwrap();
+        let mut buf = String::new();
+        let mut closed = false;
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(esc) = chars.next() {
+                    buf.push(esc);
+                }
+            } else if c == quote {
+                closed = true;
+                break;
+            } else {
+                buf.push(c);
+            }
+        }
+        if !closed {
+            return None;
+        }
+        strings.push(buf);
+    }
+    if strings.is_empty() || strings.len() % 2 != 0 {
+        return None;
+    }
+    let pairs = strings
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[open, close]| (open.clone(), close.clone()))
+        .collect();
+    Some(crate::style::Quotes::Pairs(pairs))
+}
+
+/// Parses CSS `text-underline-offset` (`auto`, `<length>`, or `<percentage>`).
+pub fn parse_text_underline_offset(val: &str) -> Option<crate::style::TextUnderlineOffset> {
+    let s = val.trim();
+    if s.eq_ignore_ascii_case("auto") {
+        return Some(crate::style::TextUnderlineOffset::Auto);
+    }
+    match parse_length(s, true, true)? {
+        LengthSpec::Px(px) => Some(crate::style::TextUnderlineOffset::Length(px)),
+        LengthSpec::Percent(pct) => Some(crate::style::TextUnderlineOffset::Percent(pct)),
+        LengthSpec::Em(em) => Some(crate::style::TextUnderlineOffset::Length(em * 16.0)),
+        LengthSpec::Rem(rem) => Some(crate::style::TextUnderlineOffset::Length(rem * 16.0)),
+        _ => None,
+    }
+}
+
+/// Parses CSS `isolation` (`auto` | `isolate`).
+pub fn parse_isolation(val: &str) -> Option<crate::style::Isolation> {
+    let s = val.trim();
+    if s.eq_ignore_ascii_case("auto") {
+        Some(crate::style::Isolation::Auto)
+    } else if s.eq_ignore_ascii_case("isolate") {
+        Some(crate::style::Isolation::Isolate)
+    } else {
+        None
+    }
+}
+
+/// Parses CSS `mix-blend-mode`.
+pub fn parse_mix_blend_mode(val: &str) -> Option<crate::style::MixBlendMode> {
+    use crate::style::MixBlendMode;
+    match val.trim().to_ascii_lowercase().as_str() {
+        "normal" => Some(MixBlendMode::Normal),
+        "multiply" => Some(MixBlendMode::Multiply),
+        "screen" => Some(MixBlendMode::Screen),
+        "overlay" => Some(MixBlendMode::Overlay),
+        "darken" => Some(MixBlendMode::Darken),
+        "lighten" => Some(MixBlendMode::Lighten),
+        "color-dodge" => Some(MixBlendMode::ColorDodge),
+        "color-burn" => Some(MixBlendMode::ColorBurn),
+        "hard-light" => Some(MixBlendMode::HardLight),
+        "soft-light" => Some(MixBlendMode::SoftLight),
+        "difference" => Some(MixBlendMode::Difference),
+        "exclusion" => Some(MixBlendMode::Exclusion),
+        "hue" => Some(MixBlendMode::Hue),
+        "saturation" => Some(MixBlendMode::Saturation),
+        "color" => Some(MixBlendMode::Color),
+        "luminosity" => Some(MixBlendMode::Luminosity),
+        _ => None,
+    }
+}
+
+/// Parses CSS `backdrop-filter` (`none` or space-separated filter functions).
+pub fn parse_backdrop_filter(val: &str) -> Option<crate::style::BackdropFilter> {
+    use crate::style::{BackdropFilter, BackdropFilterFunc};
+    let s = val.trim();
+    if s.eq_ignore_ascii_case("none") {
+        return Some(BackdropFilter::None);
+    }
+    let mut funcs = Vec::new();
+    let mut rest = s;
+    while !rest.is_empty() {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        let open = rest.find('(')?;
+        let name = rest[..open].trim().to_ascii_lowercase();
+        let after_open = &rest[open + 1..];
+        let close = after_open.find(')')?;
+        let arg = after_open[..close].trim();
+        let func = match name.as_str() {
+            "blur" => {
+                let px = if arg == "0" {
+                    0.0
+                } else {
+                    match parse_length(arg, false, false)? {
+                        LengthSpec::Px(v) => v,
+                        _ => return None,
+                    }
+                };
+                BackdropFilterFunc::Blur(px)
+            }
+            "brightness" | "contrast" | "opacity" | "grayscale" | "invert" | "sepia"
+            | "saturate" => {
+                let v = if let Some(pct) = arg.strip_suffix('%') {
+                    pct.trim().parse::<f32>().ok()? / 100.0
+                } else {
+                    arg.parse::<f32>().ok()?
+                };
+                match name.as_str() {
+                    "brightness" => BackdropFilterFunc::Brightness(v),
+                    "contrast" => BackdropFilterFunc::Contrast(v),
+                    "opacity" => BackdropFilterFunc::Opacity(v),
+                    "grayscale" => BackdropFilterFunc::Grayscale(v),
+                    "invert" => BackdropFilterFunc::Invert(v),
+                    "sepia" => BackdropFilterFunc::Sepia(v),
+                    "saturate" => BackdropFilterFunc::Saturate(v),
+                    _ => unreachable!(),
+                }
+            }
+            _ => return None,
+        };
+        funcs.push(func);
+        rest = &after_open[close + 1..];
+    }
+    if funcs.is_empty() {
+        None
+    } else {
+        Some(BackdropFilter::List(funcs))
+    }
+}
+
 pub fn parse_position(val: &str) -> Option<Position> {
     let s = val.trim();
     if s.eq_ignore_ascii_case("static") {
@@ -2858,6 +3021,65 @@ mod tests {
         assert_eq!(
             expand("clip-path", "none"),
             vec![PropertyValue::ClipSrOnly(false)]
+        );
+    }
+
+    #[test]
+    fn wave7_property_parsers_and_box_style_overflow_xy() {
+        use crate::style::{
+            BackdropFilter, BackdropFilterFunc, BoxStyle, Isolation, MixBlendMode, Overflow,
+            Quotes, TextUnderlineOffset,
+        };
+
+        let mut bx = BoxStyle::default();
+        assert_eq!(bx.overflow_x(), Overflow::Visible);
+        assert_eq!(bx.overflow_y(), Overflow::Visible);
+        bx.set_overflow_x(Overflow::Hidden);
+        bx.set_overflow_y(Overflow::Scroll);
+        assert_eq!(bx.overflow_x(), Overflow::Hidden);
+        assert_eq!(bx.overflow_y(), Overflow::Scroll);
+
+        assert_eq!(parse_quotes("auto"), Some(Quotes::Auto));
+        assert_eq!(parse_quotes("none"), Some(Quotes::None));
+        assert_eq!(
+            parse_quotes("\"«\" \"»\" '‹' '›'"),
+            Some(Quotes::Pairs(vec![
+                ("«".into(), "»".into()),
+                ("‹".into(), "›".into())
+            ]))
+        );
+        assert_eq!(parse_quotes("\"«\""), None);
+
+        assert_eq!(
+            parse_text_underline_offset("auto"),
+            Some(TextUnderlineOffset::Auto)
+        );
+        assert_eq!(
+            parse_text_underline_offset("4px"),
+            Some(TextUnderlineOffset::Length(4.0))
+        );
+        assert_eq!(
+            parse_text_underline_offset("20%"),
+            Some(TextUnderlineOffset::Percent(20.0))
+        );
+
+        assert_eq!(parse_isolation("auto"), Some(Isolation::Auto));
+        assert_eq!(parse_isolation("isolate"), Some(Isolation::Isolate));
+        assert_eq!(
+            parse_mix_blend_mode("multiply"),
+            Some(MixBlendMode::Multiply)
+        );
+        assert_eq!(
+            parse_mix_blend_mode("color-dodge"),
+            Some(MixBlendMode::ColorDodge)
+        );
+        assert_eq!(parse_backdrop_filter("none"), Some(BackdropFilter::None));
+        assert_eq!(
+            parse_backdrop_filter("blur(8px) brightness(50%)"),
+            Some(BackdropFilter::List(vec![
+                BackdropFilterFunc::Blur(8.0),
+                BackdropFilterFunc::Brightness(0.5),
+            ]))
         );
     }
 }

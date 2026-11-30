@@ -696,6 +696,10 @@ impl BoxStyle {
     const CLEAR_MASK: u8 = 0b11 << Self::CLEAR_SHIFT;
     /// Set when a non-`none` CSS `transform` is specified (creates a stacking context).
     pub const FLAG_HAS_TRANSFORM: u8 = 1 << 3;
+    const OVERFLOW_X_SHIFT: u8 = 4;
+    const OVERFLOW_X_MASK: u8 = 0b11 << Self::OVERFLOW_X_SHIFT;
+    const OVERFLOW_Y_SHIFT: u8 = 6;
+    const OVERFLOW_Y_MASK: u8 = 0b11 << Self::OVERFLOW_Y_SHIFT;
 
     #[inline]
     pub const fn is_clipped_sr_only(&self) -> bool {
@@ -741,6 +745,42 @@ impl BoxStyle {
     pub fn set_clear(&mut self, clear: Clear) {
         self.extra_flags =
             (self.extra_flags & !Self::CLEAR_MASK) | ((clear as u8) << Self::CLEAR_SHIFT);
+    }
+
+    #[inline]
+    const fn decode_overflow(bits: u8) -> Overflow {
+        match bits {
+            1 => Overflow::Hidden,
+            2 => Overflow::Scroll,
+            3 => Overflow::Auto,
+            _ => Overflow::Visible,
+        }
+    }
+
+    /// Returns the computed CSS `overflow-x` value (bitpacked in `extra_flags` bits 4..=5).
+    #[inline]
+    pub const fn overflow_x(&self) -> Overflow {
+        Self::decode_overflow((self.extra_flags & Self::OVERFLOW_X_MASK) >> Self::OVERFLOW_X_SHIFT)
+    }
+
+    /// Stores the computed CSS `overflow-x` value in `extra_flags` without growing `BoxStyle`.
+    #[inline]
+    pub fn set_overflow_x(&mut self, ov: Overflow) {
+        self.extra_flags = (self.extra_flags & !Self::OVERFLOW_X_MASK)
+            | ((ov as u8) << Self::OVERFLOW_X_SHIFT);
+    }
+
+    /// Returns the computed CSS `overflow-y` value (bitpacked in `extra_flags` bits 6..=7).
+    #[inline]
+    pub const fn overflow_y(&self) -> Overflow {
+        Self::decode_overflow((self.extra_flags & Self::OVERFLOW_Y_MASK) >> Self::OVERFLOW_Y_SHIFT)
+    }
+
+    /// Stores the computed CSS `overflow-y` value in `extra_flags` without growing `BoxStyle`.
+    #[inline]
+    pub fn set_overflow_y(&mut self, ov: Overflow) {
+        self.extra_flags = (self.extra_flags & !Self::OVERFLOW_Y_MASK)
+            | ((ov as u8) << Self::OVERFLOW_Y_SHIFT);
     }
 
     #[inline]
@@ -973,6 +1013,92 @@ pub struct BackgroundStyle {
     pub repeat: BackgroundRepeat,
 }
 
+/// Computed CSS `quotes` property (sparse side-table, keeps `InheritedStyle <= 32` bytes).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Quotes {
+    #[default]
+    Auto,
+    None,
+    Pairs(Vec<(String, String)>),
+}
+
+/// Computed CSS `text-underline-offset` property.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub enum TextUnderlineOffset {
+    #[default]
+    Auto,
+    Length(f32),
+    Percent(f32),
+}
+
+/// Sparse side-table entry for `text-underline-offset` and `text-decoration` propagation.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct TextDecorationStyle {
+    pub underline_offset: TextUnderlineOffset,
+    pub line: TextDecoration,
+    pub color: Option<Color>,
+}
+
+/// Computed CSS `isolation` property.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum Isolation {
+    #[default]
+    Auto,
+    Isolate,
+}
+
+/// Computed CSS `mix-blend-mode` property.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum MixBlendMode {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+}
+
+/// A single CSS `backdrop-filter` function.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum BackdropFilterFunc {
+    Blur(f32),
+    Brightness(f32),
+    Contrast(f32),
+    Opacity(f32),
+    Grayscale(f32),
+    Invert(f32),
+    Sepia(f32),
+    Saturate(f32),
+}
+
+/// Computed CSS `backdrop-filter` property.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum BackdropFilter {
+    #[default]
+    None,
+    List(Vec<BackdropFilterFunc>),
+}
+
+/// Sparse side-table entry for `isolation`, `mix-blend-mode`, and `backdrop-filter`
+/// (keeps `BoxStyle <= 64` bytes).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CompositingStyle {
+    pub isolation: Isolation,
+    pub mix_blend_mode: MixBlendMode,
+    pub backdrop_filter: BackdropFilter,
+}
+
 /// Computed styles for every node in `DomArena`, indexed directly by `NodeId(u32)`.
 #[derive(Clone, Debug, Default)]
 pub struct StyleTable {
@@ -994,6 +1120,12 @@ pub struct StyleTable {
     pub after_styles: HashMap<NodeId, PseudoElementStyle>,
     /// Sparse side-table for `background-image` / `size` / `position` / `repeat`.
     pub backgrounds: HashMap<NodeId, BackgroundStyle>,
+    /// Sparse side-table for CSS `quotes`.
+    pub quotes: HashMap<NodeId, Quotes>,
+    /// Sparse side-table for `text-underline-offset` and `text-decoration` propagation.
+    pub text_decorations: HashMap<NodeId, TextDecorationStyle>,
+    /// Sparse side-table for `isolation`, `mix-blend-mode`, and `backdrop-filter`.
+    pub compositing: HashMap<NodeId, CompositingStyle>,
     pub stats: StyleStats,
 }
 
@@ -1015,6 +1147,9 @@ impl StyleTable {
             before_styles: HashMap::new(),
             after_styles: HashMap::new(),
             backgrounds: HashMap::new(),
+            quotes: HashMap::new(),
+            text_decorations: HashMap::new(),
+            compositing: HashMap::new(),
             stats,
         }
     }
@@ -1057,6 +1192,54 @@ impl StyleTable {
             self.flex_styles.remove(&id);
         } else {
             self.flex_styles.insert(id, flex);
+        }
+    }
+
+    /// Returns the `quotes` value for `id`, or `Quotes::Auto` if unset.
+    #[inline]
+    pub fn quotes(&self, id: NodeId) -> &Quotes {
+        self.quotes.get(&id).unwrap_or(&Quotes::Auto)
+    }
+
+    /// Stores non-default `quotes` for `id` in the sparse side-table.
+    #[inline]
+    pub fn set_quotes(&mut self, id: NodeId, quotes: Quotes) {
+        if quotes == Quotes::Auto {
+            self.quotes.remove(&id);
+        } else {
+            self.quotes.insert(id, quotes);
+        }
+    }
+
+    /// Returns the `text-underline-offset` / `text-decoration` propagation style for `id`.
+    #[inline]
+    pub fn text_decoration_style(&self, id: NodeId) -> TextDecorationStyle {
+        self.text_decorations.get(&id).copied().unwrap_or_default()
+    }
+
+    /// Stores non-default `text-underline-offset` / `text-decoration` propagation style for `id`.
+    #[inline]
+    pub fn set_text_decoration_style(&mut self, id: NodeId, td: TextDecorationStyle) {
+        if td == TextDecorationStyle::default() {
+            self.text_decorations.remove(&id);
+        } else {
+            self.text_decorations.insert(id, td);
+        }
+    }
+
+    /// Returns the `isolation`, `mix-blend-mode`, and `backdrop-filter` style for `id`.
+    #[inline]
+    pub fn compositing_style(&self, id: NodeId) -> CompositingStyle {
+        self.compositing.get(&id).cloned().unwrap_or_default()
+    }
+
+    /// Stores non-default compositing/blending properties for `id` in the sparse side-table.
+    #[inline]
+    pub fn set_compositing_style(&mut self, id: NodeId, c: CompositingStyle) {
+        if c == CompositingStyle::default() {
+            self.compositing.remove(&id);
+        } else {
+            self.compositing.insert(id, c);
         }
     }
 
