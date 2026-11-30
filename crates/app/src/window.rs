@@ -210,6 +210,10 @@ impl BrowserApp {
     }
 
     fn navigate(&mut self, raw_url: &str, push_history: bool) {
+        self.navigate_with_redirects(raw_url, push_history, 0);
+    }
+
+    fn navigate_with_redirects(&mut self, raw_url: &str, push_history: bool, redirect_depth: u8) {
         let normalized = normalize_url(raw_url);
         if is_same_document_hash_nav(&self.page.resources.final_url, &normalized) {
             self.navigate_same_document_hash(&normalized, false, push_history);
@@ -231,6 +235,24 @@ impl BrowserApp {
             && !page.resources.final_url.contains('#')
         {
             page.resources.final_url = format!("{}#{frag}", page.resources.final_url);
+        }
+        // Follow immediate JS `location.href` / `<meta http-equiv="refresh" content="0;url=...">` redirects.
+        if redirect_depth < 4 {
+            let pending_redirect = page.js.take_pending_navigation().or_else(|| {
+                page.resources
+                    .parsed
+                    .meta_refresh
+                    .as_ref()
+                    .filter(|(delay, _)| *delay == 0)
+                    .map(|(_, url)| url.clone())
+            });
+            if let Some(target) = pending_redirect
+                && let Ok(resolved) = resolve_url(&page.resources.base_url, &target)
+                && resolved != page.resources.final_url
+            {
+                self.navigate_with_redirects(&resolved, push_history, redirect_depth + 1);
+                return;
+            }
         }
         if self.debug_template
             && let Some((ref css_stats, ref overlap)) = page.template_report
@@ -620,6 +642,17 @@ impl BrowserApp {
     }
 
     fn apply_js_dom_mutation(&mut self, dom_dirty: bool) {
+        let cur_url = self.page.resources.final_url.clone();
+        for raw_cookie in self.page.js.drain_written_cookies() {
+            self.client.set_cookie_from_js(&cur_url, &raw_cookie);
+        }
+        if let Some(target) = self.page.js.take_pending_navigation()
+            && let Ok(resolved) = resolve_url(&self.page.resources.base_url, &target)
+            && resolved != self.page.resources.final_url
+        {
+            self.navigate(&resolved, true);
+            return;
+        }
         if !dom_dirty {
             return;
         }

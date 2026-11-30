@@ -18,6 +18,7 @@ pub struct ParsedDocument {
     pub dom: DomArena,
     pub title: String,
     pub base_href: Option<String>,
+    pub meta_refresh: Option<(u32, String)>,
     pub inline_styles: Vec<String>,
     pub stylesheet_hrefs: Vec<String>,
     pub scripts: Vec<ScriptTag>,
@@ -70,6 +71,7 @@ pub fn parse_html_with_atoms(html: &str, seed_atoms: Option<AtomTable>) -> Parse
 
     let mut title = String::new();
     let mut base_href: Option<String> = None;
+    let mut meta_refresh: Option<(u32, String)> = None;
     let mut inline_styles: Vec<String> = Vec::new();
     let mut stylesheet_hrefs: Vec<String> = Vec::new();
     let mut scripts: Vec<ScriptTag> = Vec::new();
@@ -131,12 +133,21 @@ pub fn parse_html_with_atoms(html: &str, seed_atoms: Option<AtomTable>) -> Parse
             } => {
                 let tag_id = TagId::from_ascii_lowercase(&name);
 
-                // Extract <base href>, <link rel="stylesheet" href="...">, and <script>
+                // Extract <base href>, <meta http-equiv="refresh">, <link rel="stylesheet">, and <script>
                 if tag_id == TagId::Base && base_href.is_none() {
                     if let Some((_, href)) = attrs.iter().find(|(k, _)| k == "href")
                         && !href.is_empty()
                     {
                         base_href = Some(href.clone());
+                    }
+                } else if tag_id == TagId::Meta && meta_refresh.is_none() {
+                    let is_refresh = attrs
+                        .iter()
+                        .any(|(k, v)| k == "http-equiv" && v.trim().eq_ignore_ascii_case("refresh"));
+                    if is_refresh
+                        && let Some((_, content)) = attrs.iter().find(|(k, _)| k == "content")
+                    {
+                        meta_refresh = parse_meta_refresh(content);
                     }
                 } else if tag_id == TagId::Link {
                     let is_stylesheet = attrs.iter().any(|(k, v)| {
@@ -240,9 +251,37 @@ pub fn parse_html_with_atoms(html: &str, seed_atoms: Option<AtomTable>) -> Parse
         dom,
         title,
         base_href,
+        meta_refresh,
         inline_styles,
         stylesheet_hrefs,
         scripts,
+    }
+}
+
+/// Parses `<meta http-equiv="refresh" content="0; url=https://example.com">` into `(delay_secs, url)`.
+fn parse_meta_refresh(content: &str) -> Option<(u32, String)> {
+    let trimmed = content.trim();
+    let (delay_part, rest) = trimmed.split_once(';')?;
+    let delay: u32 = delay_part.trim().parse().ok()?;
+    let rest = rest.trim();
+    let url_part = if let Some((k, v)) = rest.split_once('=') {
+        if k.trim().eq_ignore_ascii_case("url") {
+            v.trim()
+        } else {
+            return None;
+        }
+    } else {
+        rest
+    };
+    let unquoted = url_part
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim()
+        .to_string();
+    if unquoted.is_empty() {
+        None
+    } else {
+        Some((delay, unquoted))
     }
 }
 
