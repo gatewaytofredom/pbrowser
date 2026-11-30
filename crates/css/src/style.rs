@@ -892,6 +892,85 @@ pub struct PseudoElementStyle {
     pub box_style: BoxStyle,
 }
 
+/// CSS `background-repeat` mode.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum BackgroundRepeat {
+    #[default]
+    Repeat,
+    RepeatX,
+    RepeatY,
+    NoRepeat,
+}
+
+/// Resolved CSS `background-size`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum BackgroundSize {
+    #[default]
+    Auto,
+    Cover,
+    Contain,
+    Explicit(CompactLength, CompactLength),
+}
+
+/// Resolved CSS `background-position` (`x`, `y`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BackgroundPosition {
+    pub x: CompactLength,
+    pub y: CompactLength,
+}
+
+impl Default for BackgroundPosition {
+    fn default() -> Self {
+        Self {
+            x: CompactLength::ZERO,
+            y: CompactLength::ZERO,
+        }
+    }
+}
+
+/// A single color stop in a CSS gradient.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct GradientStop {
+    pub color: Color,
+    pub position: Option<CompactLength>,
+}
+
+/// Resolved CSS `linear-gradient(...)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinearGradient {
+    pub angle_deg: f32,
+    pub stops: Vec<GradientStop>,
+}
+
+/// Resolved CSS `radial-gradient(...)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RadialGradient {
+    pub cx: CompactLength,
+    pub cy: CompactLength,
+    pub is_circle: bool,
+    pub stops: Vec<GradientStop>,
+}
+
+/// Resolved CSS `background-image` layer.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum BackgroundImage {
+    #[default]
+    None,
+    Url(std::sync::Arc<str>),
+    LinearGradient(LinearGradient),
+    RadialGradient(RadialGradient),
+}
+
+/// Sparse side-table entry for `background-image`, `background-size`, `background-position`,
+/// and `background-repeat` (keeps `BoxStyle <= 64` bytes).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BackgroundStyle {
+    pub image: BackgroundImage,
+    pub size: BackgroundSize,
+    pub position: BackgroundPosition,
+    pub repeat: BackgroundRepeat,
+}
+
 /// Computed styles for every node in `DomArena`, indexed directly by `NodeId(u32)`.
 #[derive(Clone, Debug, Default)]
 pub struct StyleTable {
@@ -911,6 +990,8 @@ pub struct StyleTable {
     pub before_styles: HashMap<NodeId, PseudoElementStyle>,
     /// Sparse side-table for generated `::after` pseudo-elements.
     pub after_styles: HashMap<NodeId, PseudoElementStyle>,
+    /// Sparse side-table for `background-image` / `size` / `position` / `repeat`.
+    pub backgrounds: HashMap<NodeId, BackgroundStyle>,
     pub stats: StyleStats,
 }
 
@@ -931,6 +1012,7 @@ impl StyleTable {
             z_indices: HashMap::new(),
             before_styles: HashMap::new(),
             after_styles: HashMap::new(),
+            backgrounds: HashMap::new(),
             stats,
         }
     }
@@ -1053,6 +1135,12 @@ impl StyleTable {
     #[inline]
     pub fn after(&self, id: NodeId) -> Option<&PseudoElementStyle> {
         self.after_styles.get(&id)
+    }
+
+    /// Returns the background-image/size/position/repeat style for `id`, if any.
+    #[inline]
+    pub fn background(&self, id: NodeId) -> Option<&BackgroundStyle> {
+        self.backgrounds.get(&id)
     }
 
     #[inline]

@@ -40,6 +40,18 @@ pub fn parse_color(input: &str) -> Option<Color> {
         if let Some(inner) = lower.strip_prefix("hsla(").and_then(|v| v.strip_suffix(')')) {
             return parse_hsl_func(inner);
         }
+        if let Some(inner) = lower.strip_prefix("hwb(").and_then(|v| v.strip_suffix(')')) {
+            return parse_hwb_func(inner);
+        }
+    }
+    if s.len() >= 7 && (s.as_bytes()[0] == b'o' || s.as_bytes()[0] == b'O') {
+        let lower = s.to_ascii_lowercase();
+        if let Some(inner) = lower.strip_prefix("oklab(").and_then(|v| v.strip_suffix(')')) {
+            return parse_oklab_func(inner);
+        }
+        if let Some(inner) = lower.strip_prefix("oklch(").and_then(|v| v.strip_suffix(')')) {
+            return parse_oklch_func(inner);
+        }
     }
     parse_named_color(s)
 }
@@ -217,19 +229,7 @@ fn parse_percent_unit(tok: &str, allow_none: bool) -> Option<f32> {
     Some((v.clamp(0.0, 100.0)) * 0.01)
 }
 
-fn parse_hsl_func(inner: &str) -> Option<Color> {
-    // Support both legacy `h, s%, l%[, a]` and CSS Color 4 `h s% l% [/ a]`
-    let (parts, allow_none) = split_color_func_args(inner)?;
-    let h = parse_hue_degrees(parts[0], allow_none)?;
-    let s = parse_percent_unit(parts[1], allow_none)?;
-    let l = parse_percent_unit(parts[2], allow_none)?;
-    let a = if parts.len() == 4 {
-        parse_alpha(parts[3], allow_none)?
-    } else {
-        255
-    };
-
-    // Standard CSS Color 4 HSL -> sRGB conversion
+fn hsl_to_srgb_unit(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
     let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
     let h_prime = h / 60.0;
     let x = c * (1.0 - ((h_prime % 2.0) - 1.0).abs());
@@ -247,8 +247,142 @@ fn parse_hsl_func(inner: &str) -> Option<Color> {
         (c, 0.0, x)
     };
     let m = l - c * 0.5;
-    let to_u8 = |v: f32| ((v + m).clamp(0.0, 1.0) * 255.0).round() as u8;
-    Some(Color::rgba(to_u8(r1), to_u8(g1), to_u8(b1), a))
+    (r1 + m, g1 + m, b1 + m)
+}
+
+fn parse_hsl_func(inner: &str) -> Option<Color> {
+    // Support both legacy `h, s%, l%[, a]` and CSS Color 4 `h s% l% [/ a]`
+    let (parts, allow_none) = split_color_func_args(inner)?;
+    let h = parse_hue_degrees(parts[0], allow_none)?;
+    let s = parse_percent_unit(parts[1], allow_none)?;
+    let l = parse_percent_unit(parts[2], allow_none)?;
+    let a = if parts.len() == 4 {
+        parse_alpha(parts[3], allow_none)?
+    } else {
+        255
+    };
+
+    let (r, g, b) = hsl_to_srgb_unit(h, s, l);
+    let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    Some(Color::rgba(to_u8(r), to_u8(g), to_u8(b), a))
+}
+
+fn parse_hwb_func(inner: &str) -> Option<Color> {
+    if inner.contains(',') {
+        return None;
+    }
+    let (parts, allow_none) = split_color_func_args(inner)?;
+    let h = parse_hue_degrees(parts[0], allow_none)?;
+    let w = parse_percent_unit(parts[1], allow_none)?;
+    let b = parse_percent_unit(parts[2], allow_none)?;
+    let a = if parts.len() == 4 {
+        parse_alpha(parts[3], allow_none)?
+    } else {
+        255
+    };
+    let (r, g, bl) = if w + b >= 1.0 {
+        let gray = w / (w + b);
+        (gray, gray, gray)
+    } else {
+        let (r0, g0, b0) = hsl_to_srgb_unit(h, 1.0, 0.5);
+        let scale = 1.0 - w - b;
+        (r0 * scale + w, g0 * scale + w, b0 * scale + w)
+    };
+    let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    Some(Color::rgba(to_u8(r), to_u8(g), to_u8(bl), a))
+}
+
+fn parse_ok_lightness(tok: &str) -> Option<f32> {
+    let t = tok.trim();
+    if t == "none" {
+        return Some(0.0);
+    }
+    let v = if let Some(pct) = t.strip_suffix('%') {
+        pct.trim().parse::<f32>().ok()? * 0.01
+    } else {
+        t.parse::<f32>().ok()?
+    };
+    if !v.is_finite() {
+        return None;
+    }
+    Some(v.clamp(0.0, 1.0))
+}
+
+fn parse_ok_signed_or_pct(tok: &str, pct_scale: f32) -> Option<f32> {
+    let t = tok.trim();
+    if t == "none" {
+        return Some(0.0);
+    }
+    let v = if let Some(pct) = t.strip_suffix('%') {
+        pct.trim().parse::<f32>().ok()? * (pct_scale * 0.01)
+    } else {
+        t.parse::<f32>().ok()?
+    };
+    if !v.is_finite() {
+        return None;
+    }
+    Some(v)
+}
+
+fn linear_to_srgb_u8(c: f32) -> u8 {
+    let clamped = c.clamp(0.0, 1.0);
+    let srgb = if clamped <= 0.0031308 {
+        12.92 * clamped
+    } else {
+        1.055 * clamped.powf(1.0 / 2.4) - 0.055
+    };
+    (srgb.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+fn oklab_to_rgba(l: f32, a: f32, b: f32, alpha: u8) -> Color {
+    let l_ = l + 0.396_337_78 * a + 0.215_803_76 * b;
+    let m_ = l - 0.105_561_346 * a - 0.063_854_17 * b;
+    let s_ = l - 0.089_484_18 * a - 1.291_485_5 * b;
+    let l3 = l_ * l_ * l_;
+    let m3 = m_ * m_ * m_;
+    let s3 = s_ * s_ * s_;
+    let r_lin = 4.076_741_7 * l3 - 3.307_711_6 * m3 + 0.230_969_94 * s3;
+    let g_lin = -1.268_438 * l3 + 2.609_757_4 * m3 - 0.341_319_38 * s3;
+    let b_lin = -0.004_196_086_3 * l3 - 0.703_418_6 * m3 + 1.707_614_7 * s3;
+    Color::rgba(
+        linear_to_srgb_u8(r_lin),
+        linear_to_srgb_u8(g_lin),
+        linear_to_srgb_u8(b_lin),
+        alpha,
+    )
+}
+
+fn parse_oklab_func(inner: &str) -> Option<Color> {
+    if inner.contains(',') {
+        return None;
+    }
+    let (parts, allow_none) = split_color_func_args(inner)?;
+    let l = parse_ok_lightness(parts[0])?;
+    let a = parse_ok_signed_or_pct(parts[1], 0.4)?;
+    let b = parse_ok_signed_or_pct(parts[2], 0.4)?;
+    let alpha = if parts.len() == 4 {
+        parse_alpha(parts[3], allow_none)?
+    } else {
+        255
+    };
+    Some(oklab_to_rgba(l, a, b, alpha))
+}
+
+fn parse_oklch_func(inner: &str) -> Option<Color> {
+    if inner.contains(',') {
+        return None;
+    }
+    let (parts, allow_none) = split_color_func_args(inner)?;
+    let l = parse_ok_lightness(parts[0])?;
+    let c = parse_ok_signed_or_pct(parts[1], 0.4)?.max(0.0);
+    let h = parse_hue_degrees(parts[2], allow_none)?;
+    let alpha = if parts.len() == 4 {
+        parse_alpha(parts[3], allow_none)?
+    } else {
+        255
+    };
+    let rad = h.to_radians();
+    Some(oklab_to_rgba(l, c * rad.cos(), c * rad.sin(), alpha))
 }
 
 fn parse_named_color(name: &str) -> Option<Color> {

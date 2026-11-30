@@ -6,9 +6,10 @@ use std::sync::Arc;
 use crate::color::parse_color;
 use crate::math::{MathContext, MathResult, eval_math_length, is_math_function};
 use crate::style::{
-    AlignItems, BorderCollapse, BorderStyle, BoxSizing, Clear, Color, CompactLength, Display,
-    FlexDirection, FlexWrap, Float, FontFamily, FontStyle, JustifyContent, ListStyleType, Overflow,
-    Position, TextAlign, TextDecoration, VerticalAlign, Viewport, Visibility, WhiteSpace,
+    AlignItems, BackgroundRepeat, BorderCollapse, BorderStyle, BoxSizing, Clear, Color,
+    CompactLength, Display, FlexDirection, FlexWrap, Float, FontFamily, FontStyle, JustifyContent,
+    ListStyleType, Overflow, Position, TextAlign, TextDecoration, VerticalAlign, Viewport,
+    Visibility, WhiteSpace,
 };
 
 /// Unresolved CSS length specification (resolved during cascade using parent/root font size and viewport).
@@ -133,6 +134,48 @@ pub enum ContentSpec {
     Text(Arc<str>),
 }
 
+/// Unresolved CSS `background-image` specification.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BackgroundImageSpec {
+    None,
+    Url(Arc<str>),
+    LinearGradient {
+        angle_deg: f32,
+        stops: Arc<[(Color, Option<LengthSpec>)]>,
+    },
+    RadialGradient {
+        cx: LengthSpec,
+        cy: LengthSpec,
+        is_circle: bool,
+        stops: Arc<[(Color, Option<LengthSpec>)]>,
+    },
+}
+
+/// Unresolved CSS `background-size` specification.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum BackgroundSizeSpec {
+    Auto,
+    Cover,
+    Contain,
+    Explicit(LengthSpec, LengthSpec),
+}
+
+/// Unresolved CSS `background-position` specification.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct BackgroundPositionSpec {
+    pub x: LengthSpec,
+    pub y: LengthSpec,
+}
+
+impl Default for BackgroundPositionSpec {
+    fn default() -> Self {
+        Self {
+            x: LengthSpec::Px(0.0),
+            y: LengthSpec::Px(0.0),
+        }
+    }
+}
+
 /// Typed longhand CSS property value produced by expanding declarations and shorthands.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PropertyValue {
@@ -208,6 +251,10 @@ pub enum PropertyValue {
     ZIndex(Option<i32>),
     Content(ContentSpec),
     Clear(Clear),
+    BackgroundImage(BackgroundImageSpec),
+    BackgroundSize(BackgroundSizeSpec),
+    BackgroundPosition(BackgroundPositionSpec),
+    BackgroundRepeat(BackgroundRepeat),
 }
 
 impl PropertyValue {
@@ -287,11 +334,15 @@ impl PropertyValue {
             PropertyValue::ZIndex(_) => 69,
             PropertyValue::Content(_) => 70,
             PropertyValue::Clear(_) => 71,
+            PropertyValue::BackgroundImage(_) => 72,
+            PropertyValue::BackgroundSize(_) => 73,
+            PropertyValue::BackgroundPosition(_) => 74,
+            PropertyValue::BackgroundRepeat(_) => 75,
         }
     }
 }
 
-pub const NUM_PROPERTIES: usize = 72;
+pub const NUM_PROPERTIES: usize = 76;
 
 /// Expands a CSS declaration (`name`, `value`) into one or more typed `PropertyValue`s.
 pub fn expand_declaration(name: &str, value: &str, out: &mut Vec<PropertyValue>) {
@@ -518,6 +569,26 @@ pub fn expand_declaration(name: &str, value: &str, out: &mut Vec<PropertyValue>)
         "background-color" => {
             if let Some(c) = parse_color_spec(val) {
                 out.push(PropertyValue::BackgroundColor(c));
+            }
+        }
+        "background-image" => {
+            if let Some(img) = parse_background_image(val) {
+                out.push(PropertyValue::BackgroundImage(img));
+            }
+        }
+        "background-size" => {
+            if let Some(sz) = parse_background_size(val) {
+                out.push(PropertyValue::BackgroundSize(sz));
+            }
+        }
+        "background-position" => {
+            if let Some(pos) = parse_background_position(val) {
+                out.push(PropertyValue::BackgroundPosition(pos));
+            }
+        }
+        "background-repeat" => {
+            if let Some(rep) = parse_background_repeat(val) {
+                out.push(PropertyValue::BackgroundRepeat(rep));
             }
         }
         "background" => expand_background_shorthand(val, out),
@@ -1298,8 +1369,7 @@ pub fn parse_color_spec(val: &str) -> Option<ColorSpec> {
 
 fn expand_background_shorthand(val: &str, out: &mut Vec<PropertyValue>) {
     // Per CSS Backgrounds & Borders, the `background` shorthand always resets `background-color`
-    // to `transparent` when no color token is specified (e.g. `background: 0 0`, `background: none`,
-    // `background: url(...)`, `background: linear-gradient(...)`).
+    // to `transparent` and image/repeat/position/size to their initial values when omitted.
     if val.eq_ignore_ascii_case("none")
         || val.eq_ignore_ascii_case("initial")
         || val.eq_ignore_ascii_case("unset")
@@ -1307,6 +1377,12 @@ fn expand_background_shorthand(val: &str, out: &mut Vec<PropertyValue>) {
         out.push(PropertyValue::BackgroundColor(ColorSpec::Color(
             Color::TRANSPARENT,
         )));
+        out.push(PropertyValue::BackgroundImage(BackgroundImageSpec::None));
+        out.push(PropertyValue::BackgroundSize(BackgroundSizeSpec::Auto));
+        out.push(PropertyValue::BackgroundPosition(
+            BackgroundPositionSpec::default(),
+        ));
+        out.push(PropertyValue::BackgroundRepeat(BackgroundRepeat::Repeat));
         return;
     }
     if val.eq_ignore_ascii_case("inherit") {
@@ -1314,15 +1390,301 @@ fn expand_background_shorthand(val: &str, out: &mut Vec<PropertyValue>) {
         return;
     }
     let mut found_color = None;
+    let mut found_image = None;
+    let mut found_repeat = None;
+    let mut pos_tokens: Vec<&str> = Vec::new();
+    let mut size_tokens: Vec<&str> = Vec::new();
+    let mut after_slash = false;
+
     for tok in split_css_tokens(val) {
-        if let Some(c) = parse_color_spec(tok) {
+        if tok == "/" {
+            after_slash = true;
+            continue;
+        }
+        if after_slash {
+            size_tokens.push(tok);
+            continue;
+        }
+        if found_image.is_none()
+            && let Some(img) = parse_background_image(tok)
+        {
+            found_image = Some(img);
+            continue;
+        }
+        if found_repeat.is_none()
+            && let Some(rep) = parse_background_repeat(tok)
+        {
+            found_repeat = Some(rep);
+            continue;
+        }
+        if found_color.is_none()
+            && let Some(c) = parse_color_spec(tok)
+        {
             found_color = Some(c);
-            break;
+            continue;
+        }
+        if is_bg_pos_token(tok) {
+            pos_tokens.push(tok);
         }
     }
+
     out.push(PropertyValue::BackgroundColor(
         found_color.unwrap_or(ColorSpec::Color(Color::TRANSPARENT)),
     ));
+    if let Some(img) = found_image {
+        out.push(PropertyValue::BackgroundImage(img));
+    }
+    if let Some(rep) = found_repeat {
+        out.push(PropertyValue::BackgroundRepeat(rep));
+    }
+    let has_layer_props =
+        out.iter().any(|p| matches!(p, PropertyValue::BackgroundImage(_) | PropertyValue::BackgroundRepeat(_)))
+            || !size_tokens.is_empty();
+    if has_layer_props && !pos_tokens.is_empty() {
+        let pos = parse_background_position(&pos_tokens.join(" ")).unwrap_or_default();
+        out.push(PropertyValue::BackgroundPosition(pos));
+    }
+    if !size_tokens.is_empty()
+        && let Some(size) = parse_background_size(&size_tokens.join(" "))
+    {
+        out.push(PropertyValue::BackgroundSize(size));
+    }
+}
+
+fn is_bg_pos_token(tok: &str) -> bool {
+    let low = tok.to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "left" | "center" | "right" | "top" | "bottom"
+    ) || parse_length(tok, false, false).is_some()
+}
+
+pub fn parse_background_repeat(val: &str) -> Option<BackgroundRepeat> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "repeat" | "repeat repeat" => Some(BackgroundRepeat::Repeat),
+        "repeat-x" | "repeat no-repeat" => Some(BackgroundRepeat::RepeatX),
+        "repeat-y" | "no-repeat repeat" => Some(BackgroundRepeat::RepeatY),
+        "no-repeat" | "no-repeat no-repeat" => Some(BackgroundRepeat::NoRepeat),
+        _ => None,
+    }
+}
+
+pub fn parse_background_size(val: &str) -> Option<BackgroundSizeSpec> {
+    let s = val.trim();
+    if s.eq_ignore_ascii_case("auto") {
+        return Some(BackgroundSizeSpec::Auto);
+    }
+    if s.eq_ignore_ascii_case("cover") {
+        return Some(BackgroundSizeSpec::Cover);
+    }
+    if s.eq_ignore_ascii_case("contain") {
+        return Some(BackgroundSizeSpec::Contain);
+    }
+    let toks = split_css_tokens(s);
+    if toks.is_empty() || toks.len() > 2 {
+        return None;
+    }
+    let w = parse_length(toks[0], true, false)?;
+    let h = if toks.len() == 2 {
+        parse_length(toks[1], true, false)?
+    } else {
+        LengthSpec::Auto
+    };
+    Some(BackgroundSizeSpec::Explicit(w, h))
+}
+
+pub fn parse_background_position(val: &str) -> Option<BackgroundPositionSpec> {
+    let toks = split_css_tokens(val.trim());
+    if toks.is_empty() || toks.len() > 2 {
+        return None;
+    }
+    let parse_axis = |tok: &str| -> Option<(Option<bool>, LengthSpec)> {
+        match tok.to_ascii_lowercase().as_str() {
+            "left" => Some((Some(true), LengthSpec::Percent(0.0))),
+            "right" => Some((Some(true), LengthSpec::Percent(100.0))),
+            "top" => Some((Some(false), LengthSpec::Percent(0.0))),
+            "bottom" => Some((Some(false), LengthSpec::Percent(100.0))),
+            "center" => Some((None, LengthSpec::Percent(50.0))),
+            _ => parse_length(tok, false, false).map(|l| (None, l)),
+        }
+    };
+    if toks.len() == 1 {
+        let (axis, len) = parse_axis(toks[0])?;
+        return Some(match axis {
+            Some(false) => BackgroundPositionSpec {
+                x: LengthSpec::Percent(50.0),
+                y: len,
+            },
+            _ => BackgroundPositionSpec {
+                x: len,
+                y: LengthSpec::Percent(50.0),
+            },
+        });
+    }
+    let (a0, l0) = parse_axis(toks[0])?;
+    let (a1, l1) = parse_axis(toks[1])?;
+    if a0 == Some(false) || a1 == Some(true) {
+        Some(BackgroundPositionSpec { x: l1, y: l0 })
+    } else {
+        Some(BackgroundPositionSpec { x: l0, y: l1 })
+    }
+}
+
+pub fn parse_background_image(val: &str) -> Option<BackgroundImageSpec> {
+    let s = val.trim();
+    if s.eq_ignore_ascii_case("none") {
+        return Some(BackgroundImageSpec::None);
+    }
+    let low = s.to_ascii_lowercase();
+    if low.starts_with("url(") && s.ends_with(')') {
+        let inner = s[4..s.len() - 1].trim();
+        let unquoted = inner
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .or_else(|| inner.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+            .unwrap_or(inner);
+        return Some(BackgroundImageSpec::Url(Arc::from(unquoted)));
+    }
+    if low.starts_with("linear-gradient(") && s.ends_with(')') {
+        let inner = s["linear-gradient(".len()..s.len() - 1].trim();
+        return parse_linear_gradient(inner);
+    }
+    if low.starts_with("radial-gradient(") && s.ends_with(')') {
+        let inner = s["radial-gradient(".len()..s.len() - 1].trim();
+        return parse_radial_gradient(inner);
+    }
+    None
+}
+
+fn parse_gradient_angle(tok: &str) -> Option<f32> {
+    let low = tok.trim().to_ascii_lowercase();
+    if let Some(rest) = low.strip_prefix("to ") {
+        let mut dx = 0i32;
+        let mut dy = 0i32;
+        for part in rest.split_whitespace() {
+            match part {
+                "top" => dy -= 1,
+                "bottom" => dy += 1,
+                "left" => dx -= 1,
+                "right" => dx += 1,
+                _ => return None,
+            }
+        }
+        return match (dx, dy) {
+            (0, -1) => Some(0.0),
+            (1, -1) => Some(45.0),
+            (1, 0) => Some(90.0),
+            (1, 1) => Some(135.0),
+            (0, 1) => Some(180.0),
+            (-1, 1) => Some(225.0),
+            (-1, 0) => Some(270.0),
+            (-1, -1) => Some(315.0),
+            _ => None,
+        };
+    }
+    if let Some(v) = low.strip_suffix("deg") {
+        return v.trim().parse::<f32>().ok().filter(|f| f.is_finite());
+    }
+    if let Some(v) = low.strip_suffix("turn") {
+        return v
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .map(|f| f * 360.0);
+    }
+    if let Some(v) = low.strip_suffix("rad") {
+        return v
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .map(|f| f * (180.0 / std::f32::consts::PI));
+    }
+    if let Some(v) = low.strip_suffix("grad") {
+        return v
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .map(|f| f * 0.9);
+    }
+    None
+}
+
+fn parse_gradient_stop(tok: &str) -> Option<(Color, Option<LengthSpec>)> {
+    let parts = split_css_tokens(tok.trim());
+    if parts.is_empty() || parts.len() > 2 {
+        return None;
+    }
+    let color = parse_color(parts[0])?;
+    let pos = if parts.len() == 2 {
+        Some(parse_length(parts[1], false, false)?)
+    } else {
+        None
+    };
+    Some((color, pos))
+}
+
+fn parse_linear_gradient(inner: &str) -> Option<BackgroundImageSpec> {
+    let args = split_func_args(inner);
+    if args.len() < 2 {
+        return None;
+    }
+    let (angle_deg, stop_start) = if let Some(ang) = parse_gradient_angle(args[0]) {
+        (ang, 1)
+    } else {
+        (180.0, 0)
+    };
+    if args.len() - stop_start < 2 {
+        return None;
+    }
+    let mut stops = Vec::with_capacity(args.len() - stop_start);
+    for s in &args[stop_start..] {
+        stops.push(parse_gradient_stop(s)?);
+    }
+    Some(BackgroundImageSpec::LinearGradient {
+        angle_deg,
+        stops: Arc::from(stops),
+    })
+}
+
+fn parse_radial_gradient(inner: &str) -> Option<BackgroundImageSpec> {
+    let args = split_func_args(inner);
+    if args.len() < 2 {
+        return None;
+    }
+    let mut is_circle = false;
+    let mut cx = LengthSpec::Percent(50.0);
+    let mut cy = LengthSpec::Percent(50.0);
+    let mut stop_start = 0;
+
+    if parse_gradient_stop(args[0]).is_none() {
+        stop_start = 1;
+        let header = args[0].trim();
+        let low = header.to_ascii_lowercase();
+        is_circle = low.contains("circle");
+        if let Some(at_idx) = low.find("at ") {
+            let pos_str = header[at_idx + 3..].trim();
+            if let Some(pos) = parse_background_position(pos_str) {
+                cx = pos.x;
+                cy = pos.y;
+            }
+        }
+    }
+    if args.len() - stop_start < 2 {
+        return None;
+    }
+    let mut stops = Vec::with_capacity(args.len() - stop_start);
+    for s in &args[stop_start..] {
+        stops.push(parse_gradient_stop(s)?);
+    }
+    Some(BackgroundImageSpec::RadialGradient {
+        cx,
+        cy,
+        is_circle,
+        stops: Arc::from(stops),
+    })
 }
 
 fn expand_font_shorthand(val: &str, out: &mut Vec<PropertyValue>) {
@@ -2410,9 +2772,15 @@ mod tests {
         );
         assert_eq!(
             expand("background", "url(icon.svg) no-repeat center"),
-            vec![PropertyValue::BackgroundColor(ColorSpec::Color(
-                Color::TRANSPARENT
-            ))]
+            vec![
+                PropertyValue::BackgroundColor(ColorSpec::Color(Color::TRANSPARENT)),
+                PropertyValue::BackgroundImage(BackgroundImageSpec::Url(Arc::from("icon.svg"))),
+                PropertyValue::BackgroundRepeat(BackgroundRepeat::NoRepeat),
+                PropertyValue::BackgroundPosition(BackgroundPositionSpec {
+                    x: LengthSpec::Percent(50.0),
+                    y: LengthSpec::Percent(50.0),
+                }),
+            ]
         );
         assert_eq!(
             expand("background", "inherit"),
@@ -2420,9 +2788,10 @@ mod tests {
         );
         assert_eq!(
             expand("background", "#ff0000 url(bg.png)"),
-            vec![PropertyValue::BackgroundColor(ColorSpec::Color(
-                Color::rgb(255, 0, 0)
-            ))]
+            vec![
+                PropertyValue::BackgroundColor(ColorSpec::Color(Color::rgb(255, 0, 0))),
+                PropertyValue::BackgroundImage(BackgroundImageSpec::Url(Arc::from("bg.png"))),
+            ]
         );
 
         // GitHub Primer `.sr-only` uses `clip-path: rect(0 0 0 0)`

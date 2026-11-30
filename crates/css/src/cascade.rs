@@ -12,13 +12,15 @@ use crate::parser::{
     Stylesheet, parse_inline_declarations, parse_selector_list, parse_stylesheet,
 };
 use crate::properties::{
-    ColorSpec, ContentSpec, FontSizeSpec, FontWeightSpec, GridLineSpec, GridMinMaxBound,
-    GridTrackSpec, LengthSpec, LineHeightSpec, NUM_PROPERTIES, PropertyValue, TransformSpec,
-    expand_declaration, parse_text_align, parse_vertical_align,
+    BackgroundImageSpec, BackgroundSizeSpec, ColorSpec, ContentSpec, FontSizeSpec, FontWeightSpec,
+    GridLineSpec, GridMinMaxBound, GridTrackSpec, LengthSpec, LineHeightSpec, NUM_PROPERTIES,
+    PropertyValue, TransformSpec, expand_declaration, parse_text_align, parse_vertical_align,
 };
 use crate::style::{
-    BorderStyle, BoxStyle, Color, CompactLength, FlexStyle, GridStyle, GridTrack, InheritedStyle,
-    InsetStyle, PseudoElementStyle, StyleStats, StyleTable, Transform2D, Viewport,
+    BackgroundImage, BackgroundPosition, BackgroundSize, BackgroundStyle, BorderStyle, BoxStyle,
+    Color, CompactLength, FlexStyle, GradientStop, GridStyle, GridTrack, InheritedStyle,
+    InsetStyle, LinearGradient, PseudoElementStyle, RadialGradient, StyleStats, StyleTable,
+    Transform2D, Viewport,
 };
 use crate::ua::UA_STYLESHEET;
 use crate::vars::{
@@ -700,6 +702,7 @@ pub fn compute_styles_compiled(
     let mut insets: HashMap<NodeId, InsetStyle> = HashMap::new();
     let mut transforms: HashMap<NodeId, Transform2D> = HashMap::new();
     let mut z_indices: HashMap<NodeId, i32> = HashMap::new();
+    let mut backgrounds: HashMap<NodeId, BackgroundStyle> = HashMap::new();
     let mut before_styles: HashMap<NodeId, PseudoElementStyle> = HashMap::new();
     let mut after_styles: HashMap<NodeId, PseudoElementStyle> = HashMap::new();
     let mut stats = StyleStats {
@@ -922,8 +925,16 @@ pub fn compute_styles_compiled(
                     }
                 }
 
-                let (node_inh, node_box, node_flex, node_grid, node_inset, node_transform, node_z) =
-                    resolve_node_style(&scratch.slots, parent_inh, root_font_size, viewport);
+                let (
+                    node_inh,
+                    node_box,
+                    node_flex,
+                    node_grid,
+                    node_inset,
+                    node_transform,
+                    node_z,
+                    node_bg,
+                ) = resolve_node_style(&scratch.slots, parent_inh, root_font_size, viewport);
                 if dom.tag(node) == TagId::Html {
                     root_font_size = node_inh.font_size;
                 }
@@ -943,6 +954,9 @@ pub fn compute_styles_compiled(
                 }
                 if let Some(z) = node_z {
                     z_indices.insert(node, z);
+                }
+                if let Some(bg) = node_bg {
+                    backgrounds.insert(node, bg);
                 }
 
                 // 6. Resolve `::before` and `::after` pseudo-elements if any rules matched.
@@ -984,6 +998,7 @@ pub fn compute_styles_compiled(
     table.insets = insets;
     table.transforms = transforms;
     table.z_indices = z_indices;
+    table.backgrounds = backgrounds;
     table.before_styles = before_styles;
     table.after_styles = after_styles;
     table
@@ -1084,7 +1099,7 @@ fn resolve_pseudo_element(
         }
     }
 
-    let (p_inh, p_box, _, _, _, _, _) =
+    let (p_inh, p_box, _, _, _, _, _, _) =
         resolve_node_style(&scratch.slots, originating_inh, root_font_size, viewport);
     if p_box.display == crate::style::Display::None || p_box.opacity == 0 {
         return None;
@@ -2195,6 +2210,7 @@ fn resolve_node_style(
     Option<InsetStyle>,
     Option<Transform2D>,
     Option<i32>,
+    Option<BackgroundStyle>,
 ) {
     let mut inh = parent;
     let mut bx = BoxStyle::default();
@@ -2203,6 +2219,7 @@ fn resolve_node_style(
     let mut inset: Option<InsetStyle> = None;
     let mut transform: Option<Transform2D> = None;
     let mut z_index: Option<i32> = None;
+    let mut background: Option<BackgroundStyle> = None;
     let mut grid_col_start = GridLineSpec::Auto;
     let mut grid_col_end = GridLineSpec::Auto;
     let mut grid_row_start = GridLineSpec::Auto;
@@ -2466,6 +2483,64 @@ fn resolve_node_style(
             &PropertyValue::GridRowStart(spec) => grid_row_start = spec,
             &PropertyValue::GridRowEnd(spec) => grid_row_end = spec,
             &PropertyValue::ZIndex(z) => z_index = z,
+            PropertyValue::BackgroundImage(spec) => {
+                let bg = background.get_or_insert_with(BackgroundStyle::default);
+                bg.image = match spec {
+                    BackgroundImageSpec::None => BackgroundImage::None,
+                    BackgroundImageSpec::Url(u) => BackgroundImage::Url(u.clone()),
+                    BackgroundImageSpec::LinearGradient { angle_deg, stops } => {
+                        BackgroundImage::LinearGradient(LinearGradient {
+                            angle_deg: *angle_deg,
+                            stops: stops
+                                .iter()
+                                .map(|(c, l)| GradientStop {
+                                    color: *c,
+                                    position: l.map(|ls| ls.to_compact(em, root_font_size, vp)),
+                                })
+                                .collect(),
+                        })
+                    }
+                    BackgroundImageSpec::RadialGradient {
+                        cx,
+                        cy,
+                        is_circle,
+                        stops,
+                    } => BackgroundImage::RadialGradient(RadialGradient {
+                        cx: cx.to_compact(em, root_font_size, vp),
+                        cy: cy.to_compact(em, root_font_size, vp),
+                        is_circle: *is_circle,
+                        stops: stops
+                            .iter()
+                            .map(|(c, l)| GradientStop {
+                                color: *c,
+                                position: l.map(|ls| ls.to_compact(em, root_font_size, vp)),
+                            })
+                            .collect(),
+                    }),
+                };
+            }
+            &PropertyValue::BackgroundSize(sz) => {
+                let bg = background.get_or_insert_with(BackgroundStyle::default);
+                bg.size = match sz {
+                    BackgroundSizeSpec::Auto => BackgroundSize::Auto,
+                    BackgroundSizeSpec::Cover => BackgroundSize::Cover,
+                    BackgroundSizeSpec::Contain => BackgroundSize::Contain,
+                    BackgroundSizeSpec::Explicit(w, h) => BackgroundSize::Explicit(
+                        w.to_compact(em, root_font_size, vp),
+                        h.to_compact(em, root_font_size, vp),
+                    ),
+                };
+            }
+            &PropertyValue::BackgroundPosition(pos) => {
+                let bg = background.get_or_insert_with(BackgroundStyle::default);
+                bg.position = BackgroundPosition {
+                    x: pos.x.to_compact(em, root_font_size, vp),
+                    y: pos.y.to_compact(em, root_font_size, vp),
+                };
+            }
+            &PropertyValue::BackgroundRepeat(rep) => {
+                background.get_or_insert_with(BackgroundStyle::default).repeat = rep;
+            }
             // Already handled above (or resolved separately for pseudo-elements)
             PropertyValue::FontSize(_)
             | PropertyValue::LineHeight(_)
@@ -2507,7 +2582,8 @@ fn resolve_node_style(
     let grid = grid.filter(|g| !g.is_default());
     let inset = inset.filter(|i| !i.is_all_auto());
     let transform = transform.filter(|t| !t.is_identity());
-    (inh, bx, flex, grid, inset, transform, z_index)
+    let background = background.filter(|b| b.image != BackgroundImage::None);
+    (inh, bx, flex, grid, inset, transform, z_index, background)
 }
 
 fn resolve_grid_track(spec: GridTrackSpec, em: f32, rem: f32, vp: Viewport) -> GridTrack {
