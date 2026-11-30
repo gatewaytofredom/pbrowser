@@ -2244,6 +2244,40 @@ pub fn parse_backdrop_filter(val: &str) -> Option<crate::style::BackdropFilter> 
     }
 }
 
+/// Parses CSS `empty-cells` (`show` | `hide`).
+pub fn parse_empty_cells(val: &str) -> Option<crate::style::EmptyCells> {
+    let s = val.trim();
+    if s.eq_ignore_ascii_case("show") {
+        Some(crate::style::EmptyCells::Show)
+    } else if s.eq_ignore_ascii_case("hide") {
+        Some(crate::style::EmptyCells::Hide)
+    } else {
+        None
+    }
+}
+
+/// Parses a quoted string `list-style-type` value (e.g. `"MMMM"` or `'->'`).
+pub fn parse_list_style_type_string(val: &str) -> Option<String> {
+    let s = val.trim();
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        Some(s[1..s.len() - 1].to_string())
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when `display` specifies `inline list-item` (in either order).
+pub fn parse_display_inline_list_item(val: &str) -> bool {
+    let tokens: Vec<&str> = val.split_whitespace().collect();
+    tokens.len() == 2
+        && ((tokens[0].eq_ignore_ascii_case("inline")
+            && tokens[1].eq_ignore_ascii_case("list-item"))
+            || (tokens[0].eq_ignore_ascii_case("list-item")
+                && tokens[1].eq_ignore_ascii_case("inline")))
+}
+
 pub fn parse_position(val: &str) -> Option<Position> {
     let s = val.trim();
     if s.eq_ignore_ascii_case("static") {
@@ -3130,5 +3164,23 @@ mod tests {
                 BackdropFilterFunc::Brightness(0.5),
             ]))
         );
+
+        assert_eq!(
+            parse_empty_cells("show"),
+            Some(crate::style::EmptyCells::Show)
+        );
+        assert_eq!(
+            parse_empty_cells("hide"),
+            Some(crate::style::EmptyCells::Hide)
+        );
+        assert_eq!(parse_empty_cells("invalid"), None);
+        assert_eq!(
+            parse_list_style_type_string("\"MMMM\""),
+            Some("MMMM".to_string())
+        );
+        assert_eq!(parse_list_style_type_string("disc"), None);
+        assert!(parse_display_inline_list_item("inline list-item"));
+        assert!(parse_display_inline_list_item("list-item inline"));
+        assert!(!parse_display_inline_list_item("list-item"));
     }
 }
