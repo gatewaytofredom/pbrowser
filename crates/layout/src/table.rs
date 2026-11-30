@@ -208,7 +208,26 @@ impl FormattingContext for TableFC {
         }
 
         // 6. Lay out rows sequentially.
-        let mut row_y = table_top_y + edges.top_inset() + spacing;
+        let rows_start_y = table_top_y + edges.top_inset() + spacing;
+        let mut row_y = rows_start_y;
+        let mut cg_bg_indices: Vec<usize> = Vec::new();
+        for cg in &parsed.colgroups {
+            if !cg.style.background_color.is_transparent() && cg.start_col < parsed.num_cols {
+                let cg_end = (cg.start_col + cg.num_cols).min(parsed.num_cols);
+                if cg_end > cg.start_col {
+                    let cg_x = col_x[cg.start_col];
+                    let cg_w: f32 = col_widths[cg.start_col..cg_end].iter().sum::<f32>()
+                        + spacing * ((cg_end - cg.start_col).saturating_sub(1) as f32);
+                    let idx = ctx.arena.display_list.len();
+                    ctx.arena.display_list.push(DrawCmd::FillRect {
+                        rect: [cg_x, rows_start_y, cg_w, 0.0],
+                        color: apply_opacity(cg.style.background_color, cg.style.opacity),
+                        border_radius: 0,
+                    });
+                    cg_bg_indices.push(idx);
+                }
+            }
+        }
 
         for (row_idx, row) in parsed.rows.iter().enumerate() {
             let row_style = row
@@ -397,6 +416,12 @@ impl FormattingContext for TableFC {
                                 c_widths[BoxStyle::BOTTOM] = 0.0;
                             }
                         }
+                        for side in 0..4 {
+                            if c_styles[side] == css::BorderStyle::Hidden {
+                                c_styles[side] = css::BorderStyle::None;
+                                c_widths[side] = 0.0;
+                            }
+                        }
                     }
                     let idx = ctx.arena.display_list.len();
                     ctx.arena.display_list.push(DrawCmd::BorderRect {
@@ -571,6 +596,12 @@ impl FormattingContext for TableFC {
             row_y += row_h + spacing;
         }
 
+        let cg_total_h = (row_y - rows_start_y - spacing).max(0.0);
+        for idx in cg_bg_indices {
+            if let DrawCmd::FillRect { rect, .. } = &mut ctx.arena.display_list[idx] {
+                rect[3] = cg_total_h;
+            }
+        }
         let table_border_h = (row_y - table_top_y + edges.padding[2] + edges.border[2]).max(0.0);
         if let Some(idx) = bg_idx
             && let DrawCmd::FillRect { rect, .. } = &mut ctx.arena.display_list[idx]
