@@ -356,15 +356,14 @@ impl JsRuntime {
                  toString() { return ''; }\n\
              }\n\
              class Selection {\n\
-                 constructor() { this._ranges = []; this.anchorNode = null; this.anchorOffset = 0; this.focusNode = null; this.focusOffset = 0; }\n\
-                 get rangeCount() { return this._ranges.length; }\n\
-                 get isCollapsed() { return this._ranges.length === 0 || this._ranges[0].collapsed; }\n\
+                 constructor() { this._ranges = []; this.rangeCount = 0; this.isCollapsed = true; this.anchorNode = null; this.anchorOffset = 0; this.focusNode = null; this.focusOffset = 0; }\n\
+                 _sync() { this.rangeCount = this._ranges.length; this.isCollapsed = this._ranges.length === 0 || this._ranges[0].collapsed; }\n\
                  getRangeAt(i) { return this._ranges[i] || null; }\n\
-                 addRange(r) { this._ranges.push(r); }\n\
-                 removeRange(r) { this._ranges = this._ranges.filter(x => x !== r); }\n\
-                 removeAllRanges() { this._ranges = []; }\n\
-                 collapse(n, o) { this._ranges = []; this.anchorNode = n; this.anchorOffset = o || 0; this.focusNode = n; this.focusOffset = o || 0; }\n\
-                 selectAllChildren(n) { let r = new Range(); r.selectNodeContents(n); this._ranges = [r]; }\n\
+                 addRange(r) { this._ranges.push(r); this._sync(); }\n\
+                 removeRange(r) { this._ranges = this._ranges.filter(x => x !== r); this._sync(); }\n\
+                 removeAllRanges() { this._ranges = []; this._sync(); }\n\
+                 collapse(n, o) { this._ranges = []; this.anchorNode = n; this.anchorOffset = o || 0; this.focusNode = n; this.focusOffset = o || 0; this._sync(); }\n\
+                 selectAllChildren(n) { let r = new Range(); r.selectNodeContents(n); this._ranges = [r]; this._sync(); }\n\
                  toString() { return ''; }\n\
              }\n\
              function getSelection() { return new Selection(); }\n\
@@ -1760,13 +1759,11 @@ mod tests {
 
     #[test]
     fn wave8_webapis_end_to_end() {
-        let mut doc = html::Document::parse("<!doctype html><html><body><div id='out'></div></body></html>");
-        let mut runtime = JsRuntime::new(1024, 768);
-        let mut env = DefaultHostEnv::capturing();
+        let mut doc = html::parse_html("<!doctype html><html><body><div id='out'></div></body></html>");
+        let mut runtime = JsRuntime::new("https://example.com", 1024.0, 768.0);
         runtime
-            .execute_script(
+            .exec_script(
                 &mut doc.dom,
-                &mut env,
                 r#"
                 let h = new Headers({ 'Content-Type': 'application/json' });
                 h.append('X-Test', 'a');
