@@ -963,7 +963,7 @@ fn parse_content_value(val: &str) -> Option<ContentSpec> {
         if low.starts_with("attr(") && tok.ends_with(')') {
             let inner = tok[5..tok.len() - 1].trim();
             if let Some(comma) = inner.find(',') {
-                let name = inner[..comma].trim();
+                let name = inner[..comma].split_whitespace().next().unwrap_or("");
                 let fb_raw = inner[comma + 1..].trim();
                 let fb_bytes = fb_raw.as_bytes();
                 let fallback = if fb_bytes.len() >= 2
@@ -982,9 +982,11 @@ fn parse_content_value(val: &str) -> Option<ContentSpec> {
                         fallback,
                     });
                 }
-            } else if !inner.is_empty() {
+            } else if let Some(name) = inner.split_whitespace().next()
+                && !name.is_empty()
+            {
                 return Some(ContentSpec::Attr {
-                    name: Arc::from(inner),
+                    name: Arc::from(name),
                     fallback: None,
                 });
             }

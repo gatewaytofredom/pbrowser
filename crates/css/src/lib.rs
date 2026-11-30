@@ -249,6 +249,32 @@ mod tests {
     }
 
     #[test]
+    fn typed_attr_with_px_and_fallback() {
+        let mut dom = DomArena::new();
+        let doc = dom.push_document();
+        let html = dom.push_element(doc, "html", &[]);
+        let body = dom.push_element(html, "body", &[]);
+        let d_px = dom.push_element(body, "div", &[("class", "px"), ("foo", "200")]);
+        let d_fb = dom.push_element(body, "div", &[("class", "fb"), ("foo", "invalid")]);
+        let d_str = dom.push_element(body, "div", &[("class", "str")]);
+        dom.finalize_tree();
+
+        let table = compute_styles_from_css(
+            &dom,
+            &[
+                ".px { width: attr(foo px); }",
+                ".fb { width: attr(foo px, 150px); }",
+                ".str::before { content: attr(foo raw-string, \"WHF!\"); }",
+            ],
+            Viewport::default(),
+            InteractionState::default(),
+        );
+        assert_eq!(table.box_style(d_px).width, CompactLength::px(200.0));
+        assert_eq!(table.box_style(d_fb).width, CompactLength::px(150.0));
+        assert_eq!(table.before(d_str).unwrap().content, "WHF!");
+    }
+
+    #[test]
     fn ua_pre_font_size_and_table_text_align_reset() {
         let mut dom = DomArena::new();
         let doc = dom.push_document();
