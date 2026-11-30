@@ -1027,7 +1027,8 @@ fn shift_draw_cmds(cmds: &mut [DrawCmd], dy: f32) {
             | DrawCmd::BorderRect { rect, .. }
             | DrawCmd::DrawImage { rect, .. }
             | DrawCmd::DrawSvg { rect, .. }
-            | DrawCmd::PushClip { rect } => {
+            | DrawCmd::PushClip { rect }
+            | DrawCmd::PushRoundedClip { rect, .. } => {
                 rect[1] += dy;
             }
             DrawCmd::DrawText { y, baseline, .. } => {
@@ -1038,7 +1039,7 @@ fn shift_draw_cmds(cmds: &mut [DrawCmd], dy: f32) {
                 *y1 += dy;
                 *y2 += dy;
             }
-            DrawCmd::PopClip => {}
+            DrawCmd::PopClip | DrawCmd::PopRoundedClip => {}
         }
     }
 }

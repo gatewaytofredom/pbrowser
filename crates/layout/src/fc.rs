@@ -471,7 +471,9 @@ pub(crate) fn apply_subtree_opacity(cmds: &mut [DrawCmd], opacity: u8) {
             | DrawCmd::DrawImage { .. }
             | DrawCmd::DrawSvg { .. }
             | DrawCmd::PushClip { .. }
-            | DrawCmd::PopClip => {}
+            | DrawCmd::PushRoundedClip { .. }
+            | DrawCmd::PopClip
+            | DrawCmd::PopRoundedClip => {}
         }
     }
 }
@@ -668,7 +670,8 @@ pub(crate) fn translate_draw_cmd(cmd: &mut DrawCmd, dx: f32, dy: f32) {
         | DrawCmd::BorderRect { rect, .. }
         | DrawCmd::DrawImage { rect, .. }
         | DrawCmd::DrawSvg { rect, .. }
-        | DrawCmd::PushClip { rect } => {
+        | DrawCmd::PushClip { rect }
+        | DrawCmd::PushRoundedClip { rect, .. } => {
             rect[0] += dx;
             rect[1] += dy;
         }
@@ -683,7 +686,7 @@ pub(crate) fn translate_draw_cmd(cmd: &mut DrawCmd, dx: f32, dy: f32) {
             *x2 += dx;
             *y2 += dy;
         }
-        DrawCmd::PopClip => {}
+        DrawCmd::PopClip | DrawCmd::PopRoundedClip => {}
     }
 }
 
