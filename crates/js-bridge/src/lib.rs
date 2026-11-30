@@ -1,9 +1,13 @@
 //! `js-bridge` — Zero-wrapper `pjs::HostEnv` bridge over `core_arena::DomArena`
 //! and public JS runtime API for `pbrowser`.
 
+pub mod canvas2d;
+pub mod dom_extras;
+pub mod fetch;
 pub mod handles;
 pub mod helpers;
 pub mod host;
+pub mod observers;
 
 use core_arena::{DomArena, NodeId};
 use pjs::{DefaultHostEnv, HostContext, HostEnv, HostHandle, JsError, NativeFnId, Value, Vm};

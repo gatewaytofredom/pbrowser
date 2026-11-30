@@ -1,6 +1,8 @@
 //! 2D software rasterizer and PNG export for `pbrowser`.
 
 pub mod background;
+pub mod border_image;
+pub mod filters;
 pub mod framebuffer;
 pub mod png_export;
 pub mod rasterizer;
