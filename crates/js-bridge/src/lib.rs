@@ -538,11 +538,83 @@ impl JsRuntime {
                  takeRecords() { return []; }\n\
              }\n\
              class Range {\n\
-                 constructor() { this.startContainer = null; this.startOffset = 0; this.endContainer = null; this.endOffset = 0; this.collapsed = true; }\n\
-                 setStart(n, o) { this.startContainer = n; this.startOffset = o; this.collapsed = (this.startContainer === this.endContainer && this.startOffset === this.endOffset); }\n\
-                 setEnd(n, o) { this.endContainer = n; this.endOffset = o; this.collapsed = (this.startContainer === this.endContainer && this.startOffset === this.endOffset); }\n\
-                 collapse(toStart) { if (toStart) { this.endContainer = this.startContainer; this.endOffset = this.startOffset; } else { this.startContainer = this.endContainer; this.startOffset = this.endOffset; } this.collapsed = true; }\n\
-                 selectNodeContents(n) { this.startContainer = n; this.startOffset = 0; this.endContainer = n; this.endOffset = 0; }\n\
+                 constructor() {\n\
+                     this.startContainer = null;\n\
+                     this.startOffset = 0;\n\
+                     this.endContainer = null;\n\
+                     this.endOffset = 0;\n\
+                     this.collapsed = true;\n\
+                     this.commonAncestorContainer = null;\n\
+                 }\n\
+                 setStart(n, o) {\n\
+                     this.startContainer = n;\n\
+                     this.startOffset = o || 0;\n\
+                     this.commonAncestorContainer = n;\n\
+                     this.collapsed = (this.startContainer === this.endContainer && this.startOffset === this.endOffset);\n\
+                 }\n\
+                 setEnd(n, o) {\n\
+                     this.endContainer = n;\n\
+                     this.endOffset = o || 0;\n\
+                     if (!this.commonAncestorContainer) this.commonAncestorContainer = n;\n\
+                     this.collapsed = (this.startContainer === this.endContainer && this.startOffset === this.endOffset);\n\
+                 }\n\
+                 setStartBefore(n) { this.setStart(n ? n.parentNode : null, 0); }\n\
+                 setStartAfter(n) { this.setStart(n ? n.parentNode : null, 0); }\n\
+                 setEndBefore(n) { this.setEnd(n ? n.parentNode : null, 0); }\n\
+                 setEndAfter(n) { this.setEnd(n ? n.parentNode : null, 0); }\n\
+                 collapse(toStart) {\n\
+                     if (toStart) {\n\
+                         this.endContainer = this.startContainer;\n\
+                         this.endOffset = this.startOffset;\n\
+                     } else {\n\
+                         this.startContainer = this.endContainer;\n\
+                         this.startOffset = this.endOffset;\n\
+                     }\n\
+                     this.collapsed = true;\n\
+                 }\n\
+                 selectNode(n) {\n\
+                     this.startContainer = n;\n\
+                     this.startOffset = 0;\n\
+                     this.endContainer = n;\n\
+                     this.endOffset = 1;\n\
+                     this.commonAncestorContainer = n;\n\
+                     this.collapsed = false;\n\
+                 }\n\
+                 selectNodeContents(n) {\n\
+                     this.startContainer = n;\n\
+                     this.startOffset = 0;\n\
+                     this.endContainer = n;\n\
+                     this.endOffset = (n && n.childNodes) ? n.childNodes.length : 0;\n\
+                     this.commonAncestorContainer = n;\n\
+                     this.collapsed = (this.startOffset === this.endOffset);\n\
+                 }\n\
+                 cloneRange() {\n\
+                     let r = new Range();\n\
+                     r.startContainer = this.startContainer;\n\
+                     r.startOffset = this.startOffset;\n\
+                     r.endContainer = this.endContainer;\n\
+                     r.endOffset = this.endOffset;\n\
+                     r.collapsed = this.collapsed;\n\
+                     r.commonAncestorContainer = this.commonAncestorContainer;\n\
+                     return r;\n\
+                 }\n\
+                 createContextualFragment(html) {\n\
+                     let frag = document.createDocumentFragment();\n\
+                     frag.innerHTML = (html === null || html === undefined) ? '' : String(html);\n\
+                     return frag;\n\
+                 }\n\
+                 getBoundingClientRect() {\n\
+                     if (this.startContainer && typeof this.startContainer.getBoundingClientRect === 'function') {\n\
+                         return this.startContainer.getBoundingClientRect();\n\
+                     }\n\
+                     return { top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0 };\n\
+                 }\n\
+                 getClientRects() {\n\
+                     return [this.getBoundingClientRect()];\n\
+                 }\n\
+                 deleteContents() {}\n\
+                 extractContents() { return document.createDocumentFragment(); }\n\
+                 insertNode() {}\n\
                  toString() { return ''; }\n\
              }\n\
              class Selection {\n\
@@ -841,6 +913,9 @@ impl JsRuntime {
         );
 
         let mut state = HostState::new(url, viewport_w, viewport_h);
+        if let Ok(proto_val) = vm.eval("Range.prototype", &mut init_host) {
+            state.range_proto = proto_val.as_object();
+        }
         let window_exposed_globals = [
             "EventTarget", "Node", "Element", "HTMLElement", "HTMLLinkElement",
             "HTMLScriptElement", "HTMLInputElement", "HTMLDivElement", "HTMLSpanElement",
@@ -2539,5 +2614,46 @@ mod tests {
             Some("true|true|python.org|https://analytics.python.org/js/script.js|1|CSS1Compat|3|SVG|3|42|ready")
         );
         assert_eq!(doc.dom.attr(out, "data-after"), Some("null"));
+    }
+
+    #[test]
+    fn wave3_document_create_range() {
+        let mut doc = parse_html(
+            r#"<!doctype html><html><body><div id="box" style="width: 120px; height: 40px;"><span>A</span><span>B</span></div></body></html>"#,
+        );
+        let mut rt = JsRuntime::new("https://www.python.org/", 1280.0, 900.0);
+        rt.exec_script(
+            &mut doc.dom,
+            r#"
+            const box = document.getElementById("box");
+            const r = document.createRange();
+            const hasFn = typeof document.createRange === "function";
+            const isRange = r instanceof Range;
+            r.selectNodeContents(box);
+            const endAfterContents = r.endOffset;
+            const collapsedAfterContents = r.collapsed;
+            r.selectNode(box);
+            const rect = r.getBoundingClientRect();
+            const rects = r.getClientRects();
+            const cloned = r.cloneRange();
+            const clonedSame = cloned.startContainer === box && cloned.endOffset === 1;
+            r.collapse(true);
+            const collapsedAfterCollapse = r.collapsed;
+            const frag = r.createContextualFragment("<p id='frag-p'>Hi</p>");
+            const fragChildTag = frag.firstElementChild ? frag.firstElementChild.tagName : "none";
+
+            box.setAttribute(
+                "data-range",
+                `${hasFn}|${isRange}|${endAfterContents}|${collapsedAfterContents}|${rect.width}|${rect.height}|${rects.length}|${clonedSame}|${collapsedAfterCollapse}|${fragChildTag}`
+            );
+            "#,
+        )
+        .expect("wave3 createRange script should succeed");
+
+        let box_el = css::query_selector(&doc.dom, NodeId::ROOT, "#box").unwrap();
+        assert_eq!(
+            doc.dom.attr(box_el, "data-range"),
+            Some("true|true|2|false|120|40|1|true|true|P")
+        );
     }
 }

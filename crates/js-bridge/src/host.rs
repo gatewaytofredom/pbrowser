@@ -74,6 +74,7 @@ pub struct HostState {
     pub pending_navigation: Option<String>,
     pub net_client: Option<net::NetClient>,
     pub current_script: Option<u32>,
+    pub range_proto: Option<pjs::ObjectId>,
     pub node_props: HashMap<(u32, String), Value>,
     pub doc_props: HashMap<String, Value>,
     pub window_props: HashMap<String, Value>,
@@ -109,6 +110,7 @@ impl HostState {
             pending_navigation: None,
             net_client: None,
             current_script: None,
+            range_proto: None,
             node_props: HashMap::new(),
             doc_props: HashMap::new(),
             window_props: HashMap::new(),
@@ -1408,6 +1410,7 @@ impl<'a> HostEnv for DomHost<'a> {
                 | "createTextNode"
                 | "createComment"
                 | "createDocumentFragment"
+                | "createRange"
                 | "addEventListener"
                 | "removeEventListener"
                 | "dispatchEvent"
@@ -1733,6 +1736,22 @@ impl<'a> HostEnv for DomHost<'a> {
                 "createDocumentFragment" => {
                     let nid = self.dom.create_element("fragment", &[]);
                     Ok(Value::from_host(self.state.nodes.handle_for(nid)))
+                }
+                "createRange" => {
+                    let obj = ctx.heap.alloc_object();
+                    ctx.heap.objects[obj.0 as usize].prototype = self.state.range_proto;
+                    for (k, v) in [
+                        ("startContainer", Value::NULL),
+                        ("startOffset", Value::from_i32(0)),
+                        ("endContainer", Value::NULL),
+                        ("endOffset", Value::from_i32(0)),
+                        ("collapsed", Value::TRUE),
+                        ("commonAncestorContainer", Value::NULL),
+                    ] {
+                        let atom = ctx.intern(k);
+                        ctx.heap.set_object_prop(obj, atom, v, ctx.shapes);
+                    }
+                    Ok(Value::from_object(obj))
                 }
                 "getElementsByTagName" => {
                     let tag = args
