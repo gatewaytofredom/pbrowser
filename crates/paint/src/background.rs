@@ -9,7 +9,7 @@ use css::{
 
 use crate::framebuffer::{ClipRect, Framebuffer, blend_over};
 use crate::rasterizer::ImageMap;
-use crate::svg::rasterize_svg;
+use crate::svg::{rasterize_svg, rasterize_svg_region};
 
 /// Paints a resolved `BackgroundStyle` layer inside `rect = [x, y, w, h]`, clipped to `clip`.
 pub fn paint_background_image(
@@ -76,11 +76,25 @@ pub fn paint_background_image(
                 if tw <= 0.0 || th <= 0.0 {
                     return;
                 }
-                let rw = tw.round().clamp(1.0, 2048.0) as u32;
-                let rh = th.round().clamp(1.0, 2048.0) as u32;
+                let (ox, oy) = resolve_position(bw, bh, tw, th, bg.position.x, bg.position.y);
+                if (tw > 1024.0 || th > 1024.0)
+                    && ox <= 0.0
+                    && oy <= 0.0
+                    && ox + tw >= bw
+                    && oy + th >= bh
+                {
+                    let cw = bw.ceil().clamp(1.0, 1024.0) as u32;
+                    let ch = bh.ceil().clamp(1.0, 1024.0) as u32;
+                    if let Some(img) =
+                        rasterize_svg_region(&svg_xml, tw, th, -ox, -oy, cw, ch, [0, 0, 0, 255])
+                    {
+                        fb.blit_rgba(bx, by, bw, bh, img.width, img.height, &img.rgba, box_clip);
+                    }
+                    return;
+                }
+                let rw = tw.round().clamp(1.0, 1024.0) as u32;
+                let rh = th.round().clamp(1.0, 1024.0) as u32;
                 if let Some(img) = rasterize_svg(&svg_xml, rw, rh, [0, 0, 0, 255]) {
-                    let (ox, oy) =
-                        resolve_position(bw, bh, tw, th, bg.position.x, bg.position.y);
                     blit_repeated(
                         fb,
                         [bx, by, bw, bh],
