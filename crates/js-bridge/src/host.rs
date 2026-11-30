@@ -262,6 +262,12 @@ impl<'a> DomHost<'a> {
                 };
                 Ok(ctx.alloc_string(&name))
             }
+            "nodeValue" | "data" => {
+                match kind {
+                    NodeKind::Text | NodeKind::Comment => Ok(ctx.alloc_string(self.dom.text(nid))),
+                    _ => Ok(Value::NULL),
+                }
+            }
             "id" => Ok(ctx.alloc_string(self.dom.attr_id(nid).unwrap_or(""))),
             "className" => Ok(ctx.alloc_string(self.dom.attr_class(nid).unwrap_or(""))),
             "classList" => Ok(Value::from_host(HandleKind::ClassList(stable_id).to_handle())),
@@ -292,10 +298,16 @@ impl<'a> DomHost<'a> {
             "type" => Ok(ctx.alloc_string(self.dom.attr_type(nid).unwrap_or(""))),
             "name" => Ok(ctx.alloc_string(self.dom.attr_name(nid).unwrap_or(""))),
             "placeholder" => Ok(ctx.alloc_string(self.dom.attr_placeholder(nid).unwrap_or(""))),
+            "title" | "alt" | "rel" | "target" | "action" | "method" | "role" => {
+                let val = self.dom.attr(nid, key).unwrap_or("");
+                Ok(ctx.alloc_string(val))
+            }
             "parentElement" | "parentNode" => {
                 let p = NodeId(self.dom.parent[nid.index()]);
                 if p.is_none() || (key == "parentElement" && self.dom.kind(p) != NodeKind::Element) {
                     Ok(Value::NULL)
+                } else if p == NodeId::ROOT {
+                    Ok(Value::from_host(DOCUMENT_HANDLE))
                 } else {
                     Ok(Value::from_host(self.state.nodes.handle_for(p)))
                 }
@@ -326,6 +338,40 @@ impl<'a> DomHost<'a> {
             "scrollTop" | "scrollLeft" | "scrollWidth" | "scrollHeight" | "clientWidth"
             | "clientHeight" | "offsetTop" | "offsetLeft" | "offsetWidth" | "offsetHeight" => {
                 Ok(Value::from_i32(0))
+            }
+            "getAttribute"
+            | "hasAttribute"
+            | "setAttribute"
+            | "removeAttribute"
+            | "toggleAttribute"
+            | "hasAttributes"
+            | "getAttributeNames"
+            | "contains"
+            | "cloneNode"
+            | "querySelector"
+            | "querySelectorAll"
+            | "getElementsByTagName"
+            | "getElementsByClassName"
+            | "matches"
+            | "closest"
+            | "appendChild"
+            | "removeChild"
+            | "insertBefore"
+            | "replaceChild"
+            | "remove"
+            | "append"
+            | "getBoundingClientRect"
+            | "focus"
+            | "blur"
+            | "click"
+            | "select"
+            | "setSelectionRange"
+            | "addEventListener"
+            | "removeEventListener"
+            | "dispatchEvent" => {
+                let atom = ctx.intern(key);
+                let nid = ctx.heap.alloc_native_fn(atom, stable_id);
+                Ok(Value::from_native_fn(nid))
             }
             _ => {
                 if let Some(ev_name) = key.strip_prefix("on") {
@@ -432,10 +478,30 @@ impl<'a> DomHost<'a> {
                 }
                 self.state.dom_dirty = true;
             }
-            "href" | "src" | "type" | "name" | "placeholder" => {
+            "href"
+            | "src"
+            | "type"
+            | "name"
+            | "placeholder"
+            | "title"
+            | "alt"
+            | "rel"
+            | "target"
+            | "action"
+            | "method"
+            | "role" => {
                 let s = self.value_to_string(value, ctx);
                 self.dom.set_attr(nid, key, &s);
                 self.state.dom_dirty = true;
+            }
+            "nodeValue" | "data" => {
+                let kind = self.dom.kind(nid);
+                if kind == NodeKind::Text || kind == NodeKind::Comment {
+                    let s = self.value_to_string(value, ctx);
+                    let nodes = &mut self.state.nodes;
+                    self.dom.set_text_remap(nid, &s, &mut |moves| nodes.apply_moves(moves));
+                    self.state.dom_dirty = true;
+                }
             }
             _ => {
                 if let Some(ev_name) = key.strip_prefix("on") {
@@ -459,13 +525,20 @@ impl<'a> DomHost<'a> {
         ctx: &mut HostContext<'_>,
     ) -> Result<Value, JsError> {
         let Some(nid) = self.state.nodes.resolve(stable_id) else {
-            return Ok(Value::UNDEFINED);
+            return match method {
+                "getAttribute" => Ok(Value::NULL),
+                "hasAttribute" | "contains" => Ok(Value::FALSE),
+                _ => Ok(Value::UNDEFINED),
+            };
         };
         match method {
             "getAttribute" => {
                 let Some(&name_val) = args.first() else {
                     return Ok(Value::NULL);
                 };
+                if self.dom.kind(nid) != NodeKind::Element {
+                    return Ok(Value::NULL);
+                }
                 let name = self.value_to_string(name_val, ctx);
                 match self.dom.attr(nid, &name) {
                     Some(v) => Ok(ctx.alloc_string(v)),
@@ -473,16 +546,24 @@ impl<'a> DomHost<'a> {
                 }
             }
             "setAttribute" => {
-                if let (Some(&name_val), Some(&val)) = (args.first(), args.get(1)) {
+                if self.dom.kind(nid) == NodeKind::Element
+                    && let Some(&name_val) = args.first()
+                {
                     let name = self.value_to_string(name_val, ctx);
-                    let v = self.value_to_string(val, ctx);
-                    self.dom.set_attr(nid, &name, &v);
+                    let val = if let Some(&v) = args.get(1) {
+                        self.value_to_string(v, ctx)
+                    } else {
+                        "undefined".to_string()
+                    };
+                    self.dom.set_attr(nid, &name, &val);
                     self.state.dom_dirty = true;
                 }
                 Ok(Value::UNDEFINED)
             }
             "removeAttribute" => {
-                if let Some(&name_val) = args.first() {
+                if self.dom.kind(nid) == NodeKind::Element
+                    && let Some(&name_val) = args.first()
+                {
                     let name = self.value_to_string(name_val, ctx);
                     if self.dom.remove_attr(nid, &name) {
                         self.state.dom_dirty = true;
@@ -494,17 +575,124 @@ impl<'a> DomHost<'a> {
                 let Some(&name_val) = args.first() else {
                     return Ok(Value::FALSE);
                 };
+                if self.dom.kind(nid) != NodeKind::Element {
+                    return Ok(Value::FALSE);
+                }
                 let name = self.value_to_string(name_val, ctx);
                 Ok(Value::from_bool(self.dom.attr(nid, &name).is_some()))
             }
+            "toggleAttribute" => {
+                let Some(&name_val) = args.first() else {
+                    return Ok(Value::FALSE);
+                };
+                if self.dom.kind(nid) != NodeKind::Element {
+                    return Ok(Value::FALSE);
+                }
+                let name = self.value_to_string(name_val, ctx);
+                let has = self.dom.attr(nid, &name).is_some();
+                let force = args.get(1).map(|&v| self.is_truthy(v, ctx));
+                let should_add = force.unwrap_or(!has);
+                if should_add {
+                    self.dom.set_attr(nid, &name, "");
+                    self.state.dom_dirty = true;
+                    Ok(Value::TRUE)
+                } else {
+                    if self.dom.remove_attr(nid, &name) {
+                        self.state.dom_dirty = true;
+                    }
+                    Ok(Value::FALSE)
+                }
+            }
+            "hasAttributes" => {
+                if self.dom.kind(nid) == NodeKind::Element {
+                    Ok(Value::from_bool(!self.dom.attrs(nid).is_empty()))
+                } else {
+                    Ok(Value::FALSE)
+                }
+            }
+            "getAttributeNames" => {
+                let mut names = Vec::new();
+                if self.dom.kind(nid) == NodeKind::Element {
+                    for attr in self.dom.attrs(nid) {
+                        let n = self.dom.atoms.resolve(attr.name);
+                        names.push(ctx.alloc_string(n));
+                    }
+                }
+                Ok(Value::from_array(ctx.heap.alloc_array(names)))
+            }
+            "contains" => {
+                let Some(other_h) = args.first().and_then(|v| v.as_host()) else {
+                    return Ok(Value::FALSE);
+                };
+                let Some(HandleKind::Node(other_sid)) = HandleKind::from_handle(other_h) else {
+                    return Ok(Value::FALSE);
+                };
+                let Some(other_nid) = self.state.nodes.resolve(other_sid) else {
+                    return Ok(Value::FALSE);
+                };
+                if other_nid == nid {
+                    return Ok(Value::TRUE);
+                }
+                let mut cur = NodeId(self.dom.parent[other_nid.index()]);
+                while cur.is_some() {
+                    if cur == nid {
+                        return Ok(Value::TRUE);
+                    }
+                    cur = NodeId(self.dom.parent[cur.index()]);
+                }
+                Ok(Value::FALSE)
+            }
+            "cloneNode" => {
+                let deep = args.first().map(|&v| self.is_truthy(v, ctx)).unwrap_or(false);
+                let clone_nid = if self.dom.kind(nid) == NodeKind::Element {
+                    let tag = self.dom.tag_name(nid).to_string();
+                    let attrs_owned: Vec<(String, String)> = self
+                        .dom
+                        .attrs(nid)
+                        .iter()
+                        .map(|a| {
+                            (
+                                self.dom.atoms.resolve(a.name).to_string(),
+                                self.dom.text_slice(a.value).to_string(),
+                            )
+                        })
+                        .collect();
+                    let attrs: Vec<(&str, &str)> = attrs_owned
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                        .collect();
+                    let clone = self.dom.create_element(&tag, &attrs);
+                    if deep {
+                        let inner_html = serialize_inner_html(self.dom, nid);
+                        if !inner_html.is_empty() {
+                            let frag = html::parse_html_fragment(&inner_html);
+                            let nodes = &mut self.state.nodes;
+                            self.dom.import_children_from_remap(
+                                &frag.dom,
+                                NodeId::ROOT,
+                                clone,
+                                None,
+                                &mut |moves| nodes.apply_moves(moves),
+                            );
+                        }
+                    }
+                    clone
+                } else if self.dom.kind(nid) == NodeKind::Text {
+                    let text = self.dom.text(nid).to_string();
+                    self.dom.create_text(&text)
+                } else {
+                    self.dom.create_element("div", &[])
+                };
+                Ok(Value::from_host(self.state.nodes.handle_for(clone_nid)))
+            }
             "appendChild" => {
                 let Some(child_h) = args.first().and_then(|v| v.as_host()) else {
-                    return Ok(Value::UNDEFINED);
+                    return Ok(Value::NULL);
                 };
                 let Some(HandleKind::Node(child_sid)) = HandleKind::from_handle(child_h) else {
-                    return Ok(Value::UNDEFINED);
+                    return Ok(Value::NULL);
                 };
-                if let Some(child_nid) = self.state.nodes.resolve(child_sid) {
+                if let Some(child_nid) = self.state.nodes.resolve(child_sid).filter(|&c| c != nid) {
                     let nodes = &mut self.state.nodes;
                     self.dom.append_child_remap(nid, child_nid, &mut |moves| nodes.apply_moves(moves));
                     self.state.dom_dirty = true;
@@ -513,12 +701,12 @@ impl<'a> DomHost<'a> {
             }
             "removeChild" => {
                 let Some(child_h) = args.first().and_then(|v| v.as_host()) else {
-                    return Ok(Value::UNDEFINED);
+                    return Ok(Value::NULL);
                 };
                 let Some(HandleKind::Node(child_sid)) = HandleKind::from_handle(child_h) else {
-                    return Ok(Value::UNDEFINED);
+                    return Ok(Value::NULL);
                 };
-                if let Some(child_nid) = self.state.nodes.resolve(child_sid) {
+                if let Some(child_nid) = self.state.nodes.resolve(child_sid).filter(|&c| NodeId(self.dom.parent[c.index()]) == nid) {
                     let nodes = &mut self.state.nodes;
                     self.dom.remove_child_remap(nid, child_nid, &mut |moves| nodes.apply_moves(moves));
                     self.state.dom_dirty = true;
@@ -527,10 +715,10 @@ impl<'a> DomHost<'a> {
             }
             "insertBefore" => {
                 let Some(new_h) = args.first().and_then(|v| v.as_host()) else {
-                    return Ok(Value::UNDEFINED);
+                    return Ok(Value::NULL);
                 };
                 let Some(HandleKind::Node(new_sid)) = HandleKind::from_handle(new_h) else {
-                    return Ok(Value::UNDEFINED);
+                    return Ok(Value::NULL);
                 };
                 let ref_nid = args
                     .get(1)
@@ -539,8 +727,9 @@ impl<'a> DomHost<'a> {
                     .and_then(|k| match k {
                         HandleKind::Node(s) => self.state.nodes.resolve(s),
                         _ => None,
-                    });
-                if let Some(new_nid) = self.state.nodes.resolve(new_sid) {
+                    })
+                    .filter(|&r| NodeId(self.dom.parent[r.index()]) == nid);
+                if let Some(new_nid) = self.state.nodes.resolve(new_sid).filter(|&n| n != nid) {
                     let nodes = &mut self.state.nodes;
                     self.dom.insert_before_remap(nid, new_nid, ref_nid, &mut |moves| nodes.apply_moves(moves));
                     self.state.dom_dirty = true;
@@ -549,19 +738,18 @@ impl<'a> DomHost<'a> {
             }
             "replaceChild" => {
                 let Some(new_h) = args.first().and_then(|v| v.as_host()) else {
-                    return Ok(Value::UNDEFINED);
+                    return Ok(Value::NULL);
                 };
                 let Some(old_h) = args.get(1).and_then(|v| v.as_host()) else {
-                    return Ok(Value::UNDEFINED);
+                    return Ok(Value::NULL);
                 };
                 let (Some(HandleKind::Node(new_sid)), Some(HandleKind::Node(old_sid))) =
                     (HandleKind::from_handle(new_h), HandleKind::from_handle(old_h))
                 else {
-                    return Ok(Value::UNDEFINED);
+                    return Ok(Value::NULL);
                 };
-                if let (Some(new_nid), Some(old_nid)) =
-                    (self.state.nodes.resolve(new_sid), self.state.nodes.resolve(old_sid))
-                {
+                let maybe_nodes = self.state.nodes.resolve(new_sid).zip(self.state.nodes.resolve(old_sid));
+                if let Some((new_nid, old_nid)) = maybe_nodes.filter(|&(n, o)| NodeId(self.dom.parent[o.index()]) == nid && n != nid) {
                     let nodes = &mut self.state.nodes;
                     self.dom.insert_before_remap(nid, new_nid, Some(old_nid), &mut |moves| nodes.apply_moves(moves));
                     if let (Some(cur_p), Some(cur_old)) =
@@ -775,6 +963,8 @@ impl<'a> HostEnv for DomHost<'a> {
             },
             HandleKind::Document => match name.as_str() {
                 "nodeType" => Ok(Value::from_i32(9)),
+                "nodeName" => Ok(ctx.alloc_string("#document")),
+                "ownerDocument" => Ok(Value::NULL),
                 "documentElement" => {
                     let html = find_first_tag(self.dom, NodeId::ROOT, "html");
                     Ok(self.node_handle_opt(html))
@@ -805,6 +995,24 @@ impl<'a> HostEnv for DomHost<'a> {
                     Ok(ctx.alloc_string(&joined.join("; ")))
                 }
                 "currentScript" => Ok(Value::NULL),
+                "getElementById"
+                | "querySelector"
+                | "querySelectorAll"
+                | "getElementsByTagName"
+                | "getElementsByClassName"
+                | "createElement"
+                | "createTextNode"
+                | "createDocumentFragment"
+                | "addEventListener"
+                | "removeEventListener"
+                | "dispatchEvent"
+                | "contains"
+                | "write"
+                | "writeln" => {
+                    let atom = ctx.intern(&name);
+                    let nid = ctx.heap.alloc_native_fn(atom, 0);
+                    Ok(Value::from_native_fn(nid))
+                }
                 _ => Ok(Value::UNDEFINED),
             },
             HandleKind::LocalStorage => match name.as_str() {
@@ -893,6 +1101,24 @@ impl<'a> HostEnv for DomHost<'a> {
                     "media" => {
                         let m = mq.media.clone();
                         Ok(ctx.alloc_string(&m))
+                    }
+                    "onchange" => {
+                        let h = HandleKind::MediaQueryList(mq_id).to_handle();
+                        Ok(self
+                            .state
+                            .on_handlers
+                            .get(&(h, "change".to_string()))
+                            .copied()
+                            .unwrap_or(Value::NULL))
+                    }
+                    "addListener"
+                    | "removeListener"
+                    | "addEventListener"
+                    | "removeEventListener"
+                    | "dispatchEvent" => {
+                        let atom = ctx.intern(&name);
+                        let nid = ctx.heap.alloc_native_fn(atom, mq_id);
+                        Ok(Value::from_native_fn(nid))
                     }
                     _ => Ok(Value::UNDEFINED),
                 }
@@ -1005,6 +1231,17 @@ impl<'a> HostEnv for DomHost<'a> {
                 self.state.local_storage.insert(name, s);
                 Ok(())
             }
+            HandleKind::MediaQueryList(mq_id) => {
+                let h = HandleKind::MediaQueryList(mq_id).to_handle();
+                if name == "onchange" {
+                    if value.is_nullish() {
+                        self.state.on_handlers.remove(&(h, "change".to_string()));
+                    } else {
+                        self.state.on_handlers.insert((h, "change".to_string()), value);
+                    }
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -1107,6 +1344,25 @@ impl<'a> HostEnv for DomHost<'a> {
                     self.remove_listener(DOCUMENT_HANDLE, args, ctx);
                     Ok(Value::UNDEFINED)
                 }
+                "contains" => {
+                    let Some(other_h) = args.first().and_then(|v| v.as_host()) else {
+                        return Ok(Value::FALSE);
+                    };
+                    let Some(HandleKind::Node(other_sid)) = HandleKind::from_handle(other_h) else {
+                        return Ok(Value::FALSE);
+                    };
+                    let Some(other_nid) = self.state.nodes.resolve(other_sid) else {
+                        return Ok(Value::FALSE);
+                    };
+                    let mut cur = other_nid;
+                    while cur.is_some() {
+                        if cur == NodeId::ROOT {
+                            return Ok(Value::TRUE);
+                        }
+                        cur = NodeId(self.dom.parent[cur.index()]);
+                    }
+                    Ok(Value::FALSE)
+                }
                 _ => Err(JsError::TypeError(format!("document has no method '{name}'"))),
             },
             HandleKind::Window => match name.as_str() {
@@ -1154,7 +1410,8 @@ impl<'a> HostEnv for DomHost<'a> {
                     {
                         return Ok(Value::from_host(HandleKind::Style(sid).to_handle()));
                     }
-                    Ok(Value::UNDEFINED)
+                    let obj = ctx.heap.alloc_object();
+                    Ok(Value::from_object(obj))
                 }
                 _ => {
                     if let Some(&cb) = self.state.window_props.get(&name)
@@ -1398,7 +1655,39 @@ impl<'a> HostEnv for DomHost<'a> {
                 }
                 _ => Ok(Value::UNDEFINED),
             },
-            HandleKind::MediaQueryList(_) => Ok(Value::UNDEFINED),
+            HandleKind::MediaQueryList(mq_id) => {
+                let h = HandleKind::MediaQueryList(mq_id).to_handle();
+                match name.as_str() {
+                    "addListener" => {
+                        if let Some(&cb) = args.first().filter(|cb| cb.is_callable()) {
+                            self.state.listeners.push(EventListenerEntry {
+                                target: h,
+                                event_type: "change".to_string(),
+                                callback: cb,
+                            });
+                        }
+                        Ok(Value::UNDEFINED)
+                    }
+                    "removeListener" => {
+                        if let Some(&cb) = args.first() {
+                            self.state.listeners.retain(|entry| {
+                                !(entry.target == h && entry.event_type == "change" && entry.callback == cb)
+                            });
+                        }
+                        Ok(Value::UNDEFINED)
+                    }
+                    "addEventListener" => {
+                        self.add_listener(h, args, ctx);
+                        Ok(Value::UNDEFINED)
+                    }
+                    "removeEventListener" => {
+                        self.remove_listener(h, args, ctx);
+                        Ok(Value::UNDEFINED)
+                    }
+                    "dispatchEvent" => Ok(Value::TRUE),
+                    _ => Ok(Value::UNDEFINED),
+                }
+            }
             HandleKind::History => Ok(Value::UNDEFINED),
             HandleKind::Navigator | HandleKind::Dataset(_) => Ok(Value::UNDEFINED),
         }
