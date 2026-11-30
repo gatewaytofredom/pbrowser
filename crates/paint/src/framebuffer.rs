@@ -745,3 +745,104 @@ fn sd_rounded_box(ax: f32, ay: f32, hx: f32, hy: f32, r: f32) -> f32 {
     let qy = ay - (hy - r);
     qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
 }
+
+/// Saved backdrop region for anti-aliased rounded-rect overflow clipping.
+pub struct RoundedClipLayer {
+    pub rect: [f32; 4],
+    pub radius: f32,
+    pub bounds: ClipRect,
+    saved: Vec<u32>,
+}
+
+impl RoundedClipLayer {
+    /// Snapshot the framebuffer pixels inside `bounds` before drawing clipped content.
+    pub fn begin(fb: &Framebuffer, rect: [f32; 4], radius: f32, clip: ClipRect) -> Self {
+        let bounds = ClipRect::new(
+            rect[0].floor() as i32,
+            rect[1].floor() as i32,
+            (rect[0] + rect[2]).ceil() as i32,
+            (rect[1] + rect[3]).ceil() as i32,
+        )
+        .intersect(clip)
+        .intersect(fb.full_clip());
+
+        let mut saved = Vec::new();
+        if !bounds.is_empty() {
+            let w = (bounds.x1 - bounds.x0) as usize;
+            let h = (bounds.y1 - bounds.y0) as usize;
+            saved.reserve(w * h);
+            let stride = fb.width as usize;
+            for py in bounds.y0..bounds.y1 {
+                let row = (py as usize) * stride;
+                saved.extend_from_slice(&fb.pixels[row + bounds.x0 as usize..row + bounds.x1 as usize]);
+            }
+        }
+        Self {
+            rect,
+            radius,
+            bounds,
+            saved,
+        }
+    }
+
+    /// Mask the drawn content against the rounded rectangle and composite over the saved backdrop.
+    pub fn finish(self, fb: &mut Framebuffer) {
+        if self.bounds.is_empty() || self.rect[2] <= 0.0 || self.rect[3] <= 0.0 {
+            return;
+        }
+        let hx = self.rect[2] * 0.5;
+        let hy = self.rect[3] * 0.5;
+        let r = self.radius.clamp(0.0, hx.min(hy));
+        if r <= 0.5 {
+            return;
+        }
+        let mid_x = self.rect[0] + hx;
+        let mid_y = self.rect[1] + hy;
+        let bw = (self.bounds.x1 - self.bounds.x0) as usize;
+        let stride = fb.width as usize;
+
+        for py in self.bounds.y0..self.bounds.y1 {
+            let ay = ((py as f32 + 0.5) - mid_y).abs();
+            let dst_row = (py as usize) * stride;
+            let sav_row = ((py - self.bounds.y0) as usize) * bw;
+            for px in self.bounds.x0..self.bounds.x1 {
+                let ax = ((px as f32 + 0.5) - mid_x).abs();
+                let sd = sd_rounded_box(ax, ay, hx, hy, r);
+                let cov = (0.5 - sd).clamp(0.0, 1.0);
+                if cov >= 1.0 {
+                    continue;
+                }
+                let di = dst_row + px as usize;
+                let si = sav_row + (px - self.bounds.x0) as usize;
+                let bg = self.saved[si];
+                if cov <= 0.0 {
+                    fb.pixels[di] = bg;
+                } else {
+                    let fg = fb.pixels[di];
+                    let fr = ((fg >> 16) & 0xFF) as u8;
+                    let fg_g = ((fg >> 8) & 0xFF) as u8;
+                    let fb_b = (fg & 0xFF) as u8;
+                    let fa = (cov * 255.0 + 0.5) as u8;
+                    fb.pixels[di] = blend_over(bg, fr, fg_g, fb_b, fa);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rounded_clip_layer_masks_corners() {
+        let mut fb = Framebuffer::new(20, 20, [255, 255, 255, 255]);
+        let clip = fb.full_clip();
+        let layer = RoundedClipLayer::begin(&fb, [0.0, 0.0, 20.0, 20.0], 10.0, clip);
+        fb.fill_rect(0.0, 0.0, 20.0, 20.0, [0, 0, 255, 255], clip);
+        layer.finish(&mut fb);
+        // Corner (0, 0) should be restored to white; center (10, 10) should be blue.
+        assert_eq!(fb.pixels[0], pack_rgb(255, 255, 255));
+        assert_eq!(fb.pixels[10 * 20 + 10], pack_rgb(0, 0, 255));
+    }
+}
