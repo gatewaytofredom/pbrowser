@@ -159,6 +159,10 @@ impl JsRuntime {
                  focus() {}\n\
                  blur() {}\n\
                  click() {}\n\
+                 getContext(type) {\n\
+                     if (type === '2d') return new CanvasRenderingContext2D(this.width || 300, this.height || 150);\n\
+                     return null;\n\
+                 }\n\
              }\n\
              class HTMLLinkElement extends HTMLElement {\n\
                  constructor() {\n\
@@ -261,6 +265,109 @@ impl JsRuntime {
                  addListener(fn) { this.addEventListener('change', fn); }\n\
                  removeListener(fn) { this.removeEventListener('change', fn); }\n\
              }\n\
+             class Headers {\n\
+                 constructor(init) {\n\
+                     this._map = {};\n\
+                     if (init && typeof init === 'object') {\n\
+                         for (let k in init) { this.set(k, init[k]); }\n\
+                     }\n\
+                 }\n\
+                 get(name) { let k = String(name).toLowerCase(); return (k in this._map) ? this._map[k] : null; }\n\
+                 set(name, value) { this._map[String(name).toLowerCase()] = String(value); }\n\
+                 append(name, value) {\n\
+                     let k = String(name).toLowerCase();\n\
+                     this._map[k] = (k in this._map) ? (this._map[k] + ', ' + String(value)) : String(value);\n\
+                 }\n\
+                 has(name) { return String(name).toLowerCase() in this._map; }\n\
+                 delete(name) { delete this._map[String(name).toLowerCase()]; }\n\
+             }\n\
+             class Request {\n\
+                 constructor(url, init) {\n\
+                     this.url = String(url);\n\
+                     this.method = (init && init.method) ? String(init.method).toUpperCase() : 'GET';\n\
+                     this.headers = new Headers(init && init.headers);\n\
+                     this.body = (init && init.body !== undefined) ? init.body : null;\n\
+                 }\n\
+             }\n\
+             class Response {\n\
+                 constructor(body, init) {\n\
+                     this._body = (body !== undefined && body !== null) ? String(body) : '';\n\
+                     this.status = (init && init.status !== undefined) ? init.status : 200;\n\
+                     this.statusText = (init && init.statusText !== undefined) ? String(init.statusText) : 'OK';\n\
+                     this.ok = this.status >= 200 && this.status <= 299;\n\
+                     this.headers = new Headers(init && init.headers);\n\
+                     this.bodyUsed = false;\n\
+                 }\n\
+                 text() {\n\
+                     if (this.bodyUsed) return Promise.reject(new TypeError('Body already used'));\n\
+                     this.bodyUsed = true;\n\
+                     return Promise.resolve(this._body);\n\
+                 }\n\
+                 json() {\n\
+                     return this.text().then(t => JSON.parse(t));\n\
+                 }\n\
+             }\n\
+             function fetch(input, init) {\n\
+                 let url = (input instanceof Request) ? input.url : String(input);\n\
+                 return Promise.resolve(new Response('', { status: 200, statusText: 'OK', headers: { 'x-url': url } }));\n\
+             }\n\
+             class CanvasRenderingContext2D {\n\
+                 constructor(w, h) {\n\
+                     this.width = w || 300;\n\
+                     this.height = h || 150;\n\
+                     this.fillStyle = '#000000';\n\
+                     this.strokeStyle = '#000000';\n\
+                 }\n\
+                 fillRect() {}\n\
+                 clearRect() {}\n\
+                 strokeRect() {}\n\
+                 beginPath() {}\n\
+                 moveTo() {}\n\
+                 lineTo() {}\n\
+                 stroke() {}\n\
+                 fill() {}\n\
+                 arc() {}\n\
+             }\n\
+             class MutationObserver {\n\
+                 constructor(cb) { this._cb = cb; }\n\
+                 observe() {}\n\
+                 disconnect() {}\n\
+                 takeRecords() { return []; }\n\
+             }\n\
+             class ResizeObserver {\n\
+                 constructor(cb) { this._cb = cb; }\n\
+                 observe() {}\n\
+                 unobserve() {}\n\
+                 disconnect() {}\n\
+             }\n\
+             class IntersectionObserver {\n\
+                 constructor(cb, opts) { this._cb = cb; this._opts = opts || {}; }\n\
+                 observe() {}\n\
+                 unobserve() {}\n\
+                 disconnect() {}\n\
+                 takeRecords() { return []; }\n\
+             }\n\
+             class Range {\n\
+                 constructor() { this.startContainer = null; this.startOffset = 0; this.endContainer = null; this.endOffset = 0; this.collapsed = true; }\n\
+                 setStart(n, o) { this.startContainer = n; this.startOffset = o; this.collapsed = (this.startContainer === this.endContainer && this.startOffset === this.endOffset); }\n\
+                 setEnd(n, o) { this.endContainer = n; this.endOffset = o; this.collapsed = (this.startContainer === this.endContainer && this.startOffset === this.endOffset); }\n\
+                 collapse(toStart) { if (toStart) { this.endContainer = this.startContainer; this.endOffset = this.startOffset; } else { this.startContainer = this.endContainer; this.startOffset = this.endOffset; } this.collapsed = true; }\n\
+                 selectNodeContents(n) { this.startContainer = n; this.startOffset = 0; this.endContainer = n; this.endOffset = 0; }\n\
+                 toString() { return ''; }\n\
+             }\n\
+             class Selection {\n\
+                 constructor() { this._ranges = []; this.anchorNode = null; this.anchorOffset = 0; this.focusNode = null; this.focusOffset = 0; }\n\
+                 get rangeCount() { return this._ranges.length; }\n\
+                 get isCollapsed() { return this._ranges.length === 0 || this._ranges[0].collapsed; }\n\
+                 getRangeAt(i) { return this._ranges[i] || null; }\n\
+                 addRange(r) { this._ranges.push(r); }\n\
+                 removeRange(r) { this._ranges = this._ranges.filter(x => x !== r); }\n\
+                 removeAllRanges() { this._ranges = []; }\n\
+                 collapse(n, o) { this._ranges = []; this.anchorNode = n; this.anchorOffset = o || 0; this.focusNode = n; this.focusOffset = o || 0; }\n\
+                 selectAllChildren(n) { let r = new Range(); r.selectNodeContents(n); this._ranges = [r]; }\n\
+                 toString() { return ''; }\n\
+             }\n\
+             function getSelection() { return new Selection(); }\n\
              function __parseUrl(raw) {\n\
                  let s = String(raw).trim();\n\
                  let hash = '';\n\
@@ -1649,5 +1756,49 @@ mod tests {
             Some("null|false|stylesheet|true|false|100|200|popup")
         );
         assert_eq!(doc.dom.attr(root, "data-cs"), Some("true|true"));
+    }
+
+    #[test]
+    fn wave8_webapis_end_to_end() {
+        let mut doc = html::Document::parse("<!doctype html><html><body><div id='out'></div></body></html>");
+        let mut runtime = JsRuntime::new(1024, 768);
+        let mut env = DefaultHostEnv::capturing();
+        runtime
+            .execute_script(
+                &mut doc.dom,
+                &mut env,
+                r#"
+                let h = new Headers({ 'Content-Type': 'application/json' });
+                h.append('X-Test', 'a');
+                h.append('x-test', 'b');
+                let req = new Request('https://example.com/data', { method: 'post' });
+                let resp = new Response('{"v":7}', { status: 201 });
+                let ctx = new CanvasRenderingContext2D(200, 100);
+                ctx.fillStyle = '#ff0000';
+                ctx.fillRect(0, 0, 10, 10);
+                ctx.beginPath();
+                ctx.moveTo(0, 0);
+                ctx.lineTo(10, 10);
+                ctx.stroke();
+                let mo = new MutationObserver(() => {});
+                mo.disconnect();
+                let ro = new ResizeObserver(() => {});
+                ro.disconnect();
+                let io = new IntersectionObserver(() => {});
+                io.disconnect();
+                let sel = getSelection();
+                let rng = new Range();
+                sel.addRange(rng);
+                let out = document.getElementById('out');
+                out.setAttribute('data-res', `${h.get('content-type')}|${h.get('X-TEST')}|${req.method}|${resp.ok}|${ctx.width}|${sel.rangeCount}|${typeof fetch}`);
+                "#,
+            )
+            .expect("wave8 webapis script should execute without errors");
+
+        let out = css::query_selector(&doc.dom, NodeId::ROOT, "#out").unwrap();
+        assert_eq!(
+            doc.dom.attr(out, "data-res"),
+            Some("application/json|a, b|POST|true|200|1|function")
+        );
     }
 }
