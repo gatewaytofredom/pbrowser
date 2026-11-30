@@ -36,6 +36,9 @@ impl JsRuntime {
         vm.set_global("window", Value::from_host(WINDOW_HANDLE));
         vm.set_global("self", Value::from_host(WINDOW_HANDLE));
         vm.set_global("globalThis", Value::from_host(WINDOW_HANDLE));
+        vm.set_global("parent", Value::from_host(WINDOW_HANDLE));
+        vm.set_global("top", Value::from_host(WINDOW_HANDLE));
+        vm.set_global("frames", Value::from_host(WINDOW_HANDLE));
         vm.set_global("document", Value::from_host(DOCUMENT_HANDLE));
         vm.set_global("localStorage", Value::from_host(LOCAL_STORAGE_HANDLE));
         vm.set_global("sessionStorage", Value::from_host(LOCAL_STORAGE_HANDLE));
@@ -51,6 +54,8 @@ impl JsRuntime {
             "removeEventListener",
             "setTimeout",
             "clearTimeout",
+            "setInterval",
+            "clearInterval",
             "requestAnimationFrame",
             "cancelAnimationFrame",
             "matchMedia",
@@ -77,6 +82,17 @@ impl JsRuntime {
             "class Node {}\n\
              class Element extends Node {}\n\
              class HTMLElement extends Element {}\n\
+             class HTMLLinkElement extends HTMLElement {}\n\
+             class HTMLScriptElement extends HTMLElement {}\n\
+             class HTMLInputElement extends HTMLElement {}\n\
+             class HTMLDivElement extends HTMLElement {}\n\
+             class HTMLSpanElement extends HTMLElement {}\n\
+             class HTMLStyleElement extends HTMLElement {}\n\
+             class HTMLAnchorElement extends HTMLElement {}\n\
+             class HTMLImageElement extends HTMLElement {}\n\
+             class HTMLButtonElement extends HTMLElement {}\n\
+             class HTMLFormElement extends HTMLElement {}\n\
+             class SVGElement extends Element {}\n\
              class DocumentFragment extends Node {}\n\
              class NodeList {}\n\
              class HTMLCollection {}\n\
@@ -231,7 +247,7 @@ impl JsRuntime {
         while !self.state.pending_timers.is_empty() && depth < 16 {
             depth += 1;
             let timers = std::mem::take(&mut self.state.pending_timers);
-            for cb in timers {
+            for (_id, cb) in timers {
                 let mut bridge = GlobalForwardingHost {
                     inner: DomHost {
                         dom,
@@ -785,5 +801,58 @@ mod tests {
         assert_eq!(doc.dom.attr_class(body), Some("sidebar-hidden"));
         let scrollbox = css::query_selector(&doc.dom, NodeId::ROOT, "mdbook-sidebar-scrollbox").unwrap();
         assert_eq!(doc.dom.attr(scrollbox, "data-upgraded"), Some("1"));
+    }
+
+    #[test]
+    fn wave2_cookies_timers_selection_and_window_globals() {
+        let mut doc = parse_html(
+            "<!doctype html><html><body><div id=\"parent\"><input id=\"inp\" value=\"hello\"></div></body></html>",
+        );
+        let mut rt = JsRuntime::new("https://example.org/test", 1280.0, 720.0);
+        rt.exec_script(
+            &mut doc.dom,
+            r#"
+            document.cookie = "theme=dark; path=/";
+            document.cookie = "session=abc; max-age=3600";
+            document.cookie = "temp=1";
+            document.cookie = "temp=0; max-age=0";
+
+            const inp = document.getElementById("inp");
+            inp.setSelectionRange(5, 5);
+            const selLen = inp.selectionEnd;
+
+            document.write("<!-- noop -->");
+            const hasLink = typeof HTMLLinkElement === "function";
+            const sameDoc = top.document === parent.document && self.document === document;
+
+            let fired = "";
+            const t1 = setTimeout(() => { fired += "t1,"; }, 0);
+            const t2 = setTimeout(() => { fired += "t2,"; }, 0);
+            clearTimeout(t1);
+            const i1 = setInterval(() => { fired += "i1,"; }, 10);
+            clearInterval(i1);
+
+            const div = document.getElementById("parent");
+            let bubbled = "";
+            div.addEventListener("click", () => { bubbled += "parent"; });
+            inp.addEventListener("click", () => { bubbled += "inp->"; });
+
+            div.setAttribute("data-out", `${document.cookie}|${selLen}|${hasLink}|${sameDoc}`);
+            window.__testVal = 42;
+            function syncClick() { div.setAttribute("data-click", `${fired}|${bubbled}`); }
+            "#,
+        )
+        .expect("wave2 script should execute without errors");
+
+        let inp = css::query_selector(&doc.dom, NodeId::ROOT, "#inp").unwrap();
+        rt.dispatch_click(&mut doc.dom, inp);
+        rt.exec_script(&mut doc.dom, "syncClick(); if (window.__testVal !== 42) throw 'bad window prop';").unwrap();
+
+        let div = css::query_selector(&doc.dom, NodeId::ROOT, "#parent").unwrap();
+        assert_eq!(
+            doc.dom.attr(div, "data-out"),
+            Some("theme=dark; session=abc|5|true|true")
+        );
+        assert_eq!(doc.dom.attr(div, "data-click"), Some("t2,|inp->parent"));
     }
 }
