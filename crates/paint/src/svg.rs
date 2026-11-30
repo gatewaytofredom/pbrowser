@@ -73,17 +73,28 @@ pub fn rasterize_svg(
         aspect,
     );
 
-    let scale_x = out_w as f32 / vb_w;
-    let scale_y = out_h as f32 / vb_h;
-    let scale = scale_x.min(scale_y);
-    let offset_x = (out_w as f32 - vb_w * scale) * 0.5 - vb_x * scale;
-    let offset_y = (out_h as f32 - vb_h * scale) * 0.5 - vb_y * scale;
+    let preserve_none = root
+        .attr("preserveAspectRatio")
+        .is_some_and(|v| v.trim().starts_with("none"));
+
+    let (scale_a, scale_d, offset_x, offset_y) = if preserve_none {
+        let sx = out_w as f32 / vb_w;
+        let sy = out_h as f32 / vb_h;
+        (sx, sy, -vb_x * sx, -vb_y * sy)
+    } else {
+        let scale_x = out_w as f32 / vb_w;
+        let scale_y = out_h as f32 / vb_h;
+        let scale = scale_x.min(scale_y);
+        let ox = (out_w as f32 - vb_w * scale) * 0.5 - vb_x * scale;
+        let oy = (out_h as f32 - vb_h * scale) * 0.5 - vb_y * scale;
+        (scale, scale, ox, oy)
+    };
 
     let root_transform = Transform2D {
-        a: scale,
+        a: scale_a,
         b: 0.0,
         c: 0.0,
-        d: scale,
+        d: scale_d,
         e: offset_x,
         f: offset_y,
     };
@@ -134,19 +145,30 @@ pub fn rasterize_svg_region(
         }
     };
 
-    let scale_x = tile_w / vb_w;
-    let scale_y = tile_h / vb_h;
-    let scale = scale_x.min(scale_y);
-    let offset_x = (tile_w - vb_w * scale) * 0.5 - vb_x * scale - src_x;
-    let offset_y = (tile_h - vb_h * scale) * 0.5 - vb_y * scale - src_y;
+    let preserve_none = root
+        .attr("preserveAspectRatio")
+        .is_some_and(|v| v.trim().starts_with("none"));
+
+    let (scale_a, scale_d, offset_x, offset_y) = if preserve_none {
+        let sx = tile_w / vb_w;
+        let sy = tile_h / vb_h;
+        (sx, sy, -vb_x * sx - src_x, -vb_y * sy - src_y)
+    } else {
+        let scale_x = tile_w / vb_w;
+        let scale_y = tile_h / vb_h;
+        let scale = scale_x.min(scale_y);
+        let ox = (tile_w - vb_w * scale) * 0.5 - vb_x * scale - src_x;
+        let oy = (tile_h - vb_h * scale) * 0.5 - vb_y * scale - src_y;
+        (scale, scale, ox, oy)
+    };
 
     let cw = out_w.clamp(MIN_DIM, MAX_DIM);
     let ch = out_h.clamp(MIN_DIM, MAX_DIM);
     let root_transform = Transform2D {
-        a: scale,
+        a: scale_a,
         b: 0.0,
         c: 0.0,
-        d: scale,
+        d: scale_d,
         e: offset_x,
         f: offset_y,
     };
@@ -1651,6 +1673,65 @@ fn parse_number_list(s: &str) -> Vec<f32> {
 // Tree traversal & shape rendering
 // ---------------------------------------------------------------------------
 
+fn extract_mask_id(node: &XmlNode) -> Option<&str> {
+    if let Some(val) = node.attr("mask")
+        && let Some((id, _)) = parse_url_paint_ref(val)
+    {
+        return Some(id);
+    }
+    if let Some(style) = node.attr("style") {
+        for decl in style.split(';') {
+            if let Some((k, v)) = decl.split_once(':') {
+                let k = k.trim();
+                if (k.eq_ignore_ascii_case("mask") || k.eq_ignore_ascii_case("mask-image"))
+                    && let Some((id, _)) = parse_url_paint_ref(v.trim())
+                {
+                    return Some(id);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn apply_mask_and_blend(
+    canvas: &mut Canvas,
+    element: &Canvas,
+    mask: &Canvas,
+    is_alpha: bool,
+) {
+    let len = element.rgba.len().min(mask.rgba.len()).min(canvas.rgba.len());
+    let num_pixels = len / 4;
+    for i in 0..num_pixels {
+        let off = i * 4;
+        let el_a = element.rgba[off + 3];
+        if el_a == 0 {
+            continue;
+        }
+        let mask_factor = if is_alpha {
+            mask.rgba[off + 3] as f32 / 255.0
+        } else {
+            let mr = mask.rgba[off] as f32;
+            let mg = mask.rgba[off + 1] as f32;
+            let mb = mask.rgba[off + 2] as f32;
+            let ma = mask.rgba[off + 3] as f32 / 255.0;
+            // CSS Masking §8.1: luminance = 0.2126 * R + 0.7152 * G + 0.0722 * B, multiplied by alpha
+            ((0.2126 * mr + 0.7152 * mg + 0.0722 * mb) / 255.0) * ma
+        };
+        let final_a = (el_a as f32 * mask_factor.clamp(0.0, 1.0)).round() as u8;
+        if final_a == 0 {
+            continue;
+        }
+        let src = [
+            element.rgba[off],
+            element.rgba[off + 1],
+            element.rgba[off + 2],
+            final_a,
+        ];
+        blend_rgba_pixel(&mut canvas.rgba[off..off + 4], src, 1.0);
+    }
+}
+
 fn render_node(
     ctx: &SvgContext<'_>,
     idx: usize,
@@ -1689,6 +1770,67 @@ fn render_node(
         return;
     }
 
+    if let Some(mask_id) = extract_mask_id(node)
+        && let Some(&mask_idx) = ctx.by_id.get(mask_id)
+    {
+        let mut element_canvas = Canvas::new(canvas.width, canvas.height);
+        render_node_content(
+            ctx,
+            idx,
+            style,
+            current_color,
+            &mut element_canvas,
+            depth,
+            use_depth,
+        );
+
+        let mut mask_canvas = Canvas::new(canvas.width, canvas.height);
+        let mask_node = &ctx.nodes[mask_idx];
+        let is_alpha = mask_node
+            .attr("mask-type")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("alpha"))
+            || mask_node.attr("style").is_some_and(|s| {
+                s.contains("mask-type:alpha") || s.contains("mask-type: alpha")
+            });
+
+        let mask_style = StyleState::default_with_transform(style.transform);
+        for &child in &mask_node.children {
+            render_node(
+                ctx,
+                child,
+                &mask_style,
+                current_color,
+                &mut mask_canvas,
+                depth + 1,
+                use_depth,
+            );
+        }
+
+        apply_mask_and_blend(canvas, &element_canvas, &mask_canvas, is_alpha);
+        return;
+    }
+
+    render_node_content(
+        ctx,
+        idx,
+        style,
+        current_color,
+        canvas,
+        depth,
+        use_depth,
+    );
+}
+
+fn render_node_content(
+    ctx: &SvgContext<'_>,
+    idx: usize,
+    style: StyleState,
+    current_color: [u8; 4],
+    canvas: &mut Canvas,
+    depth: usize,
+    use_depth: usize,
+) {
+    let node = &ctx.nodes[idx];
     match node.tag.as_str() {
         "svg" | "g" | "a" | "switch" => {
             for &child in &node.children {
@@ -3414,5 +3556,41 @@ mod tests {
         assert_eq!(pixel_at(&img, 10, 10), [0x30, 0x3f, 0x42, 255]);
         assert_eq!(pixel_at(&img, 30, 10), [0xf0, 0xce, 0x41, 255]);
         assert_eq!(pixel_at(&img, 50, 10), [0xf7, 0xa4, 0x1d, 255]);
+    }
+
+    #[test]
+    fn svg_luminance_and_alpha_mask_test() {
+        let svg_luma = r#"
+            <svg width="120" viewBox="-10 -10 120 120">
+              <mask id="myMask">
+                <rect x="0" y="0" width="100" height="100" fill="white" />
+                <rect x="0" y="0" width="50" height="100" fill="black" />
+              </mask>
+              <rect x="-10" y="-10" width="120" height="120" fill="blue" />
+              <rect x="10" y="10" width="80" height="80" fill="red" mask="url(#myMask)" />
+            </svg>
+        "#;
+        let img = rasterize_svg(svg_luma, 120, 120, [0, 0, 0, 255]).expect("luma mask svg");
+        // Outside the red rect: blue at (0, 0)
+        assert_eq!(pixel_at(&img, 5, 5), [0, 0, 255, 255], "background should be blue");
+        // Inside masked black area: (30, 50) is in 10..50, so red is masked out -> blue shows through!
+        assert_eq!(pixel_at(&img, 35, 50), [0, 0, 255, 255], "masked out area should be blue");
+        // Inside masked white area: (70, 50) is in 50..90, so red is visible!
+        assert_eq!(pixel_at(&img, 70, 50), [255, 0, 0, 255], "unmasked area should be red");
+
+        let svg_alpha = r#"
+            <svg width="120" viewBox="-10 -10 120 120">
+              <defs>
+                <mask id="myMask" style="mask-type:alpha">
+                  <rect x="50" y="0" width="50" height="100" fill="black" />
+                </mask>
+              </defs>
+              <rect x="-10" y="-10" width="120" height="120" fill="blue" />
+              <rect x="10" y="10" width="80" height="80" fill="red" mask="url(#myMask)" />
+            </svg>
+        "#;
+        let img = rasterize_svg(svg_alpha, 120, 120, [0, 0, 0, 255]).expect("alpha mask svg");
+        assert_eq!(pixel_at(&img, 35, 50), [0, 0, 255, 255], "alpha mask: masked out area should be blue");
+        assert_eq!(pixel_at(&img, 70, 50), [255, 0, 0, 255], "alpha mask: unmasked area should be red");
     }
 }
