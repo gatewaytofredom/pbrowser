@@ -12,7 +12,7 @@ use crate::handles::{
     CUSTOM_ELEMENTS_HANDLE, DOCUMENT_HANDLE, HISTORY_HANDLE, HandleKind, LOCAL_STORAGE_HANDLE,
     LOCATION_HANDLE, NAVIGATOR_HANDLE, WINDOW_HANDLE,
 };
-use crate::helpers::LocationState;
+use crate::helpers::{eval_match_media, LocationState};
 use crate::host::{DomHost, EventData, HostState};
 
 /// Outcome of dispatching a DOM event.
@@ -79,33 +79,488 @@ impl JsRuntime {
 
         let mut init_host = DefaultHostEnv::capturing();
         let _ = vm.eval(
-            "class Node {}\n\
-             class Element extends Node {}\n\
-             class HTMLElement extends Element {}\n\
-             class HTMLLinkElement extends HTMLElement {}\n\
-             class HTMLScriptElement extends HTMLElement {}\n\
-             class HTMLInputElement extends HTMLElement {}\n\
+            "class EventTarget {\n\
+                 addEventListener() {}\n\
+                 removeEventListener() {}\n\
+                 dispatchEvent() { return true; }\n\
+             }\n\
+             class Node extends EventTarget {\n\
+                 contains(other) {\n\
+                     if (!other) return false;\n\
+                     return this === other;\n\
+                 }\n\
+             }\n\
+             class Element extends Node {\n\
+                 constructor() {\n\
+                     super();\n\
+                     this._attrs = {};\n\
+                 }\n\
+                 getAttribute(name) {\n\
+                     if (name === null || name === undefined) return null;\n\
+                     let n = String(name).toLowerCase();\n\
+                     let val = this._attrs ? this._attrs[n] : undefined;\n\
+                     return val !== undefined ? val : null;\n\
+                 }\n\
+                 hasAttribute(name) {\n\
+                     if (name === null || name === undefined) return false;\n\
+                     let n = String(name).toLowerCase();\n\
+                     return this._attrs ? (n in this._attrs) : false;\n\
+                 }\n\
+                 setAttribute(name, val) {\n\
+                     if (name === null || name === undefined) return;\n\
+                     let n = String(name).toLowerCase();\n\
+                     if (!this._attrs) this._attrs = {};\n\
+                     this._attrs[n] = String(val);\n\
+                 }\n\
+                 removeAttribute(name) {\n\
+                     if (name === null || name === undefined) return;\n\
+                     let n = String(name).toLowerCase();\n\
+                     if (this._attrs) delete this._attrs[n];\n\
+                 }\n\
+                 toggleAttribute(name, force) {\n\
+                     if (name === null || name === undefined) return false;\n\
+                     let n = String(name).toLowerCase();\n\
+                     let exists = this.hasAttribute(n);\n\
+                     let shouldAdd = force !== undefined ? !!force : !exists;\n\
+                     if (shouldAdd) {\n\
+                         this.setAttribute(n, '');\n\
+                         return true;\n\
+                     } else {\n\
+                         this.removeAttribute(n);\n\
+                         return false;\n\
+                     }\n\
+                 }\n\
+                 hasAttributes() {\n\
+                     if (!this._attrs) return false;\n\
+                     return Object.keys(this._attrs).length > 0;\n\
+                 }\n\
+                 getAttributeNames() {\n\
+                     if (!this._attrs) return [];\n\
+                     return Object.keys(this._attrs);\n\
+                 }\n\
+                 getBoundingClientRect() {\n\
+                     return { top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0 };\n\
+                 }\n\
+                 matches() { return false; }\n\
+                 closest() { return null; }\n\
+                 querySelector() { return null; }\n\
+                 querySelectorAll() { return []; }\n\
+             }\n\
+             class HTMLElement extends Element {\n\
+                 constructor() {\n\
+                     super();\n\
+                     this.style = {};\n\
+                     this.dataset = {};\n\
+                 }\n\
+                 focus() {}\n\
+                 blur() {}\n\
+                 click() {}\n\
+             }\n\
+             class HTMLLinkElement extends HTMLElement {\n\
+                 constructor() {\n\
+                     super();\n\
+                     this.rel = '';\n\
+                     this.href = '';\n\
+                 }\n\
+             }\n\
+             class HTMLScriptElement extends HTMLElement {\n\
+                 constructor() {\n\
+                     super();\n\
+                     this.src = '';\n\
+                     this.type = '';\n\
+                 }\n\
+             }\n\
+             class HTMLInputElement extends HTMLElement {\n\
+                 constructor() {\n\
+                     super();\n\
+                     this.value = '';\n\
+                     this.checked = false;\n\
+                     this.disabled = false;\n\
+                     this.selectionStart = 0;\n\
+                     this.selectionEnd = 0;\n\
+                 }\n\
+                 setSelectionRange(start, end) {\n\
+                     this.selectionStart = start;\n\
+                     this.selectionEnd = end;\n\
+                 }\n\
+                 select() {}\n\
+             }\n\
              class HTMLDivElement extends HTMLElement {}\n\
              class HTMLSpanElement extends HTMLElement {}\n\
              class HTMLStyleElement extends HTMLElement {}\n\
-             class HTMLAnchorElement extends HTMLElement {}\n\
-             class HTMLImageElement extends HTMLElement {}\n\
-             class HTMLButtonElement extends HTMLElement {}\n\
-             class HTMLFormElement extends HTMLElement {}\n\
+             class HTMLAnchorElement extends HTMLElement {\n\
+                 constructor() {\n\
+                     super();\n\
+                     this.href = '';\n\
+                     this.target = '';\n\
+                 }\n\
+             }\n\
+             class HTMLImageElement extends HTMLElement {\n\
+                 constructor(w, h) {\n\
+                     super();\n\
+                     this.src = '';\n\
+                     this.alt = '';\n\
+                     if (w !== undefined) this.width = w;\n\
+                     if (h !== undefined) this.height = h;\n\
+                 }\n\
+             }\n\
+             class HTMLButtonElement extends HTMLElement {\n\
+                 constructor() {\n\
+                     super();\n\
+                     this.disabled = false;\n\
+                 }\n\
+             }\n\
+             class HTMLFormElement extends HTMLElement {\n\
+                 constructor() {\n\
+                     super();\n\
+                     this.action = '';\n\
+                     this.method = 'get';\n\
+                 }\n\
+                 submit() {}\n\
+                 reset() {}\n\
+             }\n\
+             class HTMLBodyElement extends HTMLElement {}\n\
+             class HTMLHeadElement extends HTMLElement {}\n\
+             class HTMLHtmlElement extends HTMLElement {}\n\
+             class HTMLParagraphElement extends HTMLElement {}\n\
+             class HTMLHeadingElement extends HTMLElement {}\n\
+             class HTMLUListElement extends HTMLElement {}\n\
+             class HTMLOListElement extends HTMLElement {}\n\
+             class HTMLLIElement extends HTMLElement {}\n\
+             class HTMLTableElement extends HTMLElement {}\n\
+             class HTMLTableRowElement extends HTMLElement {}\n\
+             class HTMLTableCellElement extends HTMLElement {}\n\
+             class HTMLSelectElement extends HTMLElement {}\n\
+             class HTMLOptionElement extends HTMLElement {}\n\
+             class HTMLTextAreaElement extends HTMLElement {}\n\
+             class HTMLIFrameElement extends HTMLElement {}\n\
+             class HTMLMetaElement extends HTMLElement {}\n\
              class SVGElement extends Element {}\n\
              class DocumentFragment extends Node {}\n\
              class NodeList {}\n\
              class HTMLCollection {}\n\
+             class Image extends HTMLImageElement {\n\
+                 constructor(w, h) {\n\
+                     super(w, h);\n\
+                 }\n\
+             }\n\
              class Event { constructor(type) { this.type = type; } }\n\
              class CustomEvent extends Event { constructor(type, opts) { super(type); this.detail = opts ? opts.detail : undefined; } }\n\
              class Date { constructor() {} static now() { return 1700000000000; } getTime() { return 1700000000000; } }\n\
+             class MediaQueryList extends EventTarget {\n\
+                 constructor(media, matches) {\n\
+                     super();\n\
+                     this.media = media || '';\n\
+                     this.matches = !!matches;\n\
+                     this.onchange = null;\n\
+                 }\n\
+                 addListener(fn) { this.addEventListener('change', fn); }\n\
+                 removeListener(fn) { this.removeEventListener('change', fn); }\n\
+             }\n\
+             function __parseUrl(raw) {\n\
+                 let s = String(raw).trim();\n\
+                 let hash = '';\n\
+                 let hashIdx = s.indexOf('#');\n\
+                 if (hashIdx >= 0) {\n\
+                     hash = s.slice(hashIdx);\n\
+                     s = s.slice(0, hashIdx);\n\
+                 }\n\
+                 let search = '';\n\
+                 let qIdx = s.indexOf('?');\n\
+                 if (qIdx >= 0) {\n\
+                     search = s.slice(qIdx);\n\
+                     s = s.slice(0, qIdx);\n\
+                 }\n\
+                 let colonIdx = s.indexOf(':');\n\
+                 if (colonIdx <= 0) {\n\
+                     throw new TypeError('Invalid URL: missing scheme');\n\
+                 }\n\
+                 let protocol = s.slice(0, colonIdx + 1).toLowerCase();\n\
+                 let rest = s.slice(colonIdx + 1);\n\
+                 let host = '';\n\
+                 let hostname = '';\n\
+                 let port = '';\n\
+                 let pathname = '/';\n\
+                 let origin = 'null';\n\
+                 if (rest.startsWith('//')) {\n\
+                     rest = rest.slice(2);\n\
+                     let slashIdx = rest.indexOf('/');\n\
+                     let hostPart = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;\n\
+                     pathname = slashIdx >= 0 ? rest.slice(slashIdx) : '/';\n\
+                     let atIdx = hostPart.indexOf('@');\n\
+                     if (atIdx >= 0) {\n\
+                         hostPart = hostPart.slice(atIdx + 1);\n\
+                     }\n\
+                     let cIdx = hostPart.indexOf(':');\n\
+                     if (cIdx >= 0) {\n\
+                         hostname = hostPart.slice(0, cIdx).toLowerCase();\n\
+                         port = hostPart.slice(cIdx + 1);\n\
+                         host = hostname + (port ? (':' + port) : '');\n\
+                     } else {\n\
+                         hostname = hostPart.toLowerCase();\n\
+                         port = '';\n\
+                         host = hostname;\n\
+                     }\n\
+                     origin = protocol + '//' + host;\n\
+                 } else {\n\
+                     pathname = rest;\n\
+                     origin = 'null';\n\
+                 }\n\
+                 if (!pathname.startsWith('/') && (protocol === 'http:' || protocol === 'https:' || protocol === 'file:')) {\n\
+                     pathname = '/' + pathname;\n\
+                 }\n\
+                 let originPart = origin !== 'null' ? origin : protocol;\n\
+                 let href = originPart + pathname + search + hash;\n\
+                 return {\n\
+                     href: href,\n\
+                     protocol: protocol,\n\
+                     host: host,\n\
+                     hostname: hostname,\n\
+                     port: port,\n\
+                     pathname: pathname,\n\
+                     search: search,\n\
+                     hash: hash,\n\
+                     origin: origin\n\
+                 };\n\
+             }\n\
+             function __resolveUrl(rel, base) {\n\
+                 let r = String(rel).trim();\n\
+                 let schemeColon = r.indexOf(':');\n\
+                 let slashIdx = r.indexOf('/');\n\
+                 if (schemeColon > 0 && (slashIdx < 0 || schemeColon < slashIdx)) {\n\
+                     return r;\n\
+                 }\n\
+                 if (base === undefined || base === null) {\n\
+                     throw new TypeError('Invalid URL: relative URL without base');\n\
+                 }\n\
+                 let b = (typeof base === 'object' && base && base.href) ? base : __parseUrl(base);\n\
+                 if (r.startsWith('//')) {\n\
+                     return b.protocol + r;\n\
+                 }\n\
+                 if (r.startsWith('/')) {\n\
+                     return b.origin + r;\n\
+                 }\n\
+                 if (r.startsWith('?')) {\n\
+                     return b.origin + b.pathname + r;\n\
+                 }\n\
+                 if (r.startsWith('#')) {\n\
+                     return b.origin + b.pathname + b.search + r;\n\
+                 }\n\
+                 let bp = b.pathname;\n\
+                 let dir = '/';\n\
+                 if (bp.indexOf('/') >= 0) {\n\
+                     let slashParts = bp.split('/');\n\
+                     slashParts.pop();\n\
+                     dir = slashParts.join('/') + '/';\n\
+                 }\n\
+                 let combined = dir + r;\n\
+                 let parts = combined.split('/');\n\
+                 let stack = [];\n\
+                 for (let i = 0; i < parts.length; i++) {\n\
+                     let p = parts[i];\n\
+                     if (p === '.' || (p === '' && i > 0 && i < parts.length - 1)) {\n\
+                         continue;\n\
+                     }\n\
+                     if (p === '..') {\n\
+                         if (stack.length > 1) {\n\
+                             stack.pop();\n\
+                         }\n\
+                     } else {\n\
+                         stack.push(p);\n\
+                     }\n\
+                 }\n\
+                 let norm = stack.join('/');\n\
+                 if (!norm.startsWith('/')) {\n\
+                     norm = '/' + norm;\n\
+                 }\n\
+                 return b.origin + norm;\n\
+             }\n\
+             class URLSearchParams {\n\
+                 constructor(init, urlRef) {\n\
+                     this._entries = [];\n\
+                     this._url = urlRef || null;\n\
+                     if (typeof init === 'string') {\n\
+                         let s = init.startsWith('?') ? init.slice(1) : init;\n\
+                         if (s.length > 0) {\n\
+                             let pairs = s.split('&');\n\
+                             for (let i = 0; i < pairs.length; i++) {\n\
+                                 let p = pairs[i];\n\
+                                 if (p.length === 0) continue;\n\
+                                 let eq = p.indexOf('=');\n\
+                                 let k = '';\n\
+                                 let v = '';\n\
+                                 if (eq >= 0) {\n\
+                                     k = decodeURIComponent(p.slice(0, eq).split('+').join(' '));\n\
+                                     v = decodeURIComponent(p.slice(eq + 1).split('+').join(' '));\n\
+                                 } else {\n\
+                                     k = decodeURIComponent(p.split('+').join(' '));\n\
+                                     v = '';\n\
+                                 }\n\
+                                 this._entries.push([k, v]);\n\
+                             }\n\
+                         }\n\
+                     } else if (init && typeof init === 'object') {\n\
+                         if (init._entries) {\n\
+                             let src = init._entries;\n\
+                             for (let i = 0; i < src.length; i++) {\n\
+                                 this._entries.push([src[i][0], src[i][1]]);\n\
+                             }\n\
+                         } else if (Array.isArray(init)) {\n\
+                             for (let i = 0; i < init.length; i++) {\n\
+                                 let pair = init[i];\n\
+                                 this._entries.push([String(pair[0]), String(pair[1])]);\n\
+                             }\n\
+                         } else {\n\
+                             let keys = Object.keys(init);\n\
+                             for (let i = 0; i < keys.length; i++) {\n\
+                                 let k = keys[i];\n\
+                                 this._entries.push([k, String(init[k])]);\n\
+                             }\n\
+                         }\n\
+                     }\n\
+                 }\n\
+                 get(name) {\n\
+                     let key = String(name);\n\
+                     for (let i = 0; i < this._entries.length; i++) {\n\
+                         if (this._entries[i][0] === key) {\n\
+                             return this._entries[i][1];\n\
+                         }\n\
+                     }\n\
+                     return null;\n\
+                 }\n\
+                 getAll(name) {\n\
+                     let key = String(name);\n\
+                     let res = [];\n\
+                     for (let i = 0; i < this._entries.length; i++) {\n\
+                         if (this._entries[i][0] === key) {\n\
+                             res.push(this._entries[i][1]);\n\
+                         }\n\
+                     }\n\
+                     return res;\n\
+                 }\n\
+                 has(name) {\n\
+                     let key = String(name);\n\
+                     for (let i = 0; i < this._entries.length; i++) {\n\
+                         if (this._entries[i][0] === key) {\n\
+                             return true;\n\
+                         }\n\
+                     }\n\
+                     return false;\n\
+                 }\n\
+                 set(name, value) {\n\
+                     let key = String(name);\n\
+                     let val = String(value);\n\
+                     let found = false;\n\
+                     let next = [];\n\
+                     for (let i = 0; i < this._entries.length; i++) {\n\
+                         if (this._entries[i][0] === key) {\n\
+                             if (!found) {\n\
+                                 next.push([key, val]);\n\
+                                 found = true;\n\
+                             }\n\
+                         } else {\n\
+                             next.push(this._entries[i]);\n\
+                         }\n\
+                     }\n\
+                     if (!found) {\n\
+                         next.push([key, val]);\n\
+                     }\n\
+                     this._entries = next;\n\
+                     this._sync();\n\
+                 }\n\
+                 append(name, value) {\n\
+                     this._entries.push([String(name), String(value)]);\n\
+                     this._sync();\n\
+                 }\n\
+                 delete(name) {\n\
+                     let key = String(name);\n\
+                     let next = [];\n\
+                     for (let i = 0; i < this._entries.length; i++) {\n\
+                         if (this._entries[i][0] !== key) {\n\
+                             next.push(this._entries[i]);\n\
+                         }\n\
+                     }\n\
+                     this._entries = next;\n\
+                     this._sync();\n\
+                 }\n\
+                 toString() {\n\
+                     let parts = [];\n\
+                     for (let i = 0; i < this._entries.length; i++) {\n\
+                         let k = encodeURIComponent(this._entries[i][0]);\n\
+                         let v = encodeURIComponent(this._entries[i][1]);\n\
+                         parts.push(k + '=' + v);\n\
+                     }\n\
+                     return parts.join('&');\n\
+                 }\n\
+                 _sync() {\n\
+                     if (this._url) {\n\
+                         let qs = this.toString();\n\
+                         this._url.search = qs.length > 0 ? ('?' + qs) : '';\n\
+                         this._url._updateHref();\n\
+                     }\n\
+                 }\n\
+             }\n\
+             class URL {\n\
+                 constructor(url, base) {\n\
+                     if (url === undefined || url === null) {\n\
+                         throw new TypeError(\"Failed to construct 'URL': Invalid URL\");\n\
+                     }\n\
+                     let full = String(url);\n\
+                     if (base !== undefined && base !== null) {\n\
+                         full = __resolveUrl(full, base);\n\
+                     }\n\
+                     let parsed = __parseUrl(full);\n\
+                     this.href = parsed.href;\n\
+                     this.origin = parsed.origin;\n\
+                     this.protocol = parsed.protocol;\n\
+                     this.host = parsed.host;\n\
+                     this.hostname = parsed.hostname;\n\
+                     this.port = parsed.port;\n\
+                     this.pathname = parsed.pathname;\n\
+                     this.search = parsed.search;\n\
+                     this.hash = parsed.hash;\n\
+                     this.searchParams = new URLSearchParams(this.search, this);\n\
+                 }\n\
+                 _updateHref() {\n\
+                     let originPart = this.origin !== 'null' ? this.origin : this.protocol;\n\
+                     this.href = originPart + this.pathname + this.search + this.hash;\n\
+                 }\n\
+                 toString() {\n\
+                     return this.href;\n\
+                 }\n\
+                 toJSON() {\n\
+                     return this.href;\n\
+                 }\n\
+                 static createObjectURL() {\n\
+                     return 'blob:pbrowser/' + Math.random().toString(36).slice(2);\n\
+                 }\n\
+                 static revokeObjectURL() {}\n\
+             }\n\
              function __getConnected(Ctor) { return (Ctor && Ctor.prototype) ? Ctor.prototype.connectedCallback : undefined; }",
             &mut init_host,
         );
 
+        let mut state = HostState::new(url, viewport_w, viewport_h);
+        let window_exposed_globals = [
+            "EventTarget", "Node", "Element", "HTMLElement", "HTMLLinkElement",
+            "HTMLScriptElement", "HTMLInputElement", "HTMLDivElement", "HTMLSpanElement",
+            "HTMLStyleElement", "HTMLAnchorElement", "HTMLImageElement", "HTMLButtonElement",
+            "HTMLFormElement", "HTMLBodyElement", "HTMLHeadElement", "HTMLHtmlElement",
+            "HTMLParagraphElement", "HTMLHeadingElement", "HTMLUListElement", "HTMLOListElement",
+            "HTMLLIElement", "HTMLTableElement", "HTMLTableRowElement", "HTMLTableCellElement",
+            "HTMLSelectElement", "HTMLOptionElement", "HTMLTextAreaElement", "HTMLIFrameElement",
+            "HTMLMetaElement", "SVGElement", "DocumentFragment", "NodeList", "HTMLCollection",
+            "Image", "Event", "CustomEvent", "Date", "MediaQueryList", "URL", "URLSearchParams",
+        ];
+        for &name in &window_exposed_globals {
+            if let Some(val) = vm.get_global(name) {
+                state.window_props.insert(name.to_string(), val);
+            }
+        }
+
         Self {
             vm,
-            state: HostState::new(url, viewport_w, viewport_h),
+            state,
             native_window_methods,
         }
     }
@@ -114,6 +569,9 @@ impl JsRuntime {
     pub fn set_viewport(&mut self, width: f32, height: f32) {
         self.state.viewport_w = width;
         self.state.viewport_h = height;
+        for mq in &mut self.state.media_queries {
+            mq.matches = eval_match_media(&mq.media, width, height);
+        }
         self.vm.set_global("innerWidth", Value::from_number(width as f64));
         self.vm.set_global("innerHeight", Value::from_number(height as f64));
     }
@@ -414,7 +872,7 @@ impl<'a, 'b> HostEnv for GlobalForwardingHost<'a, 'b> {
     fn call_native(
         &mut self,
         id: NativeFnId,
-        _this: Value,
+        this: Value,
         args: &[Value],
         ctx: &mut HostContext<'_>,
     ) -> Result<Value, JsError> {
@@ -424,6 +882,29 @@ impl<'a, 'b> HostEnv for GlobalForwardingHost<'a, 'b> {
             }
             let atom = ctx.intern(name);
             return self.inner.call_method(WINDOW_HANDLE, atom, args, ctx);
+        }
+        if (id.0 as usize) < ctx.heap.native_fns.len() {
+            let entry = ctx.heap.native_fns[id.0 as usize];
+            let name_atom = entry.name;
+            if let Some(h) = this.as_host() {
+                return self.inner.call_method(h, name_atom, args, ctx);
+            }
+            let name_str = ctx.atom_str(name_atom);
+            if matches!(
+                name_str,
+                "addListener" | "removeListener" | "addEventListener" | "removeEventListener"
+            ) {
+                let h = HandleKind::MediaQueryList(entry.tag).to_handle();
+                return self.inner.call_method(h, name_atom, args, ctx);
+            }
+            if matches!(
+                name_str,
+                "getElementById" | "createElement" | "createTextNode" | "createDocumentFragment"
+            ) {
+                return self.inner.call_method(DOCUMENT_HANDLE, name_atom, args, ctx);
+            }
+            let h = HandleKind::Node(entry.tag).to_handle();
+            return self.inner.call_method(h, name_atom, args, ctx);
         }
         Err(JsError::HostError(format!("unhandled native fn {}", id.0)))
     }
@@ -901,5 +1382,268 @@ mod tests {
         let outer = css::query_selector(&doc.dom, NodeId::ROOT, "#outer").unwrap();
         assert_eq!(doc.dom.attr(outer, "data-w3"), Some("true|true|red|2|1"));
         assert_eq!(doc.dom.attr(outer, "data-log"), Some("btn:true"));
+    }
+
+    #[test]
+    fn wave6_match_media_and_media_query_list() {
+        let mut doc = parse_html(
+            "<!doctype html><html><body><div id=\"out\"></div></body></html>",
+        );
+        let mut rt = JsRuntime::new("https://docs.rs/crate/tokio", 1280.0, 720.0);
+        rt.exec_script(
+            &mut doc.dom,
+            r#"
+            const out = document.getElementById("out");
+
+            // 1. matchMedia basics and properties
+            const mqlDark = window.matchMedia("(prefers-color-scheme: dark)");
+            const mqlLight = window.matchMedia("(prefers-color-scheme: light)");
+            const mqlWide = window.matchMedia("(min-width: 1000px)");
+            const mqlNarrow = window.matchMedia("(max-width: 800px)");
+
+            const matchesDark = mqlDark.matches;
+            const matchesLight = mqlLight.matches;
+            const matchesWide = mqlWide.matches;
+            const matchesNarrow = mqlNarrow.matches;
+            const mediaStr = mqlDark.media;
+
+            // 2. addListener & removeListener (docs.rs & mdbook pattern)
+            let listenerCount = 0;
+            const listener = (e) => { listenerCount++; };
+            const hasAddListener = typeof mqlDark.addListener === "function";
+            const hasIn = "addListener" in mqlDark;
+            const hasAddEv = typeof mqlDark.addEventListener === "function";
+
+            mqlDark.addListener(listener);
+            mqlDark.removeListener(listener);
+
+            mqlLight.addEventListener("change", listener);
+            mqlLight.removeEventListener("change", listener);
+
+            out.setAttribute(
+                "data-mql",
+                `${matchesDark}|${matchesLight}|${matchesWide}|${matchesNarrow}|${hasAddListener}|${hasIn}|${hasAddEv}|${mediaStr}`
+            );
+            "#,
+        )
+        .expect("wave6 matchMedia script should execute without error");
+
+        let out = css::query_selector(&doc.dom, NodeId::ROOT, "#out").unwrap();
+        assert_eq!(
+            doc.dom.attr(out, "data-mql"),
+            Some("false|true|true|false|true|true|true|(prefers-color-scheme: dark)")
+        );
+
+        // Resize viewport and verify mql updates dynamically
+        rt.set_viewport(600.0, 400.0);
+        rt.exec_script(
+            &mut doc.dom,
+            r#"
+            const mqlWide2 = window.matchMedia("(min-width: 1000px)");
+            const mqlNarrow2 = window.matchMedia("(max-width: 800px)");
+            out.setAttribute("data-resized", `${mqlWide2.matches}|${mqlNarrow2.matches}`);
+            "#,
+        )
+        .unwrap();
+        assert_eq!(doc.dom.attr(out, "data-resized"), Some("false|true"));
+    }
+
+    #[test]
+    fn wave6_url_and_url_search_params() {
+        let mut doc = parse_html(
+            "<!doctype html><html><body><div id=\"out\"></div></body></html>",
+        );
+        let mut rt = JsRuntime::new("https://example.com/base/index.html", 1280.0, 720.0);
+        rt.exec_script(
+            &mut doc.dom,
+            r##"
+            const out = document.getElementById("out");
+
+            // 1. URLSearchParams parsing & modification
+            const sp = new URLSearchParams("?q=rust+lang&page=1&tag=async&tag=tokio");
+            const q = sp.get("q");
+            const page = sp.get("page");
+            const hasTag = sp.has("tag");
+            const hasNone = sp.has("missing");
+            const tags = sp.getAll("tag").join(",");
+
+            sp.set("page", "2");
+            sp.append("sort", "desc");
+            sp.delete("q");
+            const spStr = sp.toString();
+
+            // 2. Full URL constructor & getters
+            const u = new URL("https://user:pass@example.org:8080/path/sub?search=1#frag");
+            const href = u.href;
+            const origin = u.origin;
+            const protocol = u.protocol;
+            const host = u.host;
+            const hostname = u.hostname;
+            const port = u.port;
+            const pathname = u.pathname;
+            const search = u.search;
+            const hash = u.hash;
+            const uParam = u.searchParams.get("search");
+
+            // Syncing searchParams -> URL href
+            u.searchParams.set("search", "2");
+            u.searchParams.append("newk", "val");
+            const uHrefAfter = u.href;
+            const uSearchAfter = u.search;
+
+            // 3. Relative URL resolution
+            const rel1 = new URL("../styles/main.css", "https://example.org/pages/sub/index.html").href;
+            const rel2 = new URL("//cdn.example.org/bundle.js", "https://example.org/pages/").href;
+            const rel3 = new URL("/root.js", "https://example.org/pages/sub/").href;
+            const rel4 = new URL("?q=updated", "https://example.org/search?q=old").href;
+            const rel5 = new URL("#section2", "https://example.org/doc#section1").href;
+
+            let invalidCaught = false;
+            try {
+                new URL("/no-base-relative");
+            } catch (e) {
+                invalidCaught = true;
+            }
+
+            out.setAttribute(
+                "data-url",
+                `${q}|${page}|${hasTag}|${hasNone}|${tags}|${spStr}|${origin}|${host}|${hostname}|${port}|${pathname}|${search}|${hash}|${uParam}`
+            );
+            out.setAttribute("data-sync", `${uSearchAfter}|${uHrefAfter}`);
+            out.setAttribute("data-rels", `${rel1}|${rel2}|${rel3}|${rel4}|${rel5}|${invalidCaught}`);
+            "##,
+        )
+        .expect("wave6 URL script should execute cleanly");
+
+        let out = css::query_selector(&doc.dom, NodeId::ROOT, "#out").unwrap();
+        assert_eq!(
+            doc.dom.attr(out, "data-url"),
+            Some("rust lang|1|true|false|async,tokio|page=2&tag=async&tag=tokio&sort=desc|https://example.org:8080|example.org:8080|example.org|8080|/path/sub|?search=1|#frag|1")
+        );
+        assert_eq!(
+            doc.dom.attr(out, "data-sync"),
+            Some("?search=2&newk=val|https://example.org:8080/path/sub?search=2&newk=val#frag")
+        );
+        assert_eq!(
+            doc.dom.attr(out, "data-rels"),
+            Some("https://example.org/pages/styles/main.css|https://cdn.example.org/bundle.js|https://example.org/root.js|https://example.org/search?q=updated|https://example.org/doc#section2|true")
+        );
+    }
+
+    #[test]
+    fn wave6_element_subclasses_and_attribute_null_safety() {
+        let mut doc = parse_html(
+            "<!doctype html><html><body><div id=\"root\"><input id=\"txt\" value=\"hello\"><a id=\"link\" href=\"https://python.org\">Python</a><script id=\"sc\" type=\"text/javascript\"></script></div></body></html>",
+        );
+        let mut rt = JsRuntime::new("https://python.org/", 1280.0, 720.0);
+        rt.exec_script(
+            &mut doc.dom,
+            r#"
+            const root = document.getElementById("root");
+            const link = document.getElementById("link");
+            const sc = document.getElementById("sc");
+            const txt = document.getElementById("txt");
+
+            // 1. getAttribute & hasAttribute null-safety on DOM element
+            const nullAttr = link.getAttribute(null);
+            const missingAttr = link.getAttribute("data-nonexistent");
+            const hasNull = link.hasAttribute(null);
+            const hasMissing = link.hasAttribute("data-nonexistent");
+            const hasHref = link.hasAttribute("href");
+            const getHref = link.getAttribute("href");
+
+            // toggleAttribute, hasAttributes, getAttributeNames
+            const toggledOn = link.toggleAttribute("hidden");
+            const hasHidden = link.hasAttribute("hidden");
+            const toggledOff = link.toggleAttribute("hidden");
+            const hasHiddenAfter = link.hasAttribute("hidden");
+            const hasAttrs = link.hasAttributes();
+            const attrNames = link.getAttributeNames().join(",");
+
+            // 2. Ladybird idl-handling-of-null-attribute
+            const initialType = sc.type;
+            sc.type = null;
+            const afterNullType = sc.type;
+
+            // 3. Node.contains & document relationships
+            const containsChild = root.contains(link);
+            const containsSelf = root.contains(root);
+            const containsNull = root.contains(null);
+            const docContains = document.contains(link);
+            const docContainsNull = document.contains(null);
+            const sameDoc = link.ownerDocument === document;
+            const docOwner = document.ownerDocument;
+            const htmlParent = document.documentElement.parentNode === document;
+
+            // 4. cloneNode
+            const clone = link.cloneNode(true);
+            const cloneHref = clone.getAttribute("href");
+
+            // 5. Element subclasses instantiated directly in JS
+            const jsLink = new HTMLLinkElement();
+            const jsLinkGetNull = jsLink.getAttribute(null);
+            const jsLinkHasNull = jsLink.hasAttribute(null);
+            jsLink.setAttribute("rel", "stylesheet");
+            const jsLinkRel = jsLink.getAttribute("rel");
+            const jsLinkHasRel = jsLink.hasAttribute("rel");
+            jsLink.removeAttribute("rel");
+            const jsLinkRemoved = jsLink.hasAttribute("rel");
+
+            const img = new Image(100, 200);
+            const imgWidth = img.width;
+            const imgHeight = img.height;
+
+            const div = new HTMLDivElement();
+            div.setAttribute("title", "popup");
+            const divTitle = div.getAttribute("title");
+
+            // 6. getComputedStyle null-safety
+            const compStyle = window.getComputedStyle(root);
+            const compStyleNull = window.getComputedStyle(null);
+
+            root.setAttribute(
+                "data-nulls",
+                `${nullAttr}|${missingAttr}|${hasNull}|${hasMissing}|${hasHref}|${getHref}`
+            );
+            root.setAttribute(
+                "data-toggle",
+                `${toggledOn}|${hasHidden}|${toggledOff}|${hasHiddenAfter}|${hasAttrs}|${attrNames}`
+            );
+            root.setAttribute("data-idl", `${initialType}|${afterNullType}`);
+            root.setAttribute(
+                "data-contains",
+                `${containsChild}|${containsSelf}|${containsNull}|${docContains}|${docContainsNull}|${sameDoc}|${docOwner}|${htmlParent}|${cloneHref}`
+            );
+            root.setAttribute(
+                "data-subclasses",
+                `${jsLinkGetNull}|${jsLinkHasNull}|${jsLinkRel}|${jsLinkHasRel}|${jsLinkRemoved}|${imgWidth}|${imgHeight}|${divTitle}`
+            );
+            root.setAttribute(
+                "data-cs",
+                `${typeof compStyle === "object"}|${typeof compStyleNull === "object"}`
+            );
+            "#,
+        )
+        .expect("wave6 element subclasses script should execute without errors");
+
+        let root = css::query_selector(&doc.dom, NodeId::ROOT, "#root").unwrap();
+        assert_eq!(
+            doc.dom.attr(root, "data-nulls"),
+            Some("null|null|false|false|true|https://python.org")
+        );
+        assert_eq!(
+            doc.dom.attr(root, "data-toggle"),
+            Some("true|true|false|false|true|id,href")
+        );
+        assert_eq!(doc.dom.attr(root, "data-idl"), Some("text/javascript|null"));
+        assert_eq!(
+            doc.dom.attr(root, "data-contains"),
+            Some("true|true|false|true|false|true|null|true|https://python.org")
+        );
+        assert_eq!(
+            doc.dom.attr(root, "data-subclasses"),
+            Some("null|false|stylesheet|true|false|100|200|popup")
+        );
+        assert_eq!(doc.dom.attr(root, "data-cs"), Some("true|true"));
     }
 }
