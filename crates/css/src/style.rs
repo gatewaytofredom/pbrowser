@@ -1090,6 +1090,14 @@ pub enum BackdropFilter {
     List(Vec<BackdropFilterFunc>),
 }
 
+/// Computed CSS `empty-cells` property (`show` | `hide`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum EmptyCells {
+    #[default]
+    Show,
+    Hide,
+}
+
 /// Sparse side-table entry for `isolation`, `mix-blend-mode`, and `backdrop-filter`
 /// (keeps `BoxStyle <= 64` bytes).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1126,6 +1134,10 @@ pub struct StyleTable {
     pub text_decorations: HashMap<NodeId, TextDecorationStyle>,
     /// Sparse side-table for `isolation`, `mix-blend-mode`, and `backdrop-filter`.
     pub compositing: HashMap<NodeId, CompositingStyle>,
+    /// Sparse side-table for `empty-cells: show | hide`.
+    pub empty_cells: HashMap<NodeId, EmptyCells>,
+    /// Sparse side-table for string `list-style-type` values (e.g. `"MMMM"`).
+    pub list_style_strings: HashMap<NodeId, String>,
     pub stats: StyleStats,
 }
 
@@ -1150,6 +1162,8 @@ impl StyleTable {
             quotes: HashMap::new(),
             text_decorations: HashMap::new(),
             compositing: HashMap::new(),
+            empty_cells: HashMap::new(),
+            list_style_strings: HashMap::new(),
             stats,
         }
     }
@@ -1240,6 +1254,41 @@ impl StyleTable {
             self.compositing.remove(&id);
         } else {
             self.compositing.insert(id, c);
+        }
+    }
+
+    /// Returns the `empty-cells` value for `id` (`Show` by default).
+    #[inline]
+    pub fn empty_cells(&self, id: NodeId) -> EmptyCells {
+        self.empty_cells.get(&id).copied().unwrap_or_default()
+    }
+
+    /// Stores non-default `empty-cells` for `id` in the sparse side-table.
+    #[inline]
+    pub fn set_empty_cells(&mut self, id: NodeId, ec: EmptyCells) {
+        if ec == EmptyCells::default() {
+            self.empty_cells.remove(&id);
+        } else {
+            self.empty_cells.insert(id, ec);
+        }
+    }
+
+    /// Returns the string `list-style-type` for `id`, if any.
+    #[inline]
+    pub fn list_style_string(&self, id: NodeId) -> Option<&str> {
+        self.list_style_strings.get(&id).map(String::as_str)
+    }
+
+    /// Stores or clears a string `list-style-type` for `id` in the sparse side-table.
+    #[inline]
+    pub fn set_list_style_string(&mut self, id: NodeId, s: Option<String>) {
+        match s {
+            Some(val) => {
+                self.list_style_strings.insert(id, val);
+            }
+            None => {
+                self.list_style_strings.remove(&id);
+            }
         }
     }
 
