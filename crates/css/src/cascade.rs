@@ -108,6 +108,10 @@ enum CompiledPseudo {
     Is(Vec<CompiledSelector>),
     Where(Vec<CompiledSelector>),
     Has(Vec<(Option<Combinator>, CompiledSelector)>),
+    LocalLink,
+    Open,
+    Closed,
+    Lang(Vec<String>),
 }
 
 #[derive(Clone, Debug)]
@@ -271,6 +275,9 @@ impl CompiledStylesheet {
     ) {
         let mut expanded = Vec::new();
         for rule in &sheet.rules {
+            if rule.selectors.iter().any(selector_has_unsupported_pseudo) {
+                continue;
+            }
             let decl_start = self.decls.len() as u32;
             let var_start = self.var_decls.len() as u32;
             let dyn_start = self.dynamic_decls.len() as u32;
@@ -456,7 +463,12 @@ fn selector_has_unsupported_pseudo(sel: &ComplexSelector) -> bool {
     sel.parts.iter().any(|part| {
         part.pseudos.iter().any(|p| match p {
             PseudoClass::Unsupported => true,
-            PseudoClass::Not(inner) => inner.iter().any(selector_has_unsupported_pseudo),
+            PseudoClass::Not(inner) | PseudoClass::Is(inner) | PseudoClass::Where(inner) => {
+                inner.iter().any(selector_has_unsupported_pseudo)
+            }
+            PseudoClass::Has(inner) => {
+                inner.iter().any(|(_, s)| selector_has_unsupported_pseudo(s))
+            }
             _ => false,
         })
     })
@@ -526,6 +538,9 @@ fn compile_compound(
                 CompiledPseudo::Where(compiled_inner)
             }
             PseudoClass::Has(inner_sels) => {
+                if inner_sels.iter().any(|(_, s)| selector_has_unsupported_pseudo(s)) {
+                    return None;
+                }
                 let compiled_inner: Vec<(Option<Combinator>, CompiledSelector)> = inner_sels
                     .iter()
                     .filter_map(|(c, s)| compile_complex_selector(resolver, s).map(|cs| (*c, cs)))
@@ -535,6 +550,10 @@ fn compile_compound(
                 }
                 CompiledPseudo::Has(compiled_inner)
             }
+            PseudoClass::LocalLink => CompiledPseudo::LocalLink,
+            PseudoClass::Open => CompiledPseudo::Open,
+            PseudoClass::Closed => CompiledPseudo::Closed,
+            PseudoClass::Lang(langs) => CompiledPseudo::Lang(langs.clone()),
             PseudoClass::Unsupported => return None,
         };
         pseudos.push(compiled);
@@ -1912,6 +1931,31 @@ fn matches_compound(
             CompiledPseudo::Has(sels) => sels
                 .iter()
                 .any(|(comb, s)| matches_has_branch(dom, *comb, s, node, interaction, stats)),
+            CompiledPseudo::LocalLink => {
+                matches!(dom.tag(node), TagId::A | TagId::Area)
+                    && dom.attr_href(node).is_some_and(|href| href.is_empty() || href.starts_with('#'))
+            }
+            CompiledPseudo::Open => {
+                matches!(dom.tag(node), TagId::Details | TagId::Dialog)
+                    && dom.attr(node, "open").is_some()
+            }
+            CompiledPseudo::Closed => {
+                matches!(dom.tag(node), TagId::Details | TagId::Dialog)
+                    && dom.attr(node, "open").is_none()
+            }
+            CompiledPseudo::Lang(langs) => {
+                if let Some(node_lang) = get_element_lang(dom, node) {
+                    langs.iter().any(|range| {
+                        range == "*"
+                            || node_lang.eq_ignore_ascii_case(range)
+                            || (node_lang.len() > range.len()
+                                && node_lang.as_bytes()[range.len()] == b'-'
+                                && node_lang[..range.len()].eq_ignore_ascii_case(range))
+                    })
+                } else {
+                    false
+                }
+            }
         };
         if !ok {
             return false;
@@ -2002,6 +2046,21 @@ fn is_root_element(dom: &DomArena, node: NodeId) -> bool {
             || dom
                 .parent(node)
                 .is_none_or(|p| dom.kind(p) == NodeKind::Document))
+}
+
+fn get_element_lang(dom: &DomArena, mut node: NodeId) -> Option<&str> {
+    loop {
+        if let Some(l) = dom.attr(node, "lang").or_else(|| dom.attr(node, "xml:lang")) {
+            let trimmed = l.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+        match dom.parent(node) {
+            Some(p) if dom.kind(p) == NodeKind::Element => node = p,
+            _ => return None,
+        }
+    }
 }
 
 #[inline]
@@ -2289,6 +2348,30 @@ fn apply_presentational_hints(dom: &DomArena, node: NodeId, scratch: &mut Cascad
     if tag == TagId::Font
         && let Some(c) = dom.attr_color(node)
         && let Some(color) = parse_legacy_html_color(c)
+    {
+        scratch.insert(PropertyValue::Color(ColorSpec::Color(color)), hint_key);
+    }
+
+    // HTML 4.01 body `link` attribute on hyperlinks
+    if tag == TagId::A && dom.attr_href(node).is_some() {
+        let mut cur = dom.parent(node);
+        while let Some(ancestor) = cur {
+            if dom.tag(ancestor) == TagId::Body {
+                if let Some(link_color_str) = dom.attr(ancestor, "link")
+                    && let Some(color) = parse_legacy_html_color(link_color_str)
+                {
+                    scratch.insert(PropertyValue::Color(ColorSpec::Color(color)), hint_key);
+                }
+                break;
+            }
+            cur = dom.parent(ancestor);
+        }
+    }
+
+    // HTML 4.01 body `text` attribute
+    if tag == TagId::Body
+        && let Some(text_color_str) = dom.attr(node, "text")
+        && let Some(color) = parse_legacy_html_color(text_color_str)
     {
         scratch.insert(PropertyValue::Color(ColorSpec::Color(color)), hint_key);
     }
