@@ -1,11 +1,13 @@
 //! 2D software rasterizer and PNG export for `pbrowser`.
 
+pub mod background;
 pub mod framebuffer;
 pub mod png_export;
 pub mod rasterizer;
 pub mod svg;
 pub mod text;
 
+pub use background::{paint_background_image, rasterize_linear_gradient, rasterize_radial_gradient};
 pub use framebuffer::{ClipRect, Framebuffer, StrokeStyle, blend_over, pack_rgb};
 pub use png_export::save_png;
 pub use rasterizer::{ImageMap, PaintImage, PaintOptions, paint_display_list};

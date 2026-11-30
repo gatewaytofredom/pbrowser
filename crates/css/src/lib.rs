@@ -27,10 +27,11 @@ pub use parser::{
     parse_stylesheet,
 };
 pub use style::{
+    BackgroundImage, BackgroundPosition, BackgroundRepeat, BackgroundSize, BackgroundStyle,
     BorderCollapse, BorderStyle, BoxSizing, BoxStyle, Clear, Color, CompactLength, Display, Float,
-    FontFamily, FontStyle, GridStyle, GridTrack, InheritedStyle, ListStyleType, Overflow, Position,
-    PseudoElementStyle, StyleStats, StyleTable, TextAlign, TextDecoration, Transform2D,
-    VerticalAlign, Viewport, Visibility, WhiteSpace,
+    FontFamily, FontStyle, GradientStop, GridStyle, GridTrack, InheritedStyle, LinearGradient,
+    ListStyleType, Overflow, Position, PseudoElementStyle, RadialGradient, StyleStats, StyleTable,
+    TextAlign, TextDecoration, Transform2D, VerticalAlign, Viewport, Visibility, WhiteSpace,
 };
 pub use ua::UA_STYLESHEET;
 pub use vars::{CustomPropertyTable, is_custom_property};
@@ -121,6 +122,12 @@ mod tests {
         assert_eq!(parse_color("hsl(120 80% none)"), Some(Color::rgb(0, 0, 0)));
         assert_eq!(parse_color("hsl(120 100% 50% / none)"), Some(Color::rgba(0, 255, 0, 0)));
         assert_eq!(parse_color("hsl(none, 100%, 50%)"), None);
+        // CSS Color 4 hwb(), oklab(), oklch()
+        assert_eq!(parse_color("hwb(100 40% 60%)"), Some(Color::rgb(0x66, 0x66, 0x66)));
+        assert_eq!(parse_color("hwb(120 50% 0% / 0.5)"), Some(Color::rgba(128, 255, 128, 128)));
+        assert_eq!(parse_color("oklab(51.975% -0.1403 0.10768)"), Some(Color::rgb(0, 128, 0)));
+        assert_eq!(parse_color("oklch(51.975% 0.17686 142.495)"), Some(Color::rgb(0, 128, 0)));
+        assert_eq!(parse_color("oklab(none none none / none)"), Some(Color::rgba(0, 0, 0, 0)));
         // Scientific notation lengths (border-radius normalization)
         assert_eq!(
             properties::parse_length("3.40282e+38px", false, false),
@@ -135,6 +142,43 @@ mod tests {
             properties::parse_transform("rotate(0deg)"),
             Some(properties::TransformSpec::Other)
         );
+    }
+
+    #[test]
+    fn background_image_size_position_repeat_cascade() {
+        let mut dom = DomArena::new();
+        let doc = dom.push_document();
+        let html = dom.push_element(doc, "html", &[]);
+        let body = dom.push_element(html, "body", &[]);
+        let d1 = dom.push_element(body, "div", &[("id", "d1")]);
+        let d2 = dom.push_element(body, "div", &[("id", "d2")]);
+        let d3 = dom.push_element(body, "div", &[("id", "d3")]);
+        dom.finalize_tree();
+
+        let table = compute_styles_from_css(
+            &dom,
+            &[
+                "#d1 { background-image: url(\"data:image/svg+xml,%3Csvg/%3E\"); background-size: 0.2px 0.2px; background-position: -100px -100px; background-repeat: no-repeat; }",
+                "#d2 { background: linear-gradient(to right, red, blue 50%, green); }",
+                "#d3 { background-image: radial-gradient(circle at center, #fff, #000); background-size: cover; }",
+            ],
+            Viewport::default(),
+            InteractionState::default(),
+        );
+        let bg1 = table.background(d1).expect("d1 background");
+        assert!(matches!(bg1.image, BackgroundImage::Url(_)));
+        assert_eq!(bg1.repeat, BackgroundRepeat::NoRepeat);
+        let bg2 = table.background(d2).expect("d2 background");
+        match &bg2.image {
+            BackgroundImage::LinearGradient(g) => {
+                assert_eq!(g.angle_deg, 90.0);
+                assert_eq!(g.stops.len(), 3);
+            }
+            other => panic!("expected linear-gradient, got {other:?}"),
+        }
+        let bg3 = table.background(d3).expect("d3 background");
+        assert_eq!(bg3.size, BackgroundSize::Cover);
+        assert!(matches!(bg3.image, BackgroundImage::RadialGradient(_)));
     }
 
     #[test]
