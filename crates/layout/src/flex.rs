@@ -1112,26 +1112,41 @@ fn layout_column_flex(
         let item_cmd_start = ctx.arena.display_list.len();
 
         let cross_avail = (content_w - item.m_cross_start - item.m_cross_end).max(0.0);
+        let has_cross_auto = item.edges.margin_left_auto || item.edges.margin_right_auto;
+        let min_w = item
+            .style
+            .min_width
+            .resolve(content_w)
+            .map(|w| w + item.edges.horizontal_pb())
+            .unwrap_or(0.0);
         let item_border_w = if let Some(cw) = resolve_content_width(&item.style, &item.edges, content_w)
         {
-            cw + item.edges.horizontal_pb()
-        } else if container_flex.align_items == AlignItems::Stretch {
-            cross_avail
+            (cw + item.edges.horizontal_pb()).max(min_w)
+        } else if container_flex.align_items == AlignItems::Stretch && !has_cross_auto {
+            cross_avail.max(min_w)
         } else if item.is_text {
             InlineFC::measure_run_intrinsic(ctx, &[item.node])
                 .max_content
-                .min(cross_avail)
+                .clamp(min_w, cross_avail.max(min_w))
         } else {
             let intr = dispatch_measure_intrinsic(ctx, item.node);
             (intr.max_content - item.m_cross_start - item.m_cross_end)
-                .clamp(0.0, cross_avail)
+                .clamp(min_w, cross_avail.max(min_w))
         };
 
         let cross_extra = (cross_avail - item_border_w).max(0.0);
-        let cross_offset = match container_flex.align_items {
-            AlignItems::Stretch | AlignItems::FlexStart | AlignItems::Baseline => 0.0,
-            AlignItems::Center => cross_extra * 0.5,
-            AlignItems::FlexEnd => cross_extra,
+        let cross_offset = if item.edges.margin_left_auto && item.edges.margin_right_auto {
+            cross_extra * 0.5
+        } else if item.edges.margin_left_auto {
+            cross_extra
+        } else if item.edges.margin_right_auto {
+            0.0
+        } else {
+            match container_flex.align_items {
+                AlignItems::Stretch | AlignItems::FlexStart | AlignItems::Baseline => 0.0,
+                AlignItems::Center => cross_extra * 0.5,
+                AlignItems::FlexEnd => cross_extra,
+            }
         };
 
         let item_x = content_x + cross_offset;
