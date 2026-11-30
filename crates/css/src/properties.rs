@@ -261,6 +261,13 @@ pub enum PropertyValue {
     BackgroundSize(BackgroundSizeSpec),
     BackgroundPosition(BackgroundPositionSpec),
     BackgroundRepeat(BackgroundRepeat),
+    OverflowX(Overflow),
+    OverflowY(Overflow),
+    Quotes(crate::style::Quotes),
+    TextUnderlineOffset(crate::style::TextUnderlineOffset),
+    Isolation(crate::style::Isolation),
+    MixBlendMode(crate::style::MixBlendMode),
+    BackdropFilter(crate::style::BackdropFilter),
 }
 
 impl PropertyValue {
@@ -344,11 +351,18 @@ impl PropertyValue {
             PropertyValue::BackgroundSize(_) => 73,
             PropertyValue::BackgroundPosition(_) => 74,
             PropertyValue::BackgroundRepeat(_) => 75,
+            PropertyValue::OverflowX(_) => 76,
+            PropertyValue::OverflowY(_) => 77,
+            PropertyValue::Quotes(_) => 78,
+            PropertyValue::TextUnderlineOffset(_) => 79,
+            PropertyValue::Isolation(_) => 80,
+            PropertyValue::MixBlendMode(_) => 81,
+            PropertyValue::BackdropFilter(_) => 82,
         }
     }
 }
 
-pub const NUM_PROPERTIES: usize = 76;
+pub const NUM_PROPERTIES: usize = 83;
 
 /// Expands a CSS declaration (`name`, `value`) into one or more typed `PropertyValue`s.
 pub fn expand_declaration(name: &str, value: &str, out: &mut Vec<PropertyValue>) {
@@ -664,9 +678,44 @@ pub fn expand_declaration(name: &str, value: &str, out: &mut Vec<PropertyValue>)
                 out.push(PropertyValue::BorderSpacing(l));
             }
         }
-        "overflow" | "overflow-x" | "overflow-y" => {
+        "overflow" => {
             if let Some(ov) = parse_overflow(val) {
                 out.push(PropertyValue::Overflow(ov));
+            }
+        }
+        "overflow-x" => {
+            if let Some(ov) = parse_overflow(val) {
+                out.push(PropertyValue::OverflowX(ov));
+            }
+        }
+        "overflow-y" => {
+            if let Some(ov) = parse_overflow(val) {
+                out.push(PropertyValue::OverflowY(ov));
+            }
+        }
+        "quotes" => {
+            if let Some(q) = parse_quotes(val) {
+                out.push(PropertyValue::Quotes(q));
+            }
+        }
+        "text-underline-offset" => {
+            if let Some(off) = parse_text_underline_offset(val) {
+                out.push(PropertyValue::TextUnderlineOffset(off));
+            }
+        }
+        "isolation" => {
+            if let Some(iso) = parse_isolation(val) {
+                out.push(PropertyValue::Isolation(iso));
+            }
+        }
+        "mix-blend-mode" => {
+            if let Some(mbm) = parse_mix_blend_mode(val) {
+                out.push(PropertyValue::MixBlendMode(mbm));
+            }
+        }
+        "backdrop-filter" => {
+            if let Some(bf) = parse_backdrop_filter(val) {
+                out.push(PropertyValue::BackdropFilter(bf));
             }
         }
         "visibility" => {

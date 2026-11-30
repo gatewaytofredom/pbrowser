@@ -2802,7 +2802,18 @@ fn resolve_node_style(
             &PropertyValue::BorderSpacing(l) => {
                 inh.border_spacing_qpx = to_qpx(l, em, root_font_size, vp);
             }
-            &PropertyValue::Overflow(ov) => bx.overflow = ov,
+            &PropertyValue::Overflow(ov) => {
+                bx.overflow = ov;
+                bx.set_overflow_x(ov);
+                bx.set_overflow_y(ov);
+            }
+            &PropertyValue::OverflowX(ov) => bx.set_overflow_x(ov),
+            &PropertyValue::OverflowY(ov) => bx.set_overflow_y(ov),
+            PropertyValue::Quotes(_)
+            | PropertyValue::TextUnderlineOffset(_)
+            | PropertyValue::Isolation(_)
+            | PropertyValue::MixBlendMode(_)
+            | PropertyValue::BackdropFilter(_) => {}
             &PropertyValue::Visibility(vis) => inh.visibility = vis,
             &PropertyValue::Float(fl) => bx.float = fl,
             &PropertyValue::Clear(cl) => bx.set_clear(cl),
