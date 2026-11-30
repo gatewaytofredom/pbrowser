@@ -53,7 +53,10 @@ pub struct HostState {
     pub on_handlers: HashMap<(HostHandle, String), Value>,
     pub events: Vec<EventData>,
     pub media_queries: Vec<MediaQueryData>,
-    pub pending_timers: Vec<Value>,
+    pub pending_timers: Vec<(u32, Value)>,
+    pub next_timer_id: u32,
+    pub cookies: Vec<(String, String)>,
+    pub window_props: HashMap<String, Value>,
     pub pending_upgrades: Vec<(String, Value)>,
     pub logs: Vec<String>,
     pub ready_state: &'static str,
@@ -75,6 +78,9 @@ impl HostState {
             events: Vec::new(),
             media_queries: Vec::new(),
             pending_timers: Vec::new(),
+            next_timer_id: 1,
+            cookies: Vec::new(),
+            window_props: HashMap::new(),
             pending_upgrades: Vec::new(),
             logs: Vec::new(),
             ready_state: "loading",
@@ -274,6 +280,10 @@ impl<'a> DomHost<'a> {
                 Ok(ctx.alloc_string(&html))
             }
             "value" => Ok(ctx.alloc_string(self.dom.attr_value(nid).unwrap_or(""))),
+            "selectionStart" | "selectionEnd" => {
+                let len = self.dom.attr_value(nid).map(|v| v.chars().count() as i32).unwrap_or(0);
+                Ok(Value::from_i32(len))
+            }
             "checked" => Ok(Value::from_bool(self.dom.attr(nid, "checked").is_some())),
             "disabled" => Ok(Value::from_bool(self.dom.attr(nid, "disabled").is_some())),
             "hidden" => Ok(Value::from_bool(self.dom.attr(nid, "hidden").is_some())),
@@ -573,6 +583,9 @@ impl<'a> DomHost<'a> {
                 }
                 Ok(Value::UNDEFINED)
             }
+            "setSelectionRange" | "click" => {
+                Ok(Value::UNDEFINED)
+            }
             "append" => {
                 for &arg in args {
                     if let Some(h) = arg.as_host()
@@ -732,7 +745,9 @@ impl<'a> HostEnv for DomHost<'a> {
         match kind {
             HandleKind::Node(sid) => self.get_node_property(sid, &name, ctx),
             HandleKind::Window => match name.as_str() {
-                "window" | "self" | "globalThis" => Ok(Value::from_host(WINDOW_HANDLE)),
+                "window" | "self" | "globalThis" | "parent" | "top" | "frames" => {
+                    Ok(Value::from_host(WINDOW_HANDLE))
+                }
                 "document" => Ok(Value::from_host(DOCUMENT_HANDLE)),
                 "localStorage" | "sessionStorage" => Ok(Value::from_host(LOCAL_STORAGE_HANDLE)),
                 "location" => Ok(Value::from_host(LOCATION_HANDLE)),
@@ -750,7 +765,12 @@ impl<'a> HostEnv for DomHost<'a> {
                             .copied()
                             .unwrap_or(Value::NULL));
                     }
-                    Ok(Value::UNDEFINED)
+                    Ok(self
+                        .state
+                        .window_props
+                        .get(&name)
+                        .copied()
+                        .unwrap_or(Value::UNDEFINED))
                 }
             },
             HandleKind::Document => match name.as_str() {
@@ -775,7 +795,16 @@ impl<'a> HostEnv for DomHost<'a> {
                         .unwrap_or_default();
                     Ok(ctx.alloc_string(&t))
                 }
-                "cookie" => Ok(ctx.alloc_string("")),
+                "cookie" => {
+                    let joined: Vec<String> = self
+                        .state
+                        .cookies
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect();
+                    Ok(ctx.alloc_string(&joined.join("; ")))
+                }
+                "currentScript" => Ok(Value::NULL),
                 _ => Ok(Value::UNDEFINED),
             },
             HandleKind::LocalStorage => match name.as_str() {
@@ -901,6 +930,29 @@ impl<'a> HostEnv for DomHost<'a> {
                         self.state.on_handlers.remove(&(WINDOW_HANDLE, ev.to_string()));
                     } else {
                         self.state.on_handlers.insert((WINDOW_HANDLE, ev.to_string()), value);
+                    }
+                } else {
+                    self.state.window_props.insert(name, value);
+                }
+                Ok(())
+            }
+            HandleKind::Document => {
+                if name == "cookie" {
+                    let raw = self.value_to_string(value, ctx);
+                    if let Some(pair) = raw.split(';').next() {
+                        let pair = pair.trim();
+                        if let Some((k, v)) = pair.split_once('=') {
+                            let k = k.trim().to_string();
+                            let v = v.trim().to_string();
+                            let expired = raw
+                                .split(';')
+                                .skip(1)
+                                .any(|attr| attr.trim().eq_ignore_ascii_case("max-age=0"));
+                            self.state.cookies.retain(|(ek, _)| ek != &k);
+                            if !expired {
+                                self.state.cookies.push((k, v));
+                            }
+                        }
                     }
                 }
                 Ok(())
@@ -1050,6 +1102,7 @@ impl<'a> HostEnv for DomHost<'a> {
                     self.add_listener(DOCUMENT_HANDLE, args, ctx);
                     Ok(Value::UNDEFINED)
                 }
+                "write" | "writeln" => Ok(Value::UNDEFINED),
                 "removeEventListener" => {
                     self.remove_listener(DOCUMENT_HANDLE, args, ctx);
                     Ok(Value::UNDEFINED)
@@ -1075,17 +1128,26 @@ impl<'a> HostEnv for DomHost<'a> {
                     self.state.media_queries.push(MediaQueryData { media: q, matches });
                     Ok(Value::from_host(HandleKind::MediaQueryList(id).to_handle()))
                 }
-                "setTimeout" | "requestAnimationFrame" => {
+                "setTimeout" | "setInterval" | "requestAnimationFrame" => {
+                    let id = self.state.next_timer_id;
+                    self.state.next_timer_id = self.state.next_timer_id.wrapping_add(1).max(1);
                     if let Some(&cb) = args.first()
                         && cb.is_callable()
                     {
-                        self.state.pending_timers.push(cb);
+                        self.state.pending_timers.push((id, cb));
                     }
-                    Ok(Value::from_i32(self.state.pending_timers.len() as i32))
+                    Ok(Value::from_i32(id as i32))
                 }
-                "clearTimeout" | "cancelAnimationFrame" | "scrollTo" | "alert" => {
+                "clearTimeout" | "clearInterval" | "cancelAnimationFrame" => {
+                    if let Some(id) = args.first().and_then(|v| v.as_i32())
+                        && id > 0
+                    {
+                        let target_id = id as u32;
+                        self.state.pending_timers.retain(|(tid, _)| *tid != target_id);
+                    }
                     Ok(Value::UNDEFINED)
                 }
+                "scrollTo" | "alert" => Ok(Value::UNDEFINED),
                 "getComputedStyle" => {
                     if let Some(h) = args.first().and_then(|v| v.as_host())
                         && let Some(HandleKind::Node(sid)) = HandleKind::from_handle(h)
@@ -1094,7 +1156,14 @@ impl<'a> HostEnv for DomHost<'a> {
                     }
                     Ok(Value::UNDEFINED)
                 }
-                _ => Err(JsError::TypeError(format!("window has no method '{name}'"))),
+                _ => {
+                    if let Some(&cb) = self.state.window_props.get(&name)
+                        && cb.is_callable()
+                    {
+                        return Err(JsError::TypeError(format!("window.{name} must be called via function value")));
+                    }
+                    Err(JsError::TypeError(format!("window has no method '{name}'")))
+                }
             },
             HandleKind::LocalStorage => match name.as_str() {
                 "getItem" => {
