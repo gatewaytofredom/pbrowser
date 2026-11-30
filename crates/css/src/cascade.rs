@@ -111,6 +111,9 @@ enum CompiledPseudo {
     LocalLink,
     Open,
     Closed,
+    PlaceholderShown,
+    ReadOnly,
+    ReadWrite,
     Lang(Vec<String>),
 }
 
@@ -553,6 +556,9 @@ fn compile_compound(
             PseudoClass::LocalLink => CompiledPseudo::LocalLink,
             PseudoClass::Open => CompiledPseudo::Open,
             PseudoClass::Closed => CompiledPseudo::Closed,
+            PseudoClass::PlaceholderShown => CompiledPseudo::PlaceholderShown,
+            PseudoClass::ReadOnly => CompiledPseudo::ReadOnly,
+            PseudoClass::ReadWrite => CompiledPseudo::ReadWrite,
             PseudoClass::Lang(langs) => CompiledPseudo::Lang(langs.clone()),
             PseudoClass::Unsupported => return None,
         };
@@ -1943,6 +1949,9 @@ fn matches_compound(
                 matches!(dom.tag(node), TagId::Details | TagId::Dialog)
                     && dom.attr(node, "open").is_none()
             }
+            CompiledPseudo::PlaceholderShown => is_placeholder_shown(dom, node),
+            CompiledPseudo::ReadWrite => is_read_write(dom, node),
+            CompiledPseudo::ReadOnly => !is_read_write(dom, node),
             CompiledPseudo::Lang(langs) => {
                 if let Some(node_lang) = get_element_lang(dom, node) {
                     langs.iter().any(|range| {
@@ -1963,6 +1972,42 @@ fn matches_compound(
     }
 
     true
+}
+
+#[inline]
+fn is_placeholder_shown(dom: &DomArena, node: NodeId) -> bool {
+    if !matches!(dom.tag(node), TagId::Input | TagId::Textarea) {
+        return false;
+    }
+    let has_placeholder = dom.attr(node, "placeholder").is_some_and(|p| !p.is_empty());
+    if !has_placeholder {
+        return false;
+    }
+    let value_empty = dom.attr(node, "value").is_none_or(|v| v.is_empty());
+    if dom.tag(node) == TagId::Textarea {
+        value_empty
+            && !dom
+                .children(node)
+                .any(|c| dom.kind(c) == NodeKind::Text && !dom.text(c).is_empty())
+    } else {
+        value_empty
+    }
+}
+
+#[inline]
+fn is_read_write(dom: &DomArena, node: NodeId) -> bool {
+    if dom
+        .attr(node, "contenteditable")
+        .is_some_and(|ce| !ce.eq_ignore_ascii_case("false"))
+    {
+        return true;
+    }
+    match dom.tag(node) {
+        TagId::Input | TagId::Textarea => {
+            dom.attr(node, "readonly").is_none() && dom.attr(node, "disabled").is_none()
+        }
+        _ => false,
+    }
 }
 
 #[inline]

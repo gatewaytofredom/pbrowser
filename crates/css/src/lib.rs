@@ -901,4 +901,61 @@ mod tests {
         // nested :has() invalid rule was dropped, so body margin is standard UA 8px
         assert_eq!(table.box_style(body).margin_top().to_px_raw(), Some(8.0));
     }
+
+    #[test]
+    fn wave7_selectors_and_nesting() {
+        let mut dom = DomArena::new();
+        let doc = dom.push_document();
+        let html = dom.push_element(doc, "html", &[]);
+        let body = dom.push_element(html, "body", &[]);
+        let target = dom.push_element(body, "div", &[("id", "target")]);
+        let input_ph = dom.push_element(body, "input", &[("type", "text"), ("placeholder", "hi")]);
+        let input_val = dom.push_element(
+            body,
+            "input",
+            &[("type", "text"), ("placeholder", "hi"), ("value", "hello")],
+        );
+        let input_ro = dom.push_element(body, "input", &[("type", "text"), ("readonly", "")]);
+        let p_ro = dom.push_element(body, "p", &[]);
+        let p_ce = dom.push_element(body, "p", &[("contenteditable", "")]);
+        let a_sib = dom.push_element(body, "a", &[("href", "#")]);
+        let _em = dom.push_element(body, "em", &[]);
+        let _span = dom.push_element(body, "span", &[]);
+        dom.finalize_tree();
+
+        let css = r#"
+            #target {
+                background-color: #008000;
+                @media all {}
+                margin-top: 1px;
+                .whatever {}
+                font-size: 60px;
+            }
+            :placeholder-shown { background-color: #ffff00; }
+            body :read-write { background-color: #00ff00; }
+            body :read-only { margin-top: 4px; }
+            a:has(~ span) { color: #ffa500; }
+            a:has(::after) { font-size: 99px; }
+        "#;
+
+        let table = compute_styles_from_css(
+            &dom,
+            &[css],
+            Viewport::default(),
+            InteractionState::default(),
+        );
+
+        assert_eq!(table.box_style(target).background_color, Color::rgb(0, 0x80, 0));
+        assert_eq!(table.box_style(target).margin_top().to_px_raw(), Some(1.0));
+        assert_eq!(table.inherited(target).font_size, 60.0);
+
+        assert_eq!(table.box_style(input_ph).background_color, Color::rgb(0, 0xff, 0));
+        assert_eq!(table.box_style(input_val).background_color, Color::rgb(0, 0xff, 0));
+        assert_eq!(table.box_style(input_ro).margin_top().to_px_raw(), Some(4.0));
+        assert_eq!(table.box_style(p_ro).margin_top().to_px_raw(), Some(4.0));
+        assert_eq!(table.box_style(p_ce).background_color, Color::rgb(0, 0xff, 0));
+
+        assert_eq!(table.inherited(a_sib).color, Color::rgb(0xff, 0xa5, 0));
+        assert_ne!(table.inherited(a_sib).font_size, 99.0);
+    }
 }
