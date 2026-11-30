@@ -168,6 +168,8 @@ pub struct LayoutContext<'a> {
     pub forced_border_height: Option<f32>,
     /// Floats currently active in the enclosing Block Formatting Context.
     pub active_floats: Vec<ActiveFloat>,
+    /// Nearest ancestor scrollport `[x, y, w, h]` for `position: sticky` percentage insets.
+    pub scrollport: Option<[f32; 4]>,
 }
 
 pub const MAX_LAYOUT_DEPTH: u32 = 128;
@@ -194,6 +196,7 @@ impl<'a> LayoutContext<'a> {
             forced_border_width: None,
             forced_border_height: None,
             active_floats: Vec::new(),
+            scrollport: None,
         }
     }
 

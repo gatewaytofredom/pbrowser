@@ -194,6 +194,18 @@ impl FormattingContext for BlockFC {
             ctx.containing_block = [pad_x, pad_y, pad_w, pad_h];
         }
 
+        let prev_scrollport = ctx.scrollport;
+        if style.overflow != css::Overflow::Visible {
+            let pad_x = border_x + edges.border[BoxStyle::LEFT];
+            let pad_y = border_y + edges.border[BoxStyle::TOP];
+            let pad_w = (border_w - edges.border[BoxStyle::LEFT] - edges.border[BoxStyle::RIGHT])
+                .max(0.0);
+            let pad_h = definite_content_h
+                .map(|ch| ch + edges.padding[BoxStyle::TOP] + edges.padding[BoxStyle::BOTTOM])
+                .unwrap_or(prev_cb[3]);
+            ctx.scrollport = Some([pad_x, pad_y, pad_w, pad_h]);
+        }
+
         // Establish an independent float scope if this box is a BFC root (CSS 2.1 §9.4.1).
         let is_bfc = ctx.establishes_bfc(node);
         let floats_before = ctx.active_floats.len();
@@ -353,6 +365,7 @@ impl FormattingContext for BlockFC {
         }
 
         ctx.containing_block = prev_cb;
+        ctx.scrollport = prev_scrollport;
 
         // Patch reserved background/border/clip heights in-place.
         if let Some(idx) = bg_idx
@@ -402,6 +415,45 @@ impl FormattingContext for BlockFC {
                             .map(|b| -b)
                     })
                     .unwrap_or(0.0);
+                if dx != 0.0 || dy != 0.0 {
+                    translate_layout_range(&mut ctx.arena, rect_start, cmd_start, dx, dy);
+                    final_border_box[0] += dx;
+                    final_border_box[1] += dy;
+                }
+            }
+        } else if style.position == Position::Sticky {
+            let inset = ctx.styles.inset_style(node);
+            if !inset.is_all_auto() {
+                let sp = ctx.scrollport.unwrap_or(ctx.containing_block);
+                let cb = ctx.containing_block;
+                let mut dx = 0.0f32;
+                let mut dy = 0.0f32;
+                if let Some(t) = inset.top().resolve(sp[3]) {
+                    let min_y = sp[1] + t;
+                    if final_border_box[1] < min_y {
+                        let max_y = (cb[1] + cb[3] - final_border_box[3]).max(final_border_box[1]);
+                        dy = min_y.min(max_y) - final_border_box[1];
+                    }
+                } else if let Some(b) = inset.bottom().resolve(sp[3]) {
+                    let max_y = sp[1] + sp[3] - b - final_border_box[3];
+                    if final_border_box[1] > max_y {
+                        let min_y = cb[1].min(final_border_box[1]);
+                        dy = max_y.max(min_y) - final_border_box[1];
+                    }
+                }
+                if let Some(l) = inset.left().resolve(sp[2]) {
+                    let min_x = sp[0] + l;
+                    if final_border_box[0] < min_x {
+                        let max_x = (cb[0] + cb[2] - final_border_box[2]).max(final_border_box[0]);
+                        dx = min_x.min(max_x) - final_border_box[0];
+                    }
+                } else if let Some(r) = inset.right().resolve(sp[2]) {
+                    let max_x = sp[0] + sp[2] - r - final_border_box[2];
+                    if final_border_box[0] > max_x {
+                        let min_x = cb[0].min(final_border_box[0]);
+                        dx = max_x.max(min_x) - final_border_box[0];
+                    }
+                }
                 if dx != 0.0 || dy != 0.0 {
                     translate_layout_range(&mut ctx.arena, rect_start, cmd_start, dx, dy);
                     final_border_box[0] += dx;
