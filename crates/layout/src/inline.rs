@@ -1275,7 +1275,7 @@ fn place_and_paint_line(
     while i < line.len() {
         match &line[i] {
             InlineItem::Text {
-                node_id,
+                node_id: _,
                 text,
                 font_id,
                 font_size,
@@ -1298,7 +1298,6 @@ fn place_and_paint_line(
                 let mut j = i + 1;
                 while j < line.len() {
                     if let InlineItem::Text {
-                        node_id: n2,
                         text: t2,
                         font_id: f2,
                         font_size: s2,
@@ -1310,7 +1309,6 @@ fn place_and_paint_line(
                         width: w2,
                         ..
                     } = &line[j]
-                        && *n2 == *node_id
                         && *f2 == *font_id
                         && (*s2 - *font_size).abs() < 0.01
                         && *c2 == *color
@@ -1328,9 +1326,15 @@ fn place_and_paint_line(
                 }
 
                 let rect = [start_x, y, total_w, line_h];
-                ctx.arena.push_box(*node_id, rect);
-                // Also expand enclosing inline ancestors' bounding boxes (e.g. `<a>`).
-                record_inline_ancestors(ctx, *node_id, rect);
+                let mut k_x = start_x;
+                for item in &line[i..j] {
+                    if let InlineItem::Text { node_id: nk, width: wk, .. } = item {
+                        let rk = [k_x, y, *wk, line_h];
+                        ctx.arena.push_box(*nk, rk);
+                        record_inline_ancestors(ctx, *nk, rk);
+                        k_x += *wk;
+                    }
+                }
 
                 if *visible {
                     if !bg_color.is_transparent() {

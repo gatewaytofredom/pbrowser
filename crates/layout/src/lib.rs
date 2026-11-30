@@ -1481,4 +1481,102 @@ mod tests {
             "anonymous-row table-cell <li>s should advance left-to-right: {r_li1:?}, {r_li2:?}, {r_li3:?}"
         );
     }
+
+    #[test]
+    fn disabled_button_empty_size_honors_borders() {
+        let mut dom = DomArena::new();
+        let doc = dom.push_document();
+        let html = dom.push_element(doc, "html", &[]);
+        let body = dom.push_element(html, "body", &[]);
+        let btn = dom.push_element(body, "button", &[("disabled", "")]);
+        dom.finalize_tree();
+
+        let css = "button { padding: 0; border: 50px solid green; }";
+        let vp = Viewport {
+            width: 800.0,
+            height: 600.0,
+        };
+        let styles = compute_styles_from_css(&dom, &[css], vp, InteractionState::default());
+        let layout = layout_document(&dom, &styles, vp, test_fonts(), &ImageSizes::new());
+
+        let btn_rect = layout.rect_of(btn);
+        assert_eq!(btn_rect[2], 100.0, "expected 100px width for 50px borders on empty button");
+        assert_eq!(btn_rect[3], 100.0, "expected 100px height for 50px borders on empty button");
+    }
+
+    #[test]
+    fn float_negative_margin_beside_formatting_context() {
+        let mut dom = DomArena::new();
+        let doc = dom.push_document();
+        let html = dom.push_element(doc, "html", &[]);
+        let body = dom.push_element(html, "body", &[]);
+        let container = dom.push_element(body, "div", &[("class", "container")]);
+        let fl = dom.push_element(container, "div", &[("class", "float"), ("style", "margin-left: -50px")]);
+        let beside = dom.push_element(container, "div", &[("class", "beside"), ("style", "display: flow-root")]);
+        dom.finalize_tree();
+
+        let css = r#"
+            body { margin: 0; padding-left: 200px; }
+            .container { display: flow-root; width: 300px; }
+            .float { float: left; width: 125px; height: 60px; background: blue; }
+            .beside { display: flow-root; height: 40px; background: green; }
+        "#;
+        let vp = Viewport {
+            width: 800.0,
+            height: 600.0,
+        };
+        let styles = compute_styles_from_css(&dom, &[css], vp, InteractionState::default());
+        let layout = layout_document(&dom, &styles, vp, test_fonts(), &ImageSizes::new());
+
+        let fl_rect = layout.rect_of(fl);
+        let beside_rect = layout.rect_of(beside);
+        assert_eq!(fl_rect[0], 150.0, "float border box x should be 200 - 50 = 150");
+        assert_eq!(fl_rect[2], 125.0, "float width should be 125");
+        assert_eq!(beside_rect[0], 275.0, "beside box x should be at float right margin 275");
+        assert_eq!(beside_rect[2], 225.0, "beside box width should be 300 - 75 = 225");
+    }
+
+    #[test]
+    fn table_collapsed_borders_colgroup_resolution() {
+        let mut dom = DomArena::new();
+        let doc = dom.push_document();
+        let html = dom.push_element(doc, "html", &[]);
+        let body = dom.push_element(html, "body", &[]);
+        let tbl = dom.push_element(body, "table", &[]);
+        let cg1 = dom.push_element(tbl, "colgroup", &[("class", "left-pair")]);
+        let _ = dom.push_element(cg1, "col", &[]);
+        let _ = dom.push_element(cg1, "col", &[]);
+        let cg2 = dom.push_element(tbl, "colgroup", &[("class", "right-single")]);
+        let _ = dom.push_element(cg2, "col", &[]);
+        let tr = dom.push_element(tbl, "tr", &[]);
+        let _td1 = dom.push_element(tr, "td", &[]);
+        let _td2 = dom.push_element(tr, "td", &[]);
+        let _td3 = dom.push_element(tr, "td", &[]);
+        dom.finalize_tree();
+
+        let css = r#"
+            table { border-collapse: collapse; width: 300px; }
+            td { height: 40px; padding: 0; }
+            colgroup.left-pair { border: 4px solid #4B0082; }
+            colgroup.right-single { border: 6px solid #FFA500; }
+        "#;
+        let vp = Viewport {
+            width: 800.0,
+            height: 600.0,
+        };
+        let styles = compute_styles_from_css(&dom, &[css], vp, InteractionState::default());
+        let layout = layout_document(&dom, &styles, vp, test_fonts(), &ImageSizes::new());
+
+        let border_cmds: Vec<_> = layout
+            .display_list
+            .iter()
+            .filter_map(|c| match c {
+                DrawCmd::BorderRect { rect, widths, styles, color, .. } => {
+                    Some((*rect, *widths, *styles, *color))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(!border_cmds.is_empty(), "expected border commands generated from colgroup");
+    }
 }
