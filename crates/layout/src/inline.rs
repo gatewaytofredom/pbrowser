@@ -94,6 +94,8 @@ enum InlineItem {
     },
     /// Horizontal padding/border/margin space injected at start/end of inline element.
     InlineGap { width: f32, bg_color: Color },
+    /// Zero-width marker recording the inline static position of an out-of-flow element.
+    AbsPosAnchor { node_id: NodeId },
 }
 
 impl InlineFC {
@@ -120,6 +122,21 @@ impl InlineFC {
         y: f32,
         max_width: f32,
         text_align: TextAlign,
+    ) -> f32 {
+        let mut anchors = Vec::new();
+        Self::layout_run_with_abs(ctx, owner, nodes, x, y, max_width, text_align, &mut anchors)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn layout_run_with_abs(
+        ctx: &mut LayoutContext<'_>,
+        owner: Option<NodeId>,
+        nodes: &[NodeId],
+        x: f32,
+        y: f32,
+        max_width: f32,
+        text_align: TextAlign,
+        abs_anchors: &mut Vec<(NodeId, f32, f32)>,
     ) -> f32 {
         let max_width = max_width.max(1.0);
         let mut items = Vec::new();
@@ -311,12 +328,24 @@ impl InlineFC {
                             cur_line.push(items[idx].clone());
                             idx += 1;
                         }
+                        InlineItem::AbsPosAnchor { .. } => {
+                            cur_line.push(items[idx].clone());
+                            idx += 1;
+                        }
                     }
                 }
 
                 trim_line_trailing_space(&mut cur_line);
                 if !cur_line.is_empty() {
-                    let lh = place_and_paint_line(ctx, &cur_line, line_x, cur_y, avail_w, text_align);
+                    let lh = place_and_paint_line(
+                        ctx,
+                        &cur_line,
+                        line_x,
+                        cur_y,
+                        avail_w,
+                        text_align,
+                        abs_anchors,
+                    );
                     cur_y += lh;
                 }
             }
@@ -454,6 +483,9 @@ impl InlineFC {
                     cur_w += width;
                     cur_line.push(item);
                 }
+                InlineItem::AbsPosAnchor { .. } => {
+                    cur_line.push(item);
+                }
             }
         }
 
@@ -467,7 +499,8 @@ impl InlineFC {
         // Paint each line and advance Y.
         let mut cur_y = y;
         for line in lines {
-            let line_h = place_and_paint_line(ctx, &line, x, cur_y, max_width, text_align);
+            let line_h =
+                place_and_paint_line(ctx, &line, x, cur_y, max_width, text_align, abs_anchors);
             cur_y += line_h;
         }
 
@@ -595,6 +628,7 @@ impl InlineFC {
                 InlineItem::InlineGap { width, .. } => {
                     line_w += width;
                 }
+                InlineItem::AbsPosAnchor { .. } => {}
             }
         }
 
@@ -667,10 +701,11 @@ fn collect_inline_items(
             let style = ctx.styles.box_style(node);
             let inh = ctx.styles.inherited(node);
 
-            if ctx.is_visually_hidden_sr_only(node)
-                || style.opacity == 0
-                || style.is_out_of_flow_positioned()
-            {
+            if ctx.is_visually_hidden_sr_only(node) || style.opacity == 0 {
+                return;
+            }
+            if style.is_out_of_flow_positioned() {
+                out.push(InlineItem::AbsPosAnchor { node_id: node });
                 return;
             }
 
@@ -1155,6 +1190,7 @@ fn place_and_paint_line(
     y: f32,
     max_width: f32,
     text_align: TextAlign,
+    abs_anchors: &mut Vec<(NodeId, f32, f32)>,
 ) -> f32 {
     // 1. Compute total line width and height (laying out any inline-blocks first to learn height).
     let mut line_w = 0.0f32;
@@ -1200,6 +1236,7 @@ fn place_and_paint_line(
             InlineItem::InlineGap { width, .. } => {
                 line_w += *width;
             }
+            InlineItem::AbsPosAnchor { .. } => {}
         }
     }
 
@@ -1448,6 +1485,10 @@ fn place_and_paint_line(
                     });
                 }
                 cur_x += *width;
+                i += 1;
+            }
+            InlineItem::AbsPosAnchor { node_id } => {
+                abs_anchors.push((*node_id, cur_x, y));
                 i += 1;
             }
         }

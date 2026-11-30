@@ -9,9 +9,10 @@ use css::{BoxSizing, BoxStyle, Display, Overflow, Position, Visibility};
 use crate::display_list::DrawCmd;
 use crate::fc::{
     BoxEdges, FormattingContext, IntrinsicSizes, LayoutConstraints, LayoutContext, LayoutOutput,
-    apply_opacity, clamp_width, dispatch_layout, dispatch_measure_intrinsic, layout_abspos_child,
-    resolve_block_horizontal, resolve_content_width, resolve_definite_content_height,
-    resolve_final_content_height, resolve_height_length, translate_layout_range,
+    apply_opacity, apply_subtree_opacity, clamp_width, dispatch_layout,
+    dispatch_measure_intrinsic, layout_abspos_child, resolve_block_horizontal,
+    resolve_content_width, resolve_definite_content_height, resolve_final_content_height,
+    resolve_height_length, sort_display_list_by_stacking, stacking_key, translate_layout_range,
 };
 use crate::inline::InlineFC;
 
@@ -210,9 +211,10 @@ impl FormattingContext for FlexFC {
 
         let children: Vec<NodeId> = ctx.dom.children(node).collect();
         let mut items: Vec<FlexItem> = Vec::with_capacity(children.len());
-        let mut abs_children: Vec<NodeId> = Vec::new();
+        let mut abs_children: Vec<(NodeId, usize)> = Vec::new();
+        let mut item_orders: Vec<usize> = Vec::with_capacity(children.len());
 
-        for child in children {
+        for (order, child) in children.into_iter().enumerate() {
             if ctx.is_not_rendered(child) {
                 continue;
             }
@@ -246,11 +248,12 @@ impl FormattingContext for FlexFC {
                         m_main_start_auto: false,
                         m_main_end_auto: false,
                     });
+                    item_orders.push(order);
                 }
                 NodeKind::Element => {
                     let c_style = *ctx.styles.box_style(child);
                     if c_style.is_out_of_flow_positioned() {
-                        abs_children.push(child);
+                        abs_children.push((child, order));
                         continue;
                     }
                     let c_edges = BoxEdges::resolve(&c_style, content_w);
@@ -266,15 +269,19 @@ impl FormattingContext for FlexFC {
                         definite_content_h,
                     );
                     items.push(item);
+                    item_orders.push(order);
                 }
                 NodeKind::Document | NodeKind::Comment => {}
             }
         }
 
+        let children_cmd_start = ctx.arena.display_list.len();
+        let mut paint_slices: Vec<(usize, usize, i8, i32, usize)> = Vec::new();
         let auto_content_h = if is_row {
             layout_row_flex(
                 ctx,
                 &mut items,
+                &item_orders,
                 container_flex,
                 content_x,
                 content_y,
@@ -282,11 +289,13 @@ impl FormattingContext for FlexFC {
                 definite_content_h,
                 main_gap,
                 cross_gap,
+                &mut paint_slices,
             )
         } else {
             layout_column_flex(
                 ctx,
                 &mut items,
+                &item_orders,
                 container_flex,
                 content_x,
                 content_y,
@@ -294,6 +303,7 @@ impl FormattingContext for FlexFC {
                 definite_content_h,
                 main_gap,
                 cross_gap,
+                &mut paint_slices,
             )
         };
 
@@ -325,7 +335,7 @@ impl FormattingContext for FlexFC {
                 prev_cb
             };
             ctx.containing_block = container_cb;
-            for abs_child in abs_children {
+            for (abs_child, order) in abs_children {
                 let c_pos = ctx.styles.box_style(abs_child).position;
                 let cb = if c_pos == Position::Fixed {
                     [
@@ -337,8 +347,19 @@ impl FormattingContext for FlexFC {
                 } else {
                     container_cb
                 };
+                let (layer, z) = stacking_key(ctx, abs_child, false);
+                let abs_cmd_start = ctx.arena.display_list.len();
                 layout_abspos_child(ctx, abs_child, cb, (content_x, content_y));
+                let abs_cmd_end = ctx.arena.display_list.len();
+                if abs_cmd_end > abs_cmd_start {
+                    paint_slices.push((abs_cmd_start, abs_cmd_end, layer, z, order));
+                }
             }
+        }
+
+        sort_display_list_by_stacking(&mut ctx.arena.display_list, children_cmd_start, &mut paint_slices);
+        if style.opacity > 0 && style.opacity < 255 {
+            apply_subtree_opacity(&mut ctx.arena.display_list[children_cmd_start..], style.opacity);
         }
 
         ctx.containing_block = prev_cb;
@@ -779,6 +800,7 @@ fn justify_offsets(justify: JustifyContent, remaining: f32, count: usize) -> (f3
 fn layout_row_flex(
     ctx: &mut LayoutContext<'_>,
     items: &mut [FlexItem],
+    item_orders: &[usize],
     container_flex: FlexStyle,
     content_x: f32,
     content_y: f32,
@@ -786,6 +808,7 @@ fn layout_row_flex(
     definite_h: Option<f32>,
     main_gap: f32,
     cross_gap: f32,
+    paint_slices: &mut Vec<(usize, usize, i8, i32, usize)>,
 ) -> f32 {
     let lines = build_flex_lines(items, container_flex.wrap, content_w, main_gap);
     let single_line = lines.len() == 1;
@@ -796,6 +819,7 @@ fn layout_row_flex(
         if line_idx > 0 {
             cur_y += cross_gap;
         }
+        let range_start = range.start;
         let line_slice = &mut items[range];
         resolve_flexible_lengths(line_slice, content_w, main_gap);
 
@@ -878,6 +902,10 @@ fn layout_row_flex(
                     m_bottom: item.m_cross_end,
                     auto_height: true,
                 });
+                let cmd_end = ctx.arena.display_list.len();
+                if cmd_end > cmd_start {
+                    paint_slices.push((cmd_start, cmd_end, 0, 0, item_orders[range_start + idx]));
+                }
             } else {
                 // `BlockFC` / `FlexFC` add `edges.margin_left`, which is `0.0` when `margin-left: auto`,
                 // so offset `x` explicitly by the resolved auto margin on the main axis.
@@ -927,6 +955,11 @@ fn layout_row_flex(
                     m_bottom: item.m_cross_end,
                     auto_height: item.style.height.is_auto(),
                 });
+                let cmd_end = ctx.arena.display_list.len();
+                if cmd_end > cmd_start {
+                    let (layer, z) = stacking_key(ctx, item.node, true);
+                    paint_slices.push((cmd_start, cmd_end, layer, z, item_orders[range_start + idx]));
+                }
             }
 
             cur_x += item.outer_final_main();
@@ -1009,6 +1042,7 @@ fn layout_row_flex(
 fn layout_column_flex(
     ctx: &mut LayoutContext<'_>,
     items: &mut [FlexItem],
+    item_orders: &[usize],
     container_flex: FlexStyle,
     content_x: f32,
     content_y: f32,
@@ -1016,6 +1050,7 @@ fn layout_column_flex(
     definite_h: Option<f32>,
     main_gap: f32,
     _cross_gap: f32,
+    paint_slices: &mut Vec<(usize, usize, i8, i32, usize)>,
 ) -> f32 {
     if items.is_empty() {
         return 0.0;
@@ -1119,6 +1154,16 @@ fn layout_column_flex(
             ctx.arena.rects[box_slot] = out.border_box;
             out.border_box[3]
         };
+
+        let item_cmd_end = ctx.arena.display_list.len();
+        if item_cmd_end > item_cmd_start {
+            let (layer, z) = if item.is_text {
+                (0, 0)
+            } else {
+                stacking_key(ctx, item.node, true)
+            };
+            paint_slices.push((item_cmd_start, item_cmd_end, layer, z, item_orders[idx]));
+        }
 
         let outer_h = item.m_main_start + used_h + item.m_main_end;
         cur_y += outer_h;

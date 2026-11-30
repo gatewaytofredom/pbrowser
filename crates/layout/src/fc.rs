@@ -431,6 +431,90 @@ pub fn apply_opacity(color: Color, opacity: u8) -> Color {
     Color::rgba(color.r, color.g, color.b, a)
 }
 
+/// Multiplies the alpha channel of all paint commands in `cmds` by `opacity / 255`.
+pub(crate) fn apply_subtree_opacity(cmds: &mut [DrawCmd], opacity: u8) {
+    if opacity == 255 {
+        return;
+    }
+    for cmd in cmds {
+        match cmd {
+            DrawCmd::FillRect { color, .. }
+            | DrawCmd::BorderRect { color, .. }
+            | DrawCmd::DrawText { color, .. }
+            | DrawCmd::DrawLine { color, .. } => {
+                *color = apply_opacity(*color, opacity);
+            }
+            DrawCmd::DrawImage { .. }
+            | DrawCmd::DrawSvg { .. }
+            | DrawCmd::PushClip { .. }
+            | DrawCmd::PopClip => {}
+        }
+    }
+}
+
+/// Returns the CSS stacking context sort key `(layer, z_index)` for `node`.
+/// - `(-1, z)` for negative `z-index` stacking contexts
+/// - `(0, 0)` for non-positioned normal-flow boxes/floats
+/// - `(1, 0)` for positioned `z-index: auto`/`0`, `transform`, or `opacity < 1` stacking contexts
+/// - `(2, z)` for positive `z-index` stacking contexts
+#[inline]
+pub(crate) fn stacking_key(
+    ctx: &LayoutContext<'_>,
+    node: NodeId,
+    is_flex_or_grid_item: bool,
+) -> (i8, i32) {
+    if ctx.dom.kind(node) != NodeKind::Element {
+        return (0, 0);
+    }
+    let style = ctx.styles.box_style(node);
+    let z_opt = ctx.styles.z_index(node);
+    let creates_ctx = style.has_transform()
+        || style.opacity < 255
+        || (style.position != css::Position::Static && z_opt.is_some())
+        || (is_flex_or_grid_item && z_opt.is_some());
+    if let Some(z) = z_opt
+        && creates_ctx
+    {
+        if z < 0 {
+            return (-1, z);
+        } else if z > 0 {
+            return (2, z);
+        } else {
+            return (1, 0);
+        }
+    }
+    if style.position != css::Position::Static || style.has_transform() || style.opacity < 255 {
+        return (1, 0);
+    }
+    (0, 0)
+}
+
+/// Reorders contiguous `display_list[base_cmd..]` slices according to `(layer, z_index, dom_order)`.
+pub(crate) fn sort_display_list_by_stacking(
+    display_list: &mut Vec<DrawCmd>,
+    base_cmd: usize,
+    slices: &mut [(usize, usize, i8, i32, usize)],
+) {
+    if slices.len() <= 1 {
+        return;
+    }
+    let needs_sort = slices
+        .windows(2)
+        .any(|w| (w[0].2, w[0].3, w[0].4) > (w[1].2, w[1].3, w[1].4));
+    if !needs_sort {
+        return;
+    }
+    slices.sort_by_key(|&(_, _, layer, z, order)| (layer, z, order));
+    let tail = display_list.split_off(base_cmd);
+    let mut reordered = Vec::with_capacity(tail.len());
+    for &(start, end, _, _, _) in slices.iter() {
+        if end > start {
+            reordered.extend(tail[start - base_cmd..end - base_cmd].iter().cloned());
+        }
+    }
+    display_list.extend(reordered);
+}
+
 /// Resolves a CSS length (width/min-width/max-width) to a content-box width.
 pub fn resolve_content_width(
     style: &BoxStyle,
