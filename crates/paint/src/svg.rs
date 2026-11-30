@@ -55,8 +55,10 @@ pub fn rasterize_svg(
     let (vb_x, vb_y, vb_w, vb_h) = match view_box {
         Some((x, y, w, h)) if w > 0.0 && h > 0.0 => (x, y, w, h),
         _ => {
-            let w = attr_w.filter(|&v| v > 0.0).unwrap_or(DEFAULT_DIM as f32);
-            let h = attr_h.filter(|&v| v > 0.0).unwrap_or(DEFAULT_DIM as f32);
+            let fallback_w = if target_w > 0 { target_w as f32 } else { DEFAULT_DIM as f32 };
+            let fallback_h = if target_h > 0 { target_h as f32 } else { DEFAULT_DIM as f32 };
+            let w = attr_w.filter(|&v| v > 0.0).unwrap_or(fallback_w);
+            let h = attr_h.filter(|&v| v > 0.0).unwrap_or(fallback_h);
             (0.0, 0.0, w, h)
         }
     };
@@ -139,8 +141,10 @@ pub fn rasterize_svg_region(
     let (vb_x, vb_y, vb_w, vb_h) = match view_box {
         Some((x, y, w, h)) if w > 0.0 && h > 0.0 => (x, y, w, h),
         _ => {
-            let w = attr_w.filter(|&v| v > 0.0).unwrap_or(DEFAULT_DIM as f32);
-            let h = attr_h.filter(|&v| v > 0.0).unwrap_or(DEFAULT_DIM as f32);
+            let fallback_w = if tile_w > 0.0 { tile_w } else { DEFAULT_DIM as f32 };
+            let fallback_h = if tile_h > 0.0 { tile_h } else { DEFAULT_DIM as f32 };
+            let w = attr_w.filter(|&v| v > 0.0).unwrap_or(fallback_w);
+            let h = attr_h.filter(|&v| v > 0.0).unwrap_or(fallback_h);
             (0.0, 0.0, w, h)
         }
     };
@@ -1673,6 +1677,154 @@ fn parse_number_list(s: &str) -> Vec<f32> {
 // Tree traversal & shape rendering
 // ---------------------------------------------------------------------------
 
+fn extract_filter_id(node: &XmlNode) -> Option<&str> {
+    if let Some(val) = node.attr("filter")
+        && let Some((id, _)) = parse_url_paint_ref(val)
+    {
+        return Some(id);
+    }
+    if let Some(style) = node.attr("style") {
+        for decl in style.split(';') {
+            if let Some((k, v)) = decl.split_once(':')
+                && k.trim().eq_ignore_ascii_case("filter")
+                && let Some((id, _)) = parse_url_paint_ref(v.trim())
+            {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(c: f32) -> f32 {
+    if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn parse_fe_color_matrix(node: &XmlNode) -> [f32; 20] {
+    let kind = node.attr("type").map(str::trim).unwrap_or("matrix");
+    let vals: Vec<f32> = node
+        .attr("values")
+        .unwrap_or("")
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<f32>().ok())
+        .collect();
+
+    if kind.eq_ignore_ascii_case("luminanceToAlpha") {
+        return [
+            0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0,
+            0.2125, 0.7154, 0.0721, 0.0, 0.0,
+        ];
+    }
+    if kind.eq_ignore_ascii_case("saturate") {
+        let s = vals.first().copied().unwrap_or(1.0);
+        return [
+            0.213 + 0.787 * s, 0.715 - 0.715 * s, 0.072 - 0.072 * s, 0.0, 0.0,
+            0.213 - 0.213 * s, 0.715 + 0.285 * s, 0.072 - 0.072 * s, 0.0, 0.0,
+            0.213 - 0.213 * s, 0.715 - 0.715 * s, 0.072 + 0.928 * s, 0.0, 0.0,
+            0.0,               0.0,               0.0,               1.0, 0.0,
+        ];
+    }
+    if kind.eq_ignore_ascii_case("hueRotate") {
+        let rad = vals.first().copied().unwrap_or(0.0).to_radians();
+        let (sin, cos) = rad.sin_cos();
+        return [
+            0.213 + cos * 0.787 - sin * 0.213, 0.715 - cos * 0.715 - sin * 0.715, 0.072 - cos * 0.072 + sin * 0.928, 0.0, 0.0,
+            0.213 - cos * 0.213 + sin * 0.143, 0.715 + cos * 0.285 + sin * 0.140, 0.072 - cos * 0.072 - sin * 0.283, 0.0, 0.0,
+            0.213 - cos * 0.213 - sin * 0.787, 0.715 - cos * 0.715 + sin * 0.715, 0.072 + cos * 0.928 + sin * 0.072, 0.0, 0.0,
+            0.0,                               0.0,                               0.0,                               1.0, 0.0,
+        ];
+    }
+    if vals.len() >= 20 {
+        let mut m = [0.0f32; 20];
+        m.copy_from_slice(&vals[..20]);
+        return m;
+    }
+    [
+        1.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 1.0, 0.0,
+    ]
+}
+
+fn apply_filter_and_blend(
+    ctx: &SvgContext<'_>,
+    filter_node: &XmlNode,
+    canvas: &mut Canvas,
+    element: &mut Canvas,
+) {
+    let filter_srgb = filter_node
+        .attr("color-interpolation-filters")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("sRGB"));
+
+    for &child_idx in &filter_node.children {
+        let prim = &ctx.nodes[child_idx];
+        if prim.tag != "fecolormatrix" {
+            continue;
+        }
+        let m = parse_fe_color_matrix(prim);
+        let is_srgb = prim
+            .attr("color-interpolation-filters")
+            .map(|v| v.trim().eq_ignore_ascii_case("sRGB"))
+            .unwrap_or(filter_srgb);
+
+        for px in element.rgba.as_chunks_mut::<4>().0 {
+            let mut r = px[0] as f32 / 255.0;
+            let mut g = px[1] as f32 / 255.0;
+            let mut b = px[2] as f32 / 255.0;
+            let a = px[3] as f32 / 255.0;
+            if !is_srgb {
+                r = srgb_to_linear(r);
+                g = srgb_to_linear(g);
+                b = srgb_to_linear(b);
+            }
+            let nr = (m[0] * r + m[1] * g + m[2] * b + m[3] * a + m[4]).clamp(0.0, 1.0);
+            let ng = (m[5] * r + m[6] * g + m[7] * b + m[8] * a + m[9]).clamp(0.0, 1.0);
+            let nb = (m[10] * r + m[11] * g + m[12] * b + m[13] * a + m[14]).clamp(0.0, 1.0);
+            let na = (m[15] * r + m[16] * g + m[17] * b + m[18] * a + m[19]).clamp(0.0, 1.0);
+            let (or, og, ob) = if is_srgb {
+                (nr, ng, nb)
+            } else {
+                (linear_to_srgb(nr), linear_to_srgb(ng), linear_to_srgb(nb))
+            };
+            px[0] = (or * 255.0).round() as u8;
+            px[1] = (og * 255.0).round() as u8;
+            px[2] = (ob * 255.0).round() as u8;
+            px[3] = (na * 255.0).round() as u8;
+        }
+    }
+
+    let len = element.rgba.len().min(canvas.rgba.len());
+    for off in (0..len).step_by(4) {
+        let a = element.rgba[off + 3];
+        if a == 0 {
+            continue;
+        }
+        let src = [
+            element.rgba[off],
+            element.rgba[off + 1],
+            element.rgba[off + 2],
+            a,
+        ];
+        blend_rgba_pixel(&mut canvas.rgba[off..off + 4], src, 1.0);
+    }
+}
+
 fn extract_mask_id(node: &XmlNode) -> Option<&str> {
     if let Some(val) = node.attr("mask")
         && let Some((id, _)) = parse_url_paint_ref(val)
@@ -1807,6 +1959,23 @@ fn render_node(
         }
 
         apply_mask_and_blend(canvas, &element_canvas, &mask_canvas, is_alpha);
+        return;
+    }
+
+    if let Some(filter_id) = extract_filter_id(node)
+        && let Some(&filter_idx) = ctx.by_id.get(filter_id)
+    {
+        let mut element_canvas = Canvas::new(canvas.width, canvas.height);
+        render_node_content(
+            ctx,
+            idx,
+            style,
+            current_color,
+            &mut element_canvas,
+            depth,
+            use_depth,
+        );
+        apply_filter_and_blend(ctx, &ctx.nodes[filter_idx], canvas, &mut element_canvas);
         return;
     }
 
