@@ -132,6 +132,10 @@ pub enum ContentSpec {
     None,
     Normal,
     Text(Arc<str>),
+    Attr {
+        name: Arc<str>,
+        fallback: Option<Arc<str>>,
+    },
 }
 
 /// Unresolved CSS `background-image` specification.
@@ -141,13 +145,15 @@ pub enum BackgroundImageSpec {
     Url(Arc<str>),
     LinearGradient {
         angle_deg: f32,
-        stops: Arc<[(Color, Option<LengthSpec>)]>,
+        repeating: bool,
+        stops: Arc<[(ColorSpec, Option<LengthSpec>)]>,
     },
     RadialGradient {
         cx: LengthSpec,
         cy: LengthSpec,
         is_circle: bool,
-        stops: Arc<[(Color, Option<LengthSpec>)]>,
+        repeating: bool,
+        stops: Arc<[(ColorSpec, Option<LengthSpec>)]>,
     },
 }
 
@@ -951,6 +957,40 @@ fn parse_content_value(val: &str) -> Option<ContentSpec> {
     if tokens.is_empty() {
         return None;
     }
+    if tokens.len() == 1 {
+        let tok = tokens[0];
+        let low = tok.to_ascii_lowercase();
+        if low.starts_with("attr(") && tok.ends_with(')') {
+            let inner = tok[5..tok.len() - 1].trim();
+            if let Some(comma) = inner.find(',') {
+                let name = inner[..comma].trim();
+                let fb_raw = inner[comma + 1..].trim();
+                let fb_bytes = fb_raw.as_bytes();
+                let fallback = if fb_bytes.len() >= 2
+                    && ((fb_bytes[0] == b'"' && fb_bytes[fb_bytes.len() - 1] == b'"')
+                        || (fb_bytes[0] == b'\'' && fb_bytes[fb_bytes.len() - 1] == b'\''))
+                {
+                    let mut fb = String::new();
+                    unescape_css_string(&fb_raw[1..fb_raw.len() - 1], &mut fb);
+                    Some(Arc::from(fb))
+                } else {
+                    None
+                };
+                if !name.is_empty() {
+                    return Some(ContentSpec::Attr {
+                        name: Arc::from(name),
+                        fallback,
+                    });
+                }
+            } else if !inner.is_empty() {
+                return Some(ContentSpec::Attr {
+                    name: Arc::from(inner),
+                    fallback: None,
+                });
+            }
+            return None;
+        }
+    }
     let mut out = String::new();
     for tok in tokens {
         // Ignore alt-text syntax `content: "x" / "alt"` after `/`.
@@ -1547,11 +1587,19 @@ pub fn parse_background_image(val: &str) -> Option<BackgroundImageSpec> {
     }
     if low.starts_with("linear-gradient(") && s.ends_with(')') {
         let inner = s["linear-gradient(".len()..s.len() - 1].trim();
-        return parse_linear_gradient(inner);
+        return parse_linear_gradient(inner, false);
+    }
+    if low.starts_with("repeating-linear-gradient(") && s.ends_with(')') {
+        let inner = s["repeating-linear-gradient(".len()..s.len() - 1].trim();
+        return parse_linear_gradient(inner, true);
     }
     if low.starts_with("radial-gradient(") && s.ends_with(')') {
         let inner = s["radial-gradient(".len()..s.len() - 1].trim();
-        return parse_radial_gradient(inner);
+        return parse_radial_gradient(inner, false);
+    }
+    if low.starts_with("repeating-radial-gradient(") && s.ends_with(')') {
+        let inner = s["repeating-radial-gradient(".len()..s.len() - 1].trim();
+        return parse_radial_gradient(inner, true);
     }
     None
 }
@@ -1612,12 +1660,12 @@ fn parse_gradient_angle(tok: &str) -> Option<f32> {
     None
 }
 
-fn parse_gradient_stop(tok: &str) -> Option<(Color, Option<LengthSpec>)> {
+fn parse_gradient_stop(tok: &str) -> Option<(ColorSpec, Option<LengthSpec>)> {
     let parts = split_css_tokens(tok.trim());
     if parts.is_empty() || parts.len() > 2 {
         return None;
     }
-    let color = parse_color(parts[0])?;
+    let color = parse_color_spec(parts[0])?;
     let pos = if parts.len() == 2 {
         Some(parse_length(parts[1], false, false)?)
     } else {
@@ -1626,7 +1674,7 @@ fn parse_gradient_stop(tok: &str) -> Option<(Color, Option<LengthSpec>)> {
     Some((color, pos))
 }
 
-fn parse_linear_gradient(inner: &str) -> Option<BackgroundImageSpec> {
+fn parse_linear_gradient(inner: &str, repeating: bool) -> Option<BackgroundImageSpec> {
     let args = split_func_args(inner);
     if args.len() < 2 {
         return None;
@@ -1645,11 +1693,12 @@ fn parse_linear_gradient(inner: &str) -> Option<BackgroundImageSpec> {
     }
     Some(BackgroundImageSpec::LinearGradient {
         angle_deg,
+        repeating,
         stops: Arc::from(stops),
     })
 }
 
-fn parse_radial_gradient(inner: &str) -> Option<BackgroundImageSpec> {
+fn parse_radial_gradient(inner: &str, repeating: bool) -> Option<BackgroundImageSpec> {
     let args = split_func_args(inner);
     if args.len() < 2 {
         return None;
@@ -1683,6 +1732,7 @@ fn parse_radial_gradient(inner: &str) -> Option<BackgroundImageSpec> {
         cx,
         cy,
         is_circle,
+        repeating,
         stops: Arc::from(stops),
     })
 }

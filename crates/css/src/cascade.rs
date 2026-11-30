@@ -962,6 +962,7 @@ pub fn compute_styles_compiled(
                 // 6. Resolve `::before` and `::after` pseudo-elements if any rules matched.
                 if !scratch.matched_before.is_empty()
                     && let Some(ps) = resolve_pseudo_element(
+                        dom,
                         compiled,
                         &custom_props,
                         node,
@@ -976,6 +977,7 @@ pub fn compute_styles_compiled(
                 }
                 if !scratch.matched_after.is_empty()
                     && let Some(ps) = resolve_pseudo_element(
+                        dom,
                         compiled,
                         &custom_props,
                         node,
@@ -1006,6 +1008,7 @@ pub fn compute_styles_compiled(
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_pseudo_element(
+    dom: &DomArena,
     compiled: &CompiledStylesheet,
     custom_props: &CustomPropertyTable,
     node: NodeId,
@@ -1069,10 +1072,15 @@ fn resolve_pseudo_element(
         }
     }
 
-    // Check winning `content` property: only `ContentSpec::Text` generates a pseudo-element box.
+    // Check winning `content` property: `ContentSpec::Text` or `ContentSpec::Attr` generates a pseudo-element box.
     let content_slot = &scratch.slots[PropertyValue::Content(ContentSpec::Normal).prop_id()];
     let content_text = match content_slot.as_ref().map(|w| &w.value) {
         Some(PropertyValue::Content(ContentSpec::Text(s))) => s.to_string(),
+        Some(PropertyValue::Content(ContentSpec::Attr { name, fallback })) => dom
+            .attr(node, name)
+            .map(str::to_string)
+            .or_else(|| fallback.as_ref().map(|f| f.to_string()))
+            .unwrap_or_default(),
         _ => return None,
     };
 
@@ -1156,7 +1164,9 @@ fn apply_compiled_dynamic_declaration(
     }
 
     match scratch.dyn_decl_cache.get(&cache_key) {
-        Some(CachedDynDecl::Invalid) | None => {}
+        Some(CachedDynDecl::Invalid) | None => {
+            insert_unset_for_property(&mut scratch.slots, name, key);
+        }
         Some(CachedDynDecl::Expanded(pvs)) => {
             for pv in pvs {
                 insert_slot(&mut scratch.slots, pv.clone(), key);
@@ -1196,6 +1206,7 @@ fn apply_dynamic_declaration(
     scratch: &mut CascadeScratch,
 ) {
     let Some(var_resolved) = custom_props.resolve_value(node, raw_value) else {
+        insert_unset_for_property(&mut scratch.slots, name, key);
         return;
     };
     if contains_math_function(&var_resolved) {
@@ -1221,6 +1232,29 @@ fn apply_dynamic_declaration(
             insert_slot(&mut scratch.slots, pv, key);
         }
     }
+}
+
+/// CSS Variables §3: when a `var()` declaration is invalid at computed-value time,
+/// the property must be treated as `unset` (`inherit` for inherited, `initial` for non-inherited)
+/// rather than falling back to earlier declarations.
+fn insert_unset_for_property(
+    slots: &mut [Option<WinningProp>; NUM_PROPERTIES],
+    name: &str,
+    key: CascadeKey,
+) {
+    let pv = match name.to_ascii_lowercase().as_str() {
+        "color" => PropertyValue::Color(ColorSpec::Inherit),
+        "background-color" => PropertyValue::BackgroundColor(ColorSpec::Color(Color::TRANSPARENT)),
+        "border-color" => PropertyValue::BorderColor(ColorSpec::CurrentColor),
+        "font-size" => PropertyValue::FontSize(FontSizeSpec::Inherit),
+        "font-weight" => PropertyValue::FontWeight(FontWeightSpec::Inherit),
+        "display" => PropertyValue::Display(crate::style::Display::Inline),
+        "opacity" => PropertyValue::Opacity(255),
+        "width" => PropertyValue::Width(LengthSpec::Auto),
+        "height" => PropertyValue::Height(LengthSpec::Auto),
+        _ => return,
+    };
+    insert_slot(slots, pv, key);
 }
 
 fn resolve_font_size(
@@ -2488,32 +2522,49 @@ fn resolve_node_style(
                 bg.image = match spec {
                     BackgroundImageSpec::None => BackgroundImage::None,
                     BackgroundImageSpec::Url(u) => BackgroundImage::Url(u.clone()),
-                    BackgroundImageSpec::LinearGradient { angle_deg, stops } => {
-                        BackgroundImage::LinearGradient(LinearGradient {
-                            angle_deg: *angle_deg,
-                            stops: stops
-                                .iter()
-                                .map(|(c, l)| GradientStop {
-                                    color: *c,
+                    BackgroundImageSpec::LinearGradient {
+                        angle_deg,
+                        repeating,
+                        stops,
+                    } => BackgroundImage::LinearGradient(LinearGradient {
+                        angle_deg: *angle_deg,
+                        repeating: *repeating,
+                        stops: stops
+                            .iter()
+                            .map(|(cs, l)| {
+                                let color = match cs {
+                                    ColorSpec::Color(col) => *col,
+                                    ColorSpec::CurrentColor | ColorSpec::Inherit => inh.color,
+                                };
+                                GradientStop {
+                                    color,
                                     position: l.map(|ls| ls.to_compact(em, root_font_size, vp)),
-                                })
-                                .collect(),
-                        })
-                    }
+                                }
+                            })
+                            .collect(),
+                    }),
                     BackgroundImageSpec::RadialGradient {
                         cx,
                         cy,
                         is_circle,
+                        repeating,
                         stops,
                     } => BackgroundImage::RadialGradient(RadialGradient {
                         cx: cx.to_compact(em, root_font_size, vp),
                         cy: cy.to_compact(em, root_font_size, vp),
                         is_circle: *is_circle,
+                        repeating: *repeating,
                         stops: stops
                             .iter()
-                            .map(|(c, l)| GradientStop {
-                                color: *c,
-                                position: l.map(|ls| ls.to_compact(em, root_font_size, vp)),
+                            .map(|(cs, l)| {
+                                let color = match cs {
+                                    ColorSpec::Color(col) => *col,
+                                    ColorSpec::CurrentColor | ColorSpec::Inherit => inh.color,
+                                };
+                                GradientStop {
+                                    color,
+                                    position: l.map(|ls| ls.to_compact(em, root_font_size, vp)),
+                                }
                             })
                             .collect(),
                     }),

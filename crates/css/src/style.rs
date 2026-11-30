@@ -935,19 +935,21 @@ pub struct GradientStop {
     pub position: Option<CompactLength>,
 }
 
-/// Resolved CSS `linear-gradient(...)`.
+/// Resolved CSS `linear-gradient(...)` / `repeating-linear-gradient(...)`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LinearGradient {
     pub angle_deg: f32,
+    pub repeating: bool,
     pub stops: Vec<GradientStop>,
 }
 
-/// Resolved CSS `radial-gradient(...)`.
+/// Resolved CSS `radial-gradient(...)` / `repeating-radial-gradient(...)`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RadialGradient {
     pub cx: CompactLength,
     pub cy: CompactLength,
     pub is_circle: bool,
+    pub repeating: bool,
     pub stops: Vec<GradientStop>,
 }
 

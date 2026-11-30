@@ -289,8 +289,8 @@ pub fn rasterize_linear_gradient(
         for px in x0..x1 {
             let fx = px as f32 + 0.5 - cx;
             let proj = fx * dx + fy * dy;
-            let t = ((proj + half_len) * inv_len).clamp(0.0, 1.0);
-            let [r, g, b, a] = sample_stops(&stops, t);
+            let t = (proj + half_len) * inv_len;
+            let [r, g, b, a] = sample_stops(&stops, t, grad.repeating);
             if a > 0 {
                 let di = row + px as usize;
                 fb.pixels[di] = blend_over(fb.pixels[di], r, g, b, a);
@@ -349,8 +349,8 @@ pub fn rasterize_radial_gradient(
         let row = (py as usize) * stride;
         for px in x0..x1 {
             let nx = (px as f32 + 0.5 - cx) * inv_rx;
-            let t = nx.hypot(ny).clamp(0.0, 1.0);
-            let [r, g, b, a] = sample_stops(&stops, t);
+            let t = nx.hypot(ny);
+            let [r, g, b, a] = sample_stops(&stops, t, grad.repeating);
             if a > 0 {
                 let di = row + px as usize;
                 fb.pixels[di] = blend_over(fb.pixels[di], r, g, b, a);
@@ -409,13 +409,19 @@ fn resolve_stops(stops: &[GradientStop], total_len: f32) -> Vec<(f32, Color)> {
     out.into_iter().map(|(p, c)| (p.unwrap_or(0.0), c)).collect()
 }
 
-fn sample_stops(stops: &[(f32, Color)], t: f32) -> [u8; 4] {
-    if t <= stops[0].0 {
+fn sample_stops(stops: &[(f32, Color)], raw_t: f32, repeating: bool) -> [u8; 4] {
+    let first_p = stops[0].0;
+    let last_p = stops[stops.len() - 1].0;
+    let t = if repeating && (last_p - first_p) > 1e-6 {
+        first_p + (raw_t - first_p).rem_euclid(last_p - first_p)
+    } else {
+        raw_t
+    };
+    if t <= first_p {
         return stops[0].1.to_rgba_bytes();
     }
-    let last = stops.len() - 1;
-    if t >= stops[last].0 {
-        return stops[last].1.to_rgba_bytes();
+    if t >= last_p {
+        return stops[stops.len() - 1].1.to_rgba_bytes();
     }
     for w in stops.windows(2) {
         let (p0, c0) = w[0];
@@ -439,7 +445,7 @@ fn sample_stops(stops: &[(f32, Color)], t: f32) -> [u8; 4] {
             ];
         }
     }
-    stops[last].1.to_rgba_bytes()
+    stops[stops.len() - 1].1.to_rgba_bytes()
 }
 
 fn decode_data_svg(url: &str) -> Option<String> {
@@ -505,6 +511,7 @@ mod tests {
         let mut fb = Framebuffer::new(20, 10, [255, 255, 255, 255]);
         let grad = LinearGradient {
             angle_deg: 90.0,
+            repeating: false,
             stops: vec![
                 GradientStop {
                     color: Color::rgb(255, 0, 0),
@@ -529,6 +536,7 @@ mod tests {
             cx: CompactLength::percent(50.0),
             cy: CompactLength::percent(50.0),
             is_circle: true,
+            repeating: false,
             stops: vec![
                 GradientStop {
                     color: Color::rgb(0, 255, 0),
