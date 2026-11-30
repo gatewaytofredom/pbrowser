@@ -182,6 +182,38 @@ mod tests {
     }
 
     #[test]
+    fn invalid_var_attr_content_and_gradient_currentcolor() {
+        let mut dom = DomArena::new();
+        let doc = dom.push_document();
+        let html = dom.push_element(doc, "html", &[]);
+        let body = dom.push_element(html, "body", &[]);
+        let div = dom.push_element(body, "div", &[("class", "foo"), ("bar", "hello")]);
+        let fb = dom.push_element(body, "div", &[("class", "fb")]);
+        dom.finalize_tree();
+
+        let table = compute_styles_from_css(
+            &dom,
+            &[
+                "div { color: red; color: var(--missing); background: linear-gradient(currentColor, white); }",
+                ".foo::before { content: attr(bar); }",
+                ".fb::before { content: attr(bar, \"fallback!\"); }",
+            ],
+            Viewport::default(),
+            InteractionState::default(),
+        );
+        // Invalid var(--missing) resets `color` to `inherit` (black), not `red`
+        assert_eq!(table.inherited(div).color, Color::BLACK);
+        assert_eq!(table.before(div).unwrap().content, "hello");
+        assert_eq!(table.before(fb).unwrap().content, "fallback!");
+        match &table.background(div).unwrap().image {
+            BackgroundImage::LinearGradient(g) => {
+                assert_eq!(g.stops[0].color, Color::BLACK);
+            }
+            other => panic!("expected linear-gradient, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn ua_pre_font_size_and_table_text_align_reset() {
         let mut dom = DomArena::new();
         let doc = dom.push_document();
