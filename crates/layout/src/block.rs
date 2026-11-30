@@ -675,7 +675,7 @@ fn layout_block_children_stacked_raw(
             // CSS 2.1 §9.5.1 rule 5: top of a float may not be higher than any earlier float's top.
             // CSS 2.1 §9.5.2: if the float also specifies `clear`, place it below cleared floats.
             let mut place_y =
-                compute_clearance_y(&ctx.active_floats, c_style.clear(), cur_y);
+                compute_clearance_y(&ctx.active_floats, c_style.clear(), cur_y, cur_y);
             for af in &ctx.active_floats {
                 if af.top > place_y {
                     place_y = af.top;
@@ -787,6 +787,7 @@ fn layout_block_children_stacked_raw(
             let mt = child_edges.margin_top;
             let clear = child_style.clear();
 
+            let cur_y_before_margin = cur_y;
             if let Some(mb) = prev_margin_bottom.take() {
                 cur_y += collapse_margins(mb, mt);
             } else {
@@ -796,7 +797,7 @@ fn layout_block_children_stacked_raw(
             // CSS 2.1 §9.5.2: `clear: left | right | both` pushes the block's border-top
             // below all matching active floats (including empty clearfix `<div class="clear">`).
             if clear != css::Clear::None {
-                cur_y = compute_clearance_y(&ctx.active_floats, clear, cur_y);
+                cur_y = compute_clearance_y(&ctx.active_floats, clear, cur_y_before_margin, cur_y);
             }
 
             // Shrink BFC children and leaf inline-only blocks (like `<h2>` with `border-bottom`)
@@ -875,11 +876,16 @@ fn has_block_children(ctx: &LayoutContext<'_>, node: NodeId) -> bool {
         .any(|c| !ctx.is_not_rendered(c) && ctx.is_block_level(c))
 }
 
-fn compute_clearance_y(floats: &[ActiveFloat], clear: css::Clear, start_y: f32) -> f32 {
+fn compute_clearance_y(
+    floats: &[ActiveFloat],
+    clear: css::Clear,
+    before_margin_y: f32,
+    hypothetical_y: f32,
+) -> f32 {
     if clear == css::Clear::None || floats.is_empty() {
-        return start_y;
+        return hypothetical_y;
     }
-    let mut y = start_y;
+    let mut max_float_bottom: Option<f32> = None;
     for af in floats {
         let matches_side = match clear {
             css::Clear::None => false,
@@ -887,11 +893,15 @@ fn compute_clearance_y(floats: &[ActiveFloat], clear: css::Clear, start_y: f32) 
             css::Clear::Right => af.side == Float::Right,
             css::Clear::Both => af.side != Float::None,
         };
-        if matches_side && af.bottom > y {
-            y = af.bottom;
+        if matches_side {
+            max_float_bottom = Some(max_float_bottom.unwrap_or(f32::NEG_INFINITY).max(af.bottom));
         }
     }
-    y
+    if let Some(mfb) = max_float_bottom {
+        mfb.max(before_margin_y)
+    } else {
+        hypothetical_y
+    }
 }
 
 fn find_clear_span_for_content(

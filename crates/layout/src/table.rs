@@ -36,8 +36,16 @@ struct TableRowInfo {
     cells: Vec<TableCellInfo>,
 }
 
+#[derive(Clone, Debug)]
+struct ColGroupInfo {
+    start_col: usize,
+    num_cols: usize,
+    style: css::BoxStyle,
+}
+
 struct ParsedTable {
     captions: Vec<NodeId>,
+    colgroups: Vec<ColGroupInfo>,
     rows: Vec<TableRowInfo>,
     num_cols: usize,
 }
@@ -285,10 +293,15 @@ impl FormattingContext for TableFC {
                     None
                 };
 
+                let has_cg_border = inh.border_collapse == BorderCollapse::Collapse
+                    && parsed.colgroups.iter().any(|cg| {
+                        cell.col_start >= cg.start_col
+                            && cell.col_start < cg.start_col + cg.num_cols
+                            && cg.style.has_visible_border()
+                    });
                 let c_border_idx = if is_explicit_cell
                     && c_inh.visibility == Visibility::Visible
-                    && c_style.has_visible_border()
-                    && !c_style.border_color.is_transparent()
+                    && (c_style.has_visible_border() || has_cg_border)
                 {
                     let mut c_widths = [
                         c_style.border_top_px(),
@@ -297,7 +310,55 @@ impl FormattingContext for TableFC {
                         c_style.border_left_px(),
                     ];
                     let mut c_styles = c_style.border_style;
+                    let mut c_color = apply_opacity(c_style.border_color, c_style.opacity);
                     if inh.border_collapse == BorderCollapse::Collapse {
+                        let c_start = cell.col_start;
+                        let c_end = cell.col_start + cell.colspan;
+                        for (cgi, cg) in parsed.colgroups.iter().enumerate() {
+                            if c_start >= cg.start_col && c_start < cg.start_col + cg.num_cols {
+                                if !cg.style.border_color.is_transparent() {
+                                    c_color = apply_opacity(cg.style.border_color, cg.style.opacity);
+                                }
+                                if row_idx == 0 && cg.style.border_top_px() > c_widths[BoxStyle::TOP] {
+                                    c_widths[BoxStyle::TOP] = cg.style.border_top_px();
+                                    c_styles[BoxStyle::TOP] = cg.style.border_style[BoxStyle::TOP];
+                                }
+                                if row_idx + 1 == parsed.rows.len()
+                                    && cg.style.border_bottom_px() > c_widths[BoxStyle::BOTTOM]
+                                {
+                                    c_widths[BoxStyle::BOTTOM] = cg.style.border_bottom_px();
+                                    c_styles[BoxStyle::BOTTOM] = cg.style.border_style[BoxStyle::BOTTOM];
+                                }
+                                if c_start == cg.start_col {
+                                    let mut lw = cg.style.border_left_px();
+                                    let mut ls = cg.style.border_style[BoxStyle::LEFT];
+                                    if cgi > 0 {
+                                        let prev_cg = &parsed.colgroups[cgi - 1];
+                                        if prev_cg.style.border_right_px() > lw {
+                                            lw = prev_cg.style.border_right_px();
+                                            ls = prev_cg.style.border_style[BoxStyle::RIGHT];
+                                            if !prev_cg.style.border_color.is_transparent() {
+                                                c_color = apply_opacity(prev_cg.style.border_color, prev_cg.style.opacity);
+                                            }
+                                        }
+                                    }
+                                    if lw > c_widths[BoxStyle::LEFT] {
+                                        c_widths[BoxStyle::LEFT] = lw;
+                                        c_styles[BoxStyle::LEFT] = ls;
+                                    }
+                                }
+                                if c_end == cg.start_col + cg.num_cols {
+                                    let rw = cg.style.border_right_px();
+                                    let rs = cg.style.border_style[BoxStyle::RIGHT];
+                                    let next_is_wider = cgi + 1 < parsed.colgroups.len()
+                                        && parsed.colgroups[cgi + 1].style.border_left_px() >= rw;
+                                    if !next_is_wider && rw > c_widths[BoxStyle::RIGHT] {
+                                        c_widths[BoxStyle::RIGHT] = rw;
+                                        c_styles[BoxStyle::RIGHT] = rs;
+                                    }
+                                }
+                            }
+                        }
                         if cell_idx > 0 {
                             let prev_bs = ctx.styles.box_style(row.cells[cell_idx - 1].node).border_style;
                             if prev_bs[BoxStyle::RIGHT] == css::BorderStyle::Hidden {
@@ -342,7 +403,7 @@ impl FormattingContext for TableFC {
                         rect: [cell_x, row_y, cell_w, 0.0],
                         widths: c_widths,
                         styles: c_styles,
-                        color: apply_opacity(c_style.border_color, c_style.opacity),
+                        color: c_color,
                         border_radius: c_style.border_radius,
                     });
                     Some(idx)
@@ -605,6 +666,7 @@ fn is_table_cell(ctx: &LayoutContext<'_>, node: NodeId) -> bool {
 
 fn collect_table_structure(ctx: &LayoutContext<'_>, table: NodeId) -> ParsedTable {
     let mut captions = Vec::new();
+    let mut colgroups = Vec::new();
     let mut head_rows: Vec<RawTableRow> = Vec::new();
     let mut body_rows: Vec<RawTableRow> = Vec::new();
     let mut foot_rows: Vec<RawTableRow> = Vec::new();
@@ -613,6 +675,7 @@ fn collect_table_structure(ctx: &LayoutContext<'_>, table: NodeId) -> ParsedTabl
     if ctx.styles.box_style(table).display == Display::TableRow || ctx.dom.tag(table) == TagId::Tr {
         body_rows.push(RawTableRow::Explicit(table));
     } else {
+        let mut col_cursor = 0usize;
         let mut anon_cells: Vec<NodeId> = Vec::new();
         let flush_anon = |anon: &mut Vec<NodeId>, out: &mut Vec<RawTableRow>| {
             if !anon.is_empty() {
@@ -621,17 +684,14 @@ fn collect_table_structure(ctx: &LayoutContext<'_>, table: NodeId) -> ParsedTabl
         };
 
         for child in ctx.dom.children(table) {
-            if ctx.is_not_rendered(child) || ctx.dom.kind(child) != NodeKind::Element {
-                continue;
-            }
-            let c_style = ctx.styles.box_style(child);
-            if c_style.height.to_px_raw() == Some(0.0)
-                && (ctx.styles.inherited(child).font_size <= 0.1
-                    || ctx.styles.inherited(child).line_height <= 0.5)
-            {
+            if ctx.dom.kind(child) != NodeKind::Element {
                 continue;
             }
             let tag = ctx.dom.tag(child);
+            if tag != TagId::Colgroup && tag != TagId::Col && ctx.is_not_rendered(child) {
+                continue;
+            }
+            let c_style = ctx.styles.box_style(child);
             let disp = c_style.display;
             if is_table_cell(ctx, child) {
                 anon_cells.push(child);
@@ -640,6 +700,48 @@ fn collect_table_structure(ctx: &LayoutContext<'_>, table: NodeId) -> ParsedTabl
             flush_anon(&mut anon_cells, &mut body_rows);
             match tag {
                 TagId::Caption => captions.push(child),
+                TagId::Colgroup => {
+                    let mut cols_in_group = 0;
+                    for gc in ctx.dom.children(child) {
+                        if ctx.dom.kind(gc) == NodeKind::Element && ctx.dom.tag(gc) == TagId::Col {
+                            let span = ctx
+                                .dom
+                                .attr(gc, "span")
+                                .and_then(|s| s.parse::<usize>().ok())
+                                .unwrap_or(1)
+                                .max(1);
+                            cols_in_group += span;
+                        }
+                    }
+                    if cols_in_group == 0 {
+                        cols_in_group = ctx
+                            .dom
+                            .attr(child, "span")
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .unwrap_or(1)
+                            .max(1);
+                    }
+                    colgroups.push(ColGroupInfo {
+                        start_col: col_cursor,
+                        num_cols: cols_in_group,
+                        style: *c_style,
+                    });
+                    col_cursor += cols_in_group;
+                }
+                TagId::Col => {
+                    let span = ctx
+                        .dom
+                        .attr(child, "span")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(1)
+                        .max(1);
+                    colgroups.push(ColGroupInfo {
+                        start_col: col_cursor,
+                        num_cols: span,
+                        style: *c_style,
+                    });
+                    col_cursor += span;
+                }
                 TagId::Thead => collect_rows_from(ctx, child, &mut head_rows),
                 TagId::Tbody => collect_rows_from(ctx, child, &mut body_rows),
                 TagId::Tfoot => collect_rows_from(ctx, child, &mut foot_rows),
@@ -738,6 +840,7 @@ fn collect_table_structure(ctx: &LayoutContext<'_>, table: NodeId) -> ParsedTabl
 
     ParsedTable {
         captions,
+        colgroups,
         rows,
         num_cols,
     }

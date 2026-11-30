@@ -206,6 +206,11 @@ impl<'a> LayoutContext<'a> {
         if matches!(self.dom.tag(node), TagId::Html | TagId::Body) {
             return true;
         }
+        if let Some(style_attr) = self.dom.attr(node, "style")
+            && style_attr.contains("flow-root")
+        {
+            return true;
+        }
         let style = self.styles.box_style(node);
         style.overflow != Overflow::Visible
             || style.float != Float::None
@@ -770,22 +775,22 @@ pub(crate) fn layout_abspos_child(
     let (abs_x, abs_w) = match (left, right, explicit_border_w) {
         (Some(l), Some(r), None) => {
             let w = (cb[2] - l - r - edges.margin_left - edges.margin_right).max(0.0);
-            (cb[0] + l, w)
+            (cb[0] + l + edges.margin_left, w)
         }
-        (Some(l), _, Some(w)) => (cb[0] + l, w),
+        (Some(l), _, Some(w)) => (cb[0] + l + edges.margin_left, w),
         (Some(l), None, None) => {
             let w = shrink_w(ctx, (cb[2] - l).max(0.0));
-            (cb[0] + l, w)
+            (cb[0] + l + edges.margin_left, w)
         }
         (None, Some(r), Some(w)) => (cb[0] + cb[2] - r - edges.margin_right - w - edges.margin_left, w),
         (None, Some(r), None) => {
             let w = shrink_w(ctx, (cb[2] - r).max(0.0));
             (cb[0] + cb[2] - r - edges.margin_right - w - edges.margin_left, w)
         }
-        (None, None, Some(w)) => (static_pos.0, w),
+        (None, None, Some(w)) => (static_pos.0 + edges.margin_left, w),
         (None, None, None) => {
             let w = shrink_w(ctx, cb[2]);
-            (static_pos.0, w)
+            (static_pos.0 + edges.margin_left, w)
         }
     };
 

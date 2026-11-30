@@ -315,13 +315,13 @@ pub fn measure_form_control(ctx: &LayoutContext<'_>, node: NodeId, max_width: f3
         TagId::Button => {
             let label = collect_text_content(ctx.dom, node);
             let edges = crate::fc::BoxEdges::resolve(style, max_width);
-            let h_pb = edges.horizontal_pb().max(12.0);
-            let v_pb = edges.vertical_pb().max(8.0);
+            let h_pb = edges.horizontal_pb();
+            let v_pb = edges.vertical_pb();
             if label.is_empty() {
-                (h_pb.max(20.0), (font_size + v_pb).max(20.0))
+                (h_pb, v_pb)
             } else {
                 let tw = ctx.fonts.measure_text(fid, &label, font_size);
-                ((tw + h_pb).max(24.0), (font_size + v_pb).max(24.0))
+                ((tw + h_pb.max(12.0)).max(24.0), (font_size + v_pb.max(8.0)).max(24.0))
             }
         }
         TagId::Textarea => {
@@ -453,7 +453,7 @@ pub fn paint_form_control(ctx: &mut LayoutContext<'_>, node: NodeId, rect: [f32;
                         "Submit"
                     })
                     .to_string();
-                paint_button_box(ctx, rect, bg, &style, &label, fid, font_size, text_base_color);
+                paint_button_box(ctx, node, rect, bg, &style, &label, fid, font_size, text_base_color);
                 return;
             }
 
@@ -514,7 +514,7 @@ pub fn paint_form_control(ctx: &mut LayoutContext<'_>, node: NodeId, rect: [f32;
         TagId::Button => {
             let bg = apply_opacity(style.background_color, style.opacity);
             let label = collect_text_content(ctx.dom, node);
-            paint_button_box(ctx, rect, bg, &style, &label, fid, font_size, text_base_color);
+            paint_button_box(ctx, node, rect, bg, &style, &label, fid, font_size, text_base_color);
         }
         TagId::Textarea => {
             let bg = if style.background_color.is_transparent() {
@@ -621,6 +621,7 @@ pub fn paint_form_control(ctx: &mut LayoutContext<'_>, node: NodeId, rect: [f32;
 #[allow(clippy::too_many_arguments)]
 fn paint_button_box(
     ctx: &mut LayoutContext<'_>,
+    node: NodeId,
     rect: [f32; 4],
     bg: Color,
     style: &css::BoxStyle,
@@ -665,6 +666,25 @@ fn paint_button_box(
             color: text_color,
         });
         ctx.arena.display_list.push(DrawCmd::PopClip);
+    }
+    if let Some(after) = ctx.styles.after(node)
+        && !after.content.is_empty()
+    {
+        let a_fid = FontId::from_inherited(&after.inherited);
+        let a_size = after.inherited.font_size.max(1.0);
+        let a_tw = ctx.fonts.measure_text(a_fid, &after.content, a_size);
+        let ax = rect[0] + rect[2] - style.border_right_px() - 10.0 - a_tw;
+        let ay = rect[1] + style.border_top_px() + style.padding_top().to_px_raw().unwrap_or(0.0);
+        let baseline = ay + ctx.fonts.baseline_offset(a_fid, a_size, a_size * 1.2);
+        ctx.arena.display_list.push(DrawCmd::DrawText {
+            x: ax,
+            y: ay,
+            baseline,
+            text: after.content.clone(),
+            font_id: a_fid,
+            font_size: a_size,
+            color: after.inherited.color,
+        });
     }
 }
 
