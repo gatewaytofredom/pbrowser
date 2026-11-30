@@ -383,6 +383,14 @@ impl<'a> LayoutContext<'a> {
                 style.overflow,
                 Overflow::Hidden | Overflow::Scroll | Overflow::Auto
             )
+            || matches!(
+                style.overflow_x(),
+                Overflow::Hidden | Overflow::Scroll | Overflow::Auto
+            )
+            || matches!(
+                style.overflow_y(),
+                Overflow::Hidden | Overflow::Scroll | Overflow::Auto
+            )
     }
 
     /// Returns `true` if `node` is a visually-hidden / screen-reader-only box
