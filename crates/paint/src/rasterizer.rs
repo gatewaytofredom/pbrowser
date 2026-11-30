@@ -4,7 +4,11 @@ use std::collections::HashMap;
 
 use layout::{DrawCmd, FontId, FontSet, LayoutArena};
 
-use crate::framebuffer::{ClipRect, Framebuffer, StrokeStyle};
+use crate::border_image::{BorderImageSpec, paint_border_image};
+use crate::filters::{
+    BackdropFilter, BlendMode, apply_backdrop_filters, composite_isolated_group,
+};
+use crate::framebuffer::{ClipRect, Framebuffer, RoundedClipLayer, StrokeStyle};
 use crate::text::GlyphCache;
 
 /// Decoded RGBA8 image ready for blitting.
@@ -372,4 +376,56 @@ pub fn paint_display_list(
             base_clip,
         );
     }
+}
+
+/// Begin an anti-aliased rounded-rect clip layer.
+pub fn begin_rounded_clip(
+    fb: &Framebuffer,
+    rect: [f32; 4],
+    radius: f32,
+    clip: ClipRect,
+) -> RoundedClipLayer {
+    RoundedClipLayer::begin(fb, rect, radius, clip)
+}
+
+/// Finish an anti-aliased rounded-rect clip layer.
+pub fn end_rounded_clip(fb: &mut Framebuffer, layer: RoundedClipLayer) {
+    layer.finish(fb);
+}
+
+/// Paint a 9-slice `border-image` into `fb`.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_border_image_layer(
+    fb: &mut Framebuffer,
+    box_rect: [f32; 4],
+    border_widths: [f32; 4],
+    src_rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    spec: &BorderImageSpec,
+    clip: ClipRect,
+) {
+    paint_border_image(fb, box_rect, border_widths, src_rgba, src_w, src_h, spec, clip);
+}
+
+/// Apply `backdrop-filter` effects to `rect ∩ clip` in `fb`.
+pub fn paint_backdrop_filter_layer(
+    fb: &mut Framebuffer,
+    rect: [f32; 4],
+    filters: &[BackdropFilter],
+    clip: ClipRect,
+) {
+    apply_backdrop_filters(fb, rect, filters, clip);
+}
+
+/// Composite an isolated group framebuffer onto `fb` using `mode`.
+pub fn paint_blend_group_layer(
+    fb: &mut Framebuffer,
+    group_fb: &Framebuffer,
+    dst_x: i32,
+    dst_y: i32,
+    mode: BlendMode,
+    clip: ClipRect,
+) {
+    composite_isolated_group(fb, group_fb, dst_x, dst_y, mode, clip);
 }
