@@ -4,7 +4,7 @@
 
 use core_arena::{NodeId, NodeKind};
 use css::style::{AlignItems, FlexDirection, FlexStyle, FlexWrap, JustifyContent};
-use css::{BoxSizing, BoxStyle, Display, Position, Visibility};
+use css::{BoxSizing, BoxStyle, Display, Overflow, Position, Visibility};
 
 use crate::display_list::DrawCmd;
 use crate::fc::{
@@ -505,17 +505,7 @@ fn build_flex_item(
         let m_cross_start = edges.margin_top;
         let m_cross_end = edges.margin_bottom;
 
-        let min_main = style
-            .min_width
-            .resolve(content_w)
-            .map(|v| match style.box_sizing {
-                BoxSizing::ContentBox => v + edges.horizontal_pb(),
-                BoxSizing::BorderBox => v,
-            })
-            .unwrap_or(0.0)
-            .max(0.0);
-
-        let max_main = style
+        let max_main_raw = style
             .max_width
             .resolve(content_w)
             .map(|v| match style.box_sizing {
@@ -523,7 +513,64 @@ fn build_flex_item(
                 BoxSizing::BorderBox => v,
             })
             .unwrap_or(f32::INFINITY)
-            .max(min_main);
+            .max(0.0);
+
+        let min_main = if style.min_width.is_zero() {
+            if style.overflow == Overflow::Visible
+                && !flex.flex_basis.is_auto()
+                && !style.width.is_auto()
+            {
+                // CSS Flexbox §4.5: automatic minimum size is min(specified_size, content_size),
+                // clamped by max_width. Measure children directly so item's own `width` doesn't
+                // short-circuit `content_size`.
+                let mut child_min_w = 0.0f32;
+                let mut inline_buf: Vec<NodeId> = Vec::new();
+                for gc in ctx.dom.children(child) {
+                    if ctx.is_not_rendered(gc) {
+                        continue;
+                    }
+                    if ctx.dom.kind(gc) == NodeKind::Element
+                        && ctx.styles.box_style(gc).is_out_of_flow_positioned()
+                    {
+                        continue;
+                    }
+                    if ctx.is_block_level(gc) {
+                        if !inline_buf.is_empty() {
+                            child_min_w =
+                                child_min_w.max(InlineFC::measure_run_intrinsic(ctx, &inline_buf).min_content);
+                            inline_buf.clear();
+                        }
+                        child_min_w = child_min_w.max(dispatch_measure_intrinsic(ctx, gc).min_content);
+                    } else {
+                        inline_buf.push(gc);
+                    }
+                }
+                if !inline_buf.is_empty() {
+                    child_min_w =
+                        child_min_w.max(InlineFC::measure_run_intrinsic(ctx, &inline_buf).min_content);
+                }
+                let content_size = (child_min_w + edges.horizontal_pb()).max(0.0);
+                let specified_size = resolve_content_width(&style, &edges, content_w)
+                    .map(|cw| cw + edges.horizontal_pb());
+                let auto_min = match specified_size {
+                    Some(s) => s.min(content_size),
+                    None => content_size,
+                };
+                auto_min.min(max_main_raw).max(0.0)
+            } else {
+                0.0
+            }
+        } else if let Some(mw) = style.min_width.resolve(content_w) {
+            match style.box_sizing {
+                BoxSizing::ContentBox => mw + edges.horizontal_pb(),
+                BoxSizing::BorderBox => mw,
+            }
+            .max(0.0)
+        } else {
+            0.0
+        };
+
+        let max_main = max_main_raw.max(min_main);
 
         let raw_base = if let Some(fb) = flex.flex_basis.resolve(content_w) {
             match style.box_sizing {
@@ -561,13 +608,23 @@ fn build_flex_item(
         let m_cross_start = edges.margin_left;
         let m_cross_end = edges.margin_right;
 
-        let min_main = resolve_height_length(style.min_height, definite_h)
-            .map(|v| match style.box_sizing {
-                BoxSizing::ContentBox => v + edges.vertical_pb(),
-                BoxSizing::BorderBox => v,
-            })
-            .unwrap_or(0.0)
-            .max(0.0);
+        let min_main = if let Some(mh) = resolve_height_length(style.min_height, definite_h) {
+            match style.box_sizing {
+                BoxSizing::ContentBox => mh + edges.vertical_pb(),
+                BoxSizing::BorderBox => mh,
+            }
+            .max(0.0)
+        } else if style.overflow == Overflow::Visible && !flex.flex_basis.is_auto() {
+            resolve_height_length(style.height, definite_h)
+                .map(|h| match style.box_sizing {
+                    BoxSizing::ContentBox => h + edges.vertical_pb(),
+                    BoxSizing::BorderBox => h,
+                })
+                .unwrap_or(0.0)
+                .max(0.0)
+        } else {
+            0.0
+        };
 
         let max_main = resolve_height_length(style.max_height, definite_h)
             .map(|v| match style.box_sizing {

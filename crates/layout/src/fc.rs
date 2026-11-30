@@ -803,10 +803,11 @@ pub fn dispatch_layout(
     let cmd_start = ctx.arena.display_list.len();
     ctx.depth += 1;
     let out = if ctx.dom.kind(node) == NodeKind::Element
-        && matches!(
+        && (matches!(
             ctx.dom.tag(node),
             TagId::Img | TagId::Svg | TagId::Input | TagId::Textarea | TagId::Select
-        ) {
+        ) || crate::controls::is_renderable_image_object(ctx, node))
+    {
         layout_replaced_or_control(ctx, node, constraints)
     } else {
         match ctx.styles.box_style(node).display {
@@ -869,7 +870,7 @@ fn layout_replaced_or_control(
     let avail_w = (constraints.available_width - edges.margin_left - edges.margin_right).max(0.0);
 
     let tag = ctx.dom.tag(node);
-    let (mut w, mut h) = if tag == TagId::Img {
+    let (mut w, mut h) = if tag == TagId::Img || tag == TagId::Object {
         measure_image(ctx, node, avail_w)
     } else if tag == TagId::Svg {
         measure_svg(ctx, node, avail_w)
@@ -894,7 +895,7 @@ fn layout_replaced_or_control(
     };
 
     let rect = [bx, constraints.y, w, h];
-    if tag == TagId::Img {
+    if tag == TagId::Img || tag == TagId::Object {
         paint_image(ctx, node, rect);
     } else if tag == TagId::Svg {
         paint_svg(ctx, node, rect);
@@ -915,14 +916,14 @@ pub fn dispatch_measure_intrinsic(ctx: &LayoutContext<'_>, node: NodeId) -> Intr
         return IntrinsicSizes::default();
     }
     if ctx.dom.kind(node) == NodeKind::Element
-        && matches!(
+        && (matches!(
             ctx.dom.tag(node),
             TagId::Img | TagId::Svg | TagId::Input | TagId::Textarea | TagId::Select
-        )
+        ) || crate::controls::is_renderable_image_object(ctx, node))
     {
         let style = ctx.styles.box_style(node);
         let edges = BoxEdges::resolve(style, 0.0);
-        let (w, _) = if ctx.dom.tag(node) == TagId::Img {
+        let (w, _) = if ctx.dom.tag(node) == TagId::Img || ctx.dom.tag(node) == TagId::Object {
             measure_image(ctx, node, 0.0)
         } else if ctx.dom.tag(node) == TagId::Svg {
             measure_svg(ctx, node, 0.0)
