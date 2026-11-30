@@ -1,4 +1,7 @@
-//! Additional DOM/WebAPI helpers (`Range`, `Selection`).
+//! Additional DOM/WebAPI helpers (`Range`, `Selection`, `AbortController`, `DOMParser`, `XMLSerializer`).
+
+use std::cell::RefCell;
+use std::rc::Rc;
 
 /// A boundary point within a DOM node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -158,6 +161,367 @@ pub fn get_selection() -> Selection {
     Selection::new()
 }
 
+type AbortListener = Box<dyn FnOnce(Option<&str>)>;
+
+#[derive(Default)]
+struct AbortSignalState {
+    aborted: bool,
+    reason: Option<String>,
+    listeners: Vec<AbortListener>,
+}
+
+/// A signal object that allows communicating with and aborting an operation.
+#[derive(Clone, Default)]
+pub struct AbortSignal {
+    state: Rc<RefCell<AbortSignalState>>,
+}
+
+impl std::fmt::Debug for AbortSignal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self.state.borrow();
+        f.debug_struct("AbortSignal")
+            .field("aborted", &state.aborted)
+            .field("reason", &state.reason)
+            .finish()
+    }
+}
+
+impl AbortSignal {
+    /// Creates a new non-aborted signal.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates an already-aborted `AbortSignal` with an optional `reason`.
+    pub fn abort(reason: Option<String>) -> Self {
+        let signal = Self::new();
+        signal.trigger_abort(reason);
+        signal
+    }
+
+    /// Returns `true` if the signal has been aborted.
+    pub fn aborted(&self) -> bool {
+        self.state.borrow().aborted
+    }
+
+    /// Returns the abort reason, if aborted.
+    pub fn reason(&self) -> Option<String> {
+        self.state.borrow().reason.clone()
+    }
+
+    /// Returns `Err(reason)` if aborted, or `Ok(())` otherwise.
+    pub fn throw_if_aborted(&self) -> Result<(), String> {
+        let state = self.state.borrow();
+        if state.aborted {
+            Err(state
+                .reason
+                .clone()
+                .unwrap_or_else(|| "AbortError".to_string()))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Registers a one-shot listener invoked when the signal is aborted.
+    pub fn add_abort_listener(&self, listener: impl FnOnce(Option<&str>) + 'static) {
+        let mut state = self.state.borrow_mut();
+        if state.aborted {
+            let reason = state.reason.clone();
+            drop(state);
+            listener(reason.as_deref());
+        } else {
+            state.listeners.push(Box::new(listener));
+        }
+    }
+
+    fn trigger_abort(&self, reason: Option<String>) {
+        let listeners = {
+            let mut state = self.state.borrow_mut();
+            if state.aborted {
+                return;
+            }
+            state.aborted = true;
+            state.reason = Some(reason.unwrap_or_else(|| "AbortError".to_string()));
+            std::mem::take(&mut state.listeners)
+        };
+        let reason_ref = self.state.borrow().reason.clone();
+        for listener in listeners {
+            listener(reason_ref.as_deref());
+        }
+    }
+}
+
+/// Controller that can abort one or more operations via its [`AbortSignal`].
+#[derive(Debug, Clone, Default)]
+pub struct AbortController {
+    signal: AbortSignal,
+}
+
+impl AbortController {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn signal(&self) -> AbortSignal {
+        self.signal.clone()
+    }
+
+    pub fn abort(&self, reason: Option<String>) {
+        self.signal.trigger_abort(reason);
+    }
+}
+
+/// Supported MIME types for [`DOMParser::parse_from_string`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SupportedType {
+    TextHtml,
+    TextXml,
+    ApplicationXml,
+    ApplicationXhtmlXml,
+    ImageSvgXml,
+}
+
+impl SupportedType {
+    pub fn parse(mime: &str) -> Result<Self, String> {
+        match mime.trim() {
+            "text/html" => Ok(Self::TextHtml),
+            "text/xml" => Ok(Self::TextXml),
+            "application/xml" => Ok(Self::ApplicationXml),
+            "application/xhtml+xml" => Ok(Self::ApplicationXhtmlXml),
+            "image/svg+xml" => Ok(Self::ImageSvgXml),
+            other => Err(format!("TypeError: unsupported MIME type '{other}'")),
+        }
+    }
+}
+
+/// A lightweight DOM/XML node produced by [`DOMParser`] and serialized by [`XMLSerializer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedNode {
+    Element {
+        tag: String,
+        attributes: Vec<(String, String)>,
+        children: Vec<ParsedNode>,
+    },
+    Text(String),
+}
+
+/// Parses HTML/XML strings into a [`ParsedNode`] tree.
+#[derive(Debug, Default)]
+pub struct DOMParser;
+
+impl DOMParser {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn parse_from_string(
+        &self,
+        input: &str,
+        mime_type: SupportedType,
+    ) -> Result<ParsedNode, String> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return match mime_type {
+                SupportedType::TextHtml => Ok(ParsedNode::Element {
+                    tag: "html".to_string(),
+                    attributes: Vec::new(),
+                    children: vec![
+                        ParsedNode::Element {
+                            tag: "head".to_string(),
+                            attributes: Vec::new(),
+                            children: Vec::new(),
+                        },
+                        ParsedNode::Element {
+                            tag: "body".to_string(),
+                            attributes: Vec::new(),
+                            children: Vec::new(),
+                        },
+                    ],
+                }),
+                _ => Err("parsererror: empty XML document".to_string()),
+            };
+        }
+
+        let mut pos = 0;
+        let bytes = trimmed.as_bytes();
+        let node = parse_node(trimmed, bytes, &mut pos)?;
+        Ok(node)
+    }
+}
+
+fn skip_ws(bytes: &[u8], pos: &mut usize) {
+    while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+        *pos += 1;
+    }
+}
+
+fn parse_node(input: &str, bytes: &[u8], pos: &mut usize) -> Result<ParsedNode, String> {
+    skip_ws(bytes, pos);
+    if *pos >= bytes.len() {
+        return Err("parsererror: unexpected end of input".to_string());
+    }
+    if bytes[*pos] != b'<' {
+        let start = *pos;
+        while *pos < bytes.len() && bytes[*pos] != b'<' {
+            *pos += 1;
+        }
+        return Ok(ParsedNode::Text(input[start..*pos].to_string()));
+    }
+
+    *pos += 1; // skip '<'
+    let tag_start = *pos;
+    while *pos < bytes.len()
+        && !bytes[*pos].is_ascii_whitespace()
+        && bytes[*pos] != b'>'
+        && bytes[*pos] != b'/'
+    {
+        *pos += 1;
+    }
+    let tag = input[tag_start..*pos].to_string();
+    if tag.is_empty() {
+        return Err("parsererror: empty tag name".to_string());
+    }
+
+    let mut attributes = Vec::new();
+    loop {
+        skip_ws(bytes, pos);
+        if *pos >= bytes.len() {
+            return Err("parsererror: unclosed start tag".to_string());
+        }
+        if bytes[*pos] == b'/' {
+            *pos += 1;
+            if *pos < bytes.len() && bytes[*pos] == b'>' {
+                *pos += 1;
+                return Ok(ParsedNode::Element {
+                    tag,
+                    attributes,
+                    children: Vec::new(),
+                });
+            }
+            return Err("parsererror: malformed self-closing tag".to_string());
+        }
+        if bytes[*pos] == b'>' {
+            *pos += 1;
+            break;
+        }
+
+        let attr_start = *pos;
+        while *pos < bytes.len()
+            && !bytes[*pos].is_ascii_whitespace()
+            && bytes[*pos] != b'='
+            && bytes[*pos] != b'>'
+        {
+            *pos += 1;
+        }
+        let attr_name = input[attr_start..*pos].to_string();
+        skip_ws(bytes, pos);
+        let attr_val = if *pos < bytes.len() && bytes[*pos] == b'=' {
+            *pos += 1;
+            skip_ws(bytes, pos);
+            if *pos < bytes.len() && (bytes[*pos] == b'"' || bytes[*pos] == b'\'') {
+                let quote = bytes[*pos];
+                *pos += 1;
+                let val_start = *pos;
+                while *pos < bytes.len() && bytes[*pos] != quote {
+                    *pos += 1;
+                }
+                let val = input[val_start..*pos].to_string();
+                if *pos < bytes.len() {
+                    *pos += 1;
+                }
+                val
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        attributes.push((attr_name, attr_val));
+    }
+
+    let mut children = Vec::new();
+    loop {
+        skip_ws(bytes, pos);
+        if *pos >= bytes.len() {
+            return Err(format!("parsererror: unclosed element <{tag}>"));
+        }
+        if input[*pos..].starts_with("</") {
+            *pos += 2;
+            let close_start = *pos;
+            while *pos < bytes.len() && bytes[*pos] != b'>' {
+                *pos += 1;
+            }
+            let close_tag = input[close_start..*pos].trim();
+            if close_tag != tag {
+                return Err(format!(
+                    "parsererror: mismatched closing tag </{close_tag}> for <{tag}>"
+                ));
+            }
+            if *pos < bytes.len() {
+                *pos += 1;
+            }
+            break;
+        }
+        children.push(parse_node(input, bytes, pos)?);
+    }
+
+    Ok(ParsedNode::Element {
+        tag,
+        attributes,
+        children,
+    })
+}
+
+/// Serializes a [`ParsedNode`] tree back into an XML/HTML string.
+#[derive(Debug, Default)]
+pub struct XMLSerializer;
+
+impl XMLSerializer {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn serialize_to_string(&self, node: &ParsedNode) -> String {
+        match node {
+            ParsedNode::Text(text) => escape_xml_text(text),
+            ParsedNode::Element {
+                tag,
+                attributes,
+                children,
+            } => {
+                let mut out = format!("<{tag}");
+                for (k, v) in attributes {
+                    out.push(' ');
+                    out.push_str(k);
+                    out.push_str("=\"");
+                    out.push_str(&escape_xml_attr(v));
+                    out.push('"');
+                }
+                if children.is_empty() {
+                    out.push_str("/>");
+                } else {
+                    out.push('>');
+                    for child in children {
+                        out.push_str(&self.serialize_to_string(child));
+                    }
+                    out.push_str(&format!("</{tag}>"));
+                }
+                out
+            }
+        }
+    }
+}
+
+fn escape_xml_text(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn escape_xml_attr(s: &str) -> String {
+    escape_xml_text(s).replace('"', "&quot;")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,5 +577,61 @@ mod tests {
 
         sel.remove_all_ranges();
         assert_eq!(sel.range_count(), 0);
+    }
+
+    #[test]
+    fn abort_controller_and_signal_lifecycle() {
+        let controller = AbortController::new();
+        let signal = controller.signal();
+        assert!(!signal.aborted());
+        assert_eq!(signal.reason(), None);
+        assert!(signal.throw_if_aborted().is_ok());
+
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let observed_clone = observed.clone();
+        signal.add_abort_listener(move |reason| {
+            observed_clone
+                .borrow_mut()
+                .push(reason.unwrap_or("").to_string());
+        });
+
+        controller.abort(Some("user cancelled".to_string()));
+        controller.abort(Some("second abort ignored".to_string()));
+
+        assert!(signal.aborted());
+        assert_eq!(signal.reason().as_deref(), Some("user cancelled"));
+        assert_eq!(signal.throw_if_aborted().unwrap_err(), "user cancelled");
+        assert_eq!(*observed.borrow(), vec!["user cancelled".to_string()]);
+
+        let pre_aborted = AbortSignal::abort(None);
+        assert!(pre_aborted.aborted());
+        assert_eq!(pre_aborted.reason().as_deref(), Some("AbortError"));
+    }
+
+    #[test]
+    fn dom_parser_and_xml_serializer_round_trip() {
+        let parser = DOMParser::new();
+        let serializer = XMLSerializer::new();
+
+        let doc = parser
+            .parse_from_string(
+                "<div id=\"main\" data-x=\"1&amp;2\"><span>hello</span><br/></div>",
+                SupportedType::TextXml,
+            )
+            .unwrap();
+
+        let serialized = serializer.serialize_to_string(&doc);
+        assert_eq!(
+            serialized,
+            "<div id=\"main\" data-x=\"1&amp;amp;2\"><span>hello</span><br/></div>"
+        );
+
+        assert!(SupportedType::parse("application/json").is_err());
+        assert!(parser
+            .parse_from_string("", SupportedType::TextXml)
+            .is_err());
+        assert!(parser
+            .parse_from_string("", SupportedType::TextHtml)
+            .is_ok());
     }
 }
