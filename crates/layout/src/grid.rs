@@ -12,7 +12,7 @@ use crate::display_list::DrawCmd;
 use crate::fc::{
     BoxEdges, FormattingContext, IntrinsicSizes, LayoutConstraints, LayoutContext, LayoutOutput,
     dispatch_layout, dispatch_measure_intrinsic, layout_abspos_child, resolve_block_horizontal,
-    resolve_definite_content_height,
+    resolve_definite_content_height, sort_display_list_by_stacking, stacking_key,
 };
 
 /// CSS Grid formatting context.
@@ -269,6 +269,9 @@ impl FormattingContext for GridFC {
 
         let mut row_y = content_y;
         let mut max_bottom = content_y;
+        let children_cmd_start = ctx.arena.display_list.len();
+        let mut paint_slices: Vec<(usize, usize, i8, i32, usize)> = Vec::new();
+        let mut dom_order = 0usize;
 
         for (r, row_h_slot) in row_heights.iter_mut().enumerate().take(num_rows) {
             let mut this_row_h = *row_h_slot;
@@ -285,6 +288,8 @@ impl FormattingContext for GridFC {
                     ctx.forced_border_width = Some(child_avail);
                 }
 
+                let (layer, z) = stacking_key(ctx, item.node, true);
+                let c_cmd_start = ctx.arena.display_list.len();
                 let out = dispatch_layout(
                     ctx,
                     item.node,
@@ -295,6 +300,11 @@ impl FormattingContext for GridFC {
                         available_height: None,
                     },
                 );
+                let c_cmd_end = ctx.arena.display_list.len();
+                if c_cmd_end > c_cmd_start {
+                    paint_slices.push((c_cmd_start, c_cmd_end, layer, z, dom_order));
+                }
+                dom_order += 1;
 
                 let item_h = out.border_box[3] + child_edges.margin_top + child_edges.margin_bottom;
                 if item.row_end == r + 1 {
@@ -367,18 +377,19 @@ impl FormattingContext for GridFC {
                 } else {
                     ctx.containing_block
                 };
-                let z = ctx.styles.z_index(abs_child).unwrap_or(0);
+                let (layer, z) = stacking_key(ctx, abs_child, false);
                 let abs_cmd_start = ctx.arena.display_list.len();
                 layout_abspos_child(ctx, abs_child, cb, (content_x, content_y));
-                if z < 0 && abs_cmd_start < ctx.arena.display_list.len() {
-                    let neg_cmds = ctx.arena.display_list.split_off(abs_cmd_start);
-                    ctx.arena
-                        .display_list
-                        .splice(cmd_start..cmd_start, neg_cmds);
+                let abs_cmd_end = ctx.arena.display_list.len();
+                if abs_cmd_end > abs_cmd_start {
+                    paint_slices.push((abs_cmd_start, abs_cmd_end, layer, z, dom_order));
                 }
+                dom_order += 1;
             }
             ctx.containing_block = prev_cb;
         }
+
+        sort_display_list_by_stacking(&mut ctx.arena.display_list, children_cmd_start, &mut paint_slices);
 
         if invisible_subtree {
             ctx.arena.display_list.truncate(cmd_start);

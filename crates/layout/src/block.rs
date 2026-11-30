@@ -123,6 +123,19 @@ impl FormattingContext for BlockFC {
         } else {
             None
         };
+        let bg_img_idx = if inh.visibility == Visibility::Visible
+            && style.opacity > 0
+            && let Some(bg) = ctx.styles.background(node)
+        {
+            let idx = ctx.arena.display_list.len();
+            ctx.arena.display_list.push(DrawCmd::BackgroundImage {
+                rect: [border_x, border_y, border_w, 0.0],
+                bg: Box::new(bg.clone()),
+            });
+            Some(idx)
+        } else {
+            None
+        };
 
         let border_idx = if inh.visibility == Visibility::Visible
             && style.opacity > 0
@@ -339,6 +352,11 @@ impl FormattingContext for BlockFC {
         {
             rect[3] = border_h;
         }
+        if let Some(idx) = bg_img_idx
+            && let DrawCmd::BackgroundImage { rect, .. } = &mut ctx.arena.display_list[idx]
+        {
+            rect[3] = border_h;
+        }
         if let Some(idx) = border_idx
             && let DrawCmd::BorderRect { rect, .. } = &mut ctx.arena.display_list[idx]
         {
@@ -395,10 +413,21 @@ impl FormattingContext for BlockFC {
             .content_width
             .max(final_border_box[0] + final_border_box[2]);
 
+        let (out_mt, out_mb) = if !is_bfc
+            && definite_content_h.is_none()
+            && edges.vertical_pb() == 0.0
+            && border_h == 0.0
+        {
+            // CSS 2.1 §8.3.1: self-collapsing empty block collapses its top and bottom margins.
+            (0.0, collapse_margins(edges.margin_top, edges.margin_bottom))
+        } else {
+            (edges.margin_top, edges.margin_bottom)
+        };
+
         LayoutOutput {
             border_box: final_border_box,
-            margin_top: edges.margin_top,
-            margin_bottom: edges.margin_bottom,
+            margin_top: out_mt,
+            margin_bottom: out_mb,
         }
     }
 

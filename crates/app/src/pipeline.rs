@@ -210,7 +210,7 @@ fn finish_parsed_page(
     };
 
     let sub_start = Instant::now();
-    let (external_css, images, image_sizes, script_sources) =
+    let (external_css, data_css, mut images, mut image_sizes, script_sources) =
         fetch_subresources(client, &parsed, &base_url, viewport, cache);
     let fetch_ms = initial_fetch_ms + sub_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -218,9 +218,10 @@ fn finish_parsed_page(
     run_page_scripts(&mut js, &mut parsed.dom, &parsed.scripts, &base_url, &script_sources);
     let _ = js.take_dom_dirty();
 
-    // External stylesheets first, then inline <style> blocks.
+    // External stylesheets first, then inline <style> blocks, then `data:text/css` links.
     let mut css_sources = external_css;
     css_sources.extend(parsed.inline_styles.iter().cloned());
+    css_sources.extend(data_css);
 
     let style_start = Instant::now();
     let (styles, css_stats_opt, parsed_sheets_for_warm) = if let Some(tpl) = template {
@@ -280,6 +281,30 @@ fn finish_parsed_page(
         }
         _ => None,
     };
+
+    for bg in styles.backgrounds.values() {
+        if let css::BackgroundImage::Url(raw_url) = &bg.image
+            && raw_url.trim().starts_with("data:")
+            && !images.contains_key(raw_url.as_ref())
+            && let Some((meta, bytes)) = decode_data_uri(raw_url.trim())
+        {
+            let mime = meta.split(';').next().unwrap_or("").trim();
+            if mime.starts_with("image/")
+                && let Ok(decoded) = net::decode_image(&bytes)
+            {
+                let key = raw_url.to_string();
+                image_sizes.insert(key.clone(), decoded.width, decoded.height);
+                images.insert(
+                    key,
+                    PaintImage {
+                        width: decoded.width,
+                        height: decoded.height,
+                        rgba: decoded.rgba,
+                    },
+                );
+            }
+        }
+    }
 
     let fonts = FontSet::global();
     let layout_start = Instant::now();
@@ -685,7 +710,7 @@ fn fetch_subresources(
     base_url: &str,
     viewport: Viewport,
     cache: Option<&PrefetchCache>,
-) -> (Vec<String>, ImageMap, ImageSizes, HashMap<String, String>) {
+) -> (Vec<String>, Vec<String>, ImageMap, ImageSizes, HashMap<String, String>) {
     // 1. Collect unique external stylesheet URLs (and inline `data:text/css` stylesheets).
     let mut css_urls: Vec<String> = Vec::new();
     let mut data_css: Vec<String> = Vec::new();
@@ -884,7 +909,6 @@ fn fetch_subresources(
     });
 
     let mut external_css: Vec<String> = Vec::new();
-    external_css.extend(data_css);
     for (sheet_url, body_opt) in css_urls
         .iter()
         .zip(css_results.into_iter().map(|m| m.into_inner().unwrap()))
@@ -957,6 +981,7 @@ fn fetch_subresources(
 
     (
         external_css,
+        data_css,
         images,
         image_sizes,
         script_results.into_inner().unwrap(),

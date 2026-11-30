@@ -124,6 +124,20 @@ pub fn paint_display_list(
                     fb.fill_rect(tx, ty, rect[2], rect[3], color.to_rgba_bytes(), clip);
                 }
             }
+            DrawCmd::BackgroundImage { rect, bg } => {
+                if clip.is_empty() {
+                    continue;
+                }
+                let tx = rect[0] + ox;
+                let ty = rect[1] + oy;
+                crate::background::paint_background_image(
+                    fb,
+                    [tx, ty, rect[2], rect[3]],
+                    bg,
+                    images,
+                    clip,
+                );
+            }
             DrawCmd::BorderRect {
                 rect,
                 widths,

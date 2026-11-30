@@ -342,6 +342,12 @@ impl<'a> LayoutContext<'a> {
                 border_radius: style.border_radius,
             });
         }
+        if let Some(bg) = self.styles.background(node) {
+            self.arena.display_list.push(DrawCmd::BackgroundImage {
+                rect: border_box,
+                bg: Box::new(bg.clone()),
+            });
+        }
         if style.has_visible_border() && !style.border_color.is_transparent() {
             let widths = [
                 style.border_top_px(),
@@ -444,7 +450,8 @@ pub(crate) fn apply_subtree_opacity(cmds: &mut [DrawCmd], opacity: u8) {
             | DrawCmd::DrawLine { color, .. } => {
                 *color = apply_opacity(*color, opacity);
             }
-            DrawCmd::DrawImage { .. }
+            DrawCmd::BackgroundImage { .. }
+            | DrawCmd::DrawImage { .. }
             | DrawCmd::DrawSvg { .. }
             | DrawCmd::PushClip { .. }
             | DrawCmd::PopClip => {}
@@ -640,6 +647,7 @@ pub(crate) fn resolve_definite_content_height(
 pub(crate) fn translate_draw_cmd(cmd: &mut DrawCmd, dx: f32, dy: f32) {
     match cmd {
         DrawCmd::FillRect { rect, .. }
+        | DrawCmd::BackgroundImage { rect, .. }
         | DrawCmd::BorderRect { rect, .. }
         | DrawCmd::DrawImage { rect, .. }
         | DrawCmd::DrawSvg { rect, .. }

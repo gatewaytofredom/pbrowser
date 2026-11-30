@@ -149,6 +149,19 @@ impl FormattingContext for FlexFC {
         } else {
             None
         };
+        let bg_img_idx = if inh.visibility == Visibility::Visible
+            && style.opacity > 0
+            && let Some(bg) = ctx.styles.background(node)
+        {
+            let idx = ctx.arena.display_list.len();
+            ctx.arena.display_list.push(DrawCmd::BackgroundImage {
+                rect: [border_x, border_y, border_w, 0.0],
+                bg: Box::new(bg.clone()),
+            });
+            Some(idx)
+        } else {
+            None
+        };
 
         let border_idx = if inh.visibility == Visibility::Visible
             && style.opacity > 0
@@ -368,6 +381,11 @@ impl FormattingContext for FlexFC {
         // Patch reserved background/border/clip heights in-place.
         if let Some(idx) = bg_idx
             && let DrawCmd::FillRect { rect, .. } = &mut ctx.arena.display_list[idx]
+        {
+            rect[3] = border_h;
+        }
+        if let Some(idx) = bg_img_idx
+            && let DrawCmd::BackgroundImage { rect, .. } = &mut ctx.arena.display_list[idx]
         {
             rect[3] = border_h;
         }
@@ -1019,6 +1037,7 @@ fn layout_row_flex(
                         for cmd in &mut ctx.arena.display_list[p.cmd_start..p.cmd_end] {
                             match cmd {
                                 DrawCmd::FillRect { rect, .. }
+                                | DrawCmd::BackgroundImage { rect, .. }
                                 | DrawCmd::BorderRect { rect, .. }
                                     if (rect[3] - p.border_h).abs() < 0.5 =>
                                 {

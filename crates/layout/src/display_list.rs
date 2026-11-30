@@ -19,6 +19,11 @@ pub enum DrawCmd {
         color: Color,
         border_radius: u8,
     },
+    /// CSS `background-image` / gradient layer (`rect = [x, y, w, h]`).
+    BackgroundImage {
+        rect: [f32; 4],
+        bg: Box<css::BackgroundStyle>,
+    },
     /// Four-sided rectangle border (`rect = [x, y, w, h]`, `widths = [top, right, bottom, left]`).
     BorderRect {
         rect: [f32; 4],
