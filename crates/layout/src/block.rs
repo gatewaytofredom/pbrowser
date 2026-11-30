@@ -8,10 +8,10 @@ use css::{BoxStyle, Color, Display, Float, ListStyleType, Position, Visibility};
 use crate::display_list::DrawCmd;
 use crate::fc::{
     ActiveFloat, BoxEdges, FormattingContext, IntrinsicSizes, LayoutConstraints, LayoutContext,
-    LayoutOutput, apply_opacity, clamp_width, collapse_margins, dispatch_layout,
-    dispatch_measure_intrinsic, layout_abspos_child, resolve_block_horizontal,
+    LayoutOutput, apply_opacity, apply_subtree_opacity, clamp_width, collapse_margins,
+    dispatch_layout, dispatch_measure_intrinsic, layout_abspos_child, resolve_block_horizontal,
     resolve_content_width, resolve_definite_content_height, resolve_final_content_height,
-    translate_layout_range,
+    sort_display_list_by_stacking, stacking_key, translate_layout_range,
 };
 use crate::fonts::FontId;
 use crate::inline::InlineFC;
@@ -192,7 +192,9 @@ impl FormattingContext for BlockFC {
         // Lay out normal-flow children inside `[content_x, content_y, content_w]`.
         let child_avail_h = definite_content_h.or_else(|| style.height.to_px_raw());
         let children: Vec<NodeId> = ctx.dom.children(node).collect();
-        let mut abs_children: Vec<(NodeId, f32, f32)> = Vec::new();
+        let children_cmd_start = ctx.arena.display_list.len();
+        let mut abs_children: Vec<(NodeId, f32, f32, usize)> = Vec::new();
+        let mut paint_slices: Vec<(usize, usize, i8, i32, usize)> = Vec::new();
         let mut auto_content_h = if (ctx.styles.before(node).is_some()
             || ctx.styles.after(node).is_some())
             && !has_block_children(ctx, node)
@@ -211,7 +213,7 @@ impl FormattingContext for BlockFC {
                 inh.text_align,
             )
         } else {
-            layout_block_children_with_abs(
+            layout_block_children_stacked(
                 ctx,
                 &children,
                 content_x,
@@ -220,6 +222,7 @@ impl FormattingContext for BlockFC {
                 child_avail_h,
                 inh.text_align,
                 &mut abs_children,
+                &mut paint_slices,
             )
         };
 
@@ -301,7 +304,7 @@ impl FormattingContext for BlockFC {
                 prev_cb
             };
             ctx.containing_block = container_cb;
-            for (abs_child, sx, sy) in abs_children {
+            for (abs_child, sx, sy, order) in abs_children {
                 let c_pos = ctx.styles.box_style(abs_child).position;
                 let cb = if c_pos == Position::Fixed {
                     [
@@ -313,8 +316,19 @@ impl FormattingContext for BlockFC {
                 } else {
                     container_cb
                 };
+                let (layer, z) = stacking_key(ctx, abs_child, false);
+                let abs_cmd_start = ctx.arena.display_list.len();
                 layout_abspos_child(ctx, abs_child, cb, (sx, sy));
+                let abs_cmd_end = ctx.arena.display_list.len();
+                if abs_cmd_end > abs_cmd_start {
+                    paint_slices.push((abs_cmd_start, abs_cmd_end, layer, z, order));
+                }
             }
+        }
+
+        sort_display_list_by_stacking(&mut ctx.arena.display_list, children_cmd_start, &mut paint_slices);
+        if style.opacity > 0 && style.opacity < 255 {
+            apply_subtree_opacity(&mut ctx.arena.display_list[children_cmd_start..], style.opacity);
         }
 
         ctx.containing_block = prev_cb;
@@ -463,14 +477,49 @@ pub(crate) fn layout_block_children_with_abs(
     text_align: css::TextAlign,
     abs_children: &mut Vec<(NodeId, f32, f32)>,
 ) -> f32 {
+    let mut abs_with_order = Vec::new();
+    let mut paint_slices = Vec::new();
+    let h = layout_block_children_stacked(
+        ctx,
+        children,
+        content_x,
+        content_y,
+        content_w,
+        avail_h,
+        text_align,
+        &mut abs_with_order,
+        &mut paint_slices,
+    );
+    for (node, sx, sy, _) in abs_with_order {
+        abs_children.push((node, sx, sy));
+    }
+    h
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_block_children_stacked(
+    ctx: &mut LayoutContext<'_>,
+    children: &[NodeId],
+    content_x: f32,
+    content_y: f32,
+    content_w: f32,
+    avail_h: Option<f32>,
+    text_align: css::TextAlign,
+    abs_children: &mut Vec<(NodeId, f32, f32, usize)>,
+    paint_slices: &mut Vec<(usize, usize, i8, i32, usize)>,
+) -> f32 {
     let mut cur_y = content_y;
     let mut prev_margin_bottom: Option<f32> = None;
     let mut inline_run: Vec<NodeId> = Vec::new();
+    let mut inline_first_order: usize = 0;
 
     let flush_inline = |ctx: &mut LayoutContext<'_>,
                         inline_run: &mut Vec<NodeId>,
                         cur_y: &mut f32,
-                        prev_margin_bottom: &mut Option<f32>| {
+                        prev_margin_bottom: &mut Option<f32>,
+                        paint_slices: &mut Vec<(usize, usize, i8, i32, usize)>,
+                        abs_children: &mut Vec<(NodeId, f32, f32, usize)>,
+                        first_order: usize| {
         if inline_run.is_empty() {
             return;
         }
@@ -486,20 +535,59 @@ pub(crate) fn layout_block_children_with_abs(
         if let Some(mb) = prev_margin_bottom.take() {
             *cur_y += mb;
         }
-        let h = InlineFC::layout_run(ctx, inline_run, content_x, *cur_y, content_w, text_align);
+        let mut max_sk = (0i8, 0i32);
+        for &id in inline_run.iter() {
+            if ctx.dom.kind(id) == NodeKind::Element
+                && ctx.styles.box_style(id).is_out_of_flow_positioned()
+            {
+                continue;
+            }
+            let sk = stacking_key(ctx, id, false);
+            if sk > max_sk {
+                max_sk = sk;
+            }
+        }
+        let run_cmd_start = ctx.arena.display_list.len();
+        let mut abs_anchors = Vec::new();
+        let h = InlineFC::layout_run_with_abs(
+            ctx,
+            None,
+            inline_run,
+            content_x,
+            *cur_y,
+            content_w,
+            text_align,
+            &mut abs_anchors,
+        );
+        let run_cmd_end = ctx.arena.display_list.len();
+        if run_cmd_end > run_cmd_start {
+            paint_slices.push((run_cmd_start, run_cmd_end, max_sk.0, max_sk.1, first_order));
+        }
+        for (abs_node, sx, sy) in abs_anchors {
+            abs_children.push((abs_node, sx, sy, first_order));
+        }
         *cur_y += h;
         inline_run.clear();
     };
 
-    for &child in children {
+    for (order, &child) in children.iter().enumerate() {
         if ctx.is_not_rendered(child) {
             continue;
         }
 
         let is_elem = ctx.dom.kind(child) == NodeKind::Element;
         if is_elem && ctx.styles.box_style(child).is_out_of_flow_positioned() {
+            if !inline_run.is_empty()
+                && matches!(
+                    ctx.styles.box_style(child).display,
+                    Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::InlineGrid
+                )
+            {
+                inline_run.push(child);
+                continue;
+            }
             let static_y = cur_y + prev_margin_bottom.unwrap_or(0.0);
-            abs_children.push((child, content_x, static_y));
+            abs_children.push((child, content_x, static_y, order));
             continue;
         }
         let child_float = if is_elem {
@@ -510,7 +598,15 @@ pub(crate) fn layout_block_children_with_abs(
 
         // Handle floated elements (CSS 2.1 §9.5.1 horizontal placement & §10.3.5 shrink-to-fit).
         if is_elem && child_float != Float::None && content_w > 0.0 {
-            flush_inline(ctx, &mut inline_run, &mut cur_y, &mut prev_margin_bottom);
+            flush_inline(
+                ctx,
+                &mut inline_run,
+                &mut cur_y,
+                &mut prev_margin_bottom,
+                paint_slices,
+                abs_children,
+                inline_first_order,
+            );
             if let Some(mb) = prev_margin_bottom.take() {
                 cur_y += mb;
             }
@@ -607,6 +703,8 @@ pub(crate) fn layout_block_children_with_abs(
             // Lock the resolved border-box width so percentage widths (e.g. `width: 16.6667%`)
             // are not resolved a second time against the float's own narrowed `available_width`.
             ctx.forced_border_width = Some(final_border_w);
+            let (layer, z) = stacking_key(ctx, child, false);
+            let c_cmd_start = ctx.arena.display_list.len();
             let out = dispatch_layout(
                 ctx,
                 child,
@@ -617,6 +715,10 @@ pub(crate) fn layout_block_children_with_abs(
                     available_height: avail_h,
                 },
             );
+            let c_cmd_end = ctx.arena.display_list.len();
+            if c_cmd_end > c_cmd_start {
+                paint_slices.push((c_cmd_start, c_cmd_end, layer, z, order));
+            }
             ctx.active_floats = saved;
             ctx.arena.rects[box_slot] = out.border_box;
             ctx.active_floats.push(ActiveFloat {
@@ -630,7 +732,15 @@ pub(crate) fn layout_block_children_with_abs(
         }
 
         if ctx.is_block_level(child) {
-            flush_inline(ctx, &mut inline_run, &mut cur_y, &mut prev_margin_bottom);
+            flush_inline(
+                ctx,
+                &mut inline_run,
+                &mut cur_y,
+                &mut prev_margin_bottom,
+                paint_slices,
+                abs_children,
+                inline_first_order,
+            );
 
             let child_style = *ctx.styles.box_style(child);
             let child_edges = BoxEdges::resolve(&child_style, content_w);
@@ -674,6 +784,8 @@ pub(crate) fn layout_block_children_with_abs(
             ctx.arena.rects.push([0.0; 4]);
             ctx.arena.node_ids.push(child);
 
+            let (layer, z) = stacking_key(ctx, child, false);
+            let c_cmd_start = ctx.arena.display_list.len();
             let out = dispatch_layout(
                 ctx,
                 child,
@@ -684,16 +796,31 @@ pub(crate) fn layout_block_children_with_abs(
                     available_height: avail_h,
                 },
             );
+            let c_cmd_end = ctx.arena.display_list.len();
+            if c_cmd_end > c_cmd_start {
+                paint_slices.push((c_cmd_start, c_cmd_end, layer, z, order));
+            }
 
             ctx.arena.rects[box_slot] = out.border_box;
             cur_y = out.border_box[1] + out.border_box[3];
             prev_margin_bottom = Some(out.margin_bottom);
         } else {
+            if inline_run.is_empty() {
+                inline_first_order = order;
+            }
             inline_run.push(child);
         }
     }
 
-    flush_inline(ctx, &mut inline_run, &mut cur_y, &mut prev_margin_bottom);
+    flush_inline(
+        ctx,
+        &mut inline_run,
+        &mut cur_y,
+        &mut prev_margin_bottom,
+        paint_slices,
+        abs_children,
+        inline_first_order,
+    );
 
     if let Some(mb) = prev_margin_bottom {
         cur_y += mb;
