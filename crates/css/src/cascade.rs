@@ -281,7 +281,9 @@ impl CompiledStylesheet {
                         value: decl.value.clone(),
                         important: decl.important,
                     });
-                } else if contains_var_reference(&decl.value) || contains_math_function(&decl.value)
+                } else if contains_var_reference(&decl.value)
+                    || contains_math_function(&decl.value)
+                    || (decl.name != "content" && contains_attr_function(&decl.value))
                 {
                     self.dynamic_decls.push(CompiledRawDecl {
                         name: decl.name.clone(),
@@ -851,6 +853,7 @@ pub fn compute_styles_compiled(
                                 source_order: rule.source_order,
                             };
                             apply_compiled_dynamic_declaration(
+                                dom,
                                 &custom_props,
                                 node,
                                 scope_id,
@@ -884,8 +887,10 @@ pub fn compute_styles_compiled(
                         };
                         if contains_var_reference(&decl.value)
                             || contains_math_function(&decl.value)
+                            || (decl.name != "content" && contains_attr_function(&decl.value))
                         {
                             apply_dynamic_declaration(
+                                dom,
                                 &custom_props,
                                 node,
                                 &decl.name,
@@ -1067,6 +1072,7 @@ fn resolve_pseudo_element(
                     source_order: rule.source_order,
                 };
                 apply_compiled_dynamic_declaration(
+                    dom,
                     custom_props,
                     node,
                     scope_id,
@@ -1145,6 +1151,7 @@ fn cascade_level(origin: Origin, important: bool) -> u8 {
 
 #[allow(clippy::too_many_arguments)]
 fn apply_compiled_dynamic_declaration(
+    dom: &DomArena,
     custom_props: &CustomPropertyTable,
     node: NodeId,
     scope_id: u32,
@@ -1157,6 +1164,21 @@ fn apply_compiled_dynamic_declaration(
     viewport: Viewport,
     scratch: &mut CascadeScratch,
 ) {
+    if name != "content" && contains_attr_function(raw_value) {
+        apply_dynamic_declaration(
+            dom,
+            custom_props,
+            node,
+            name,
+            raw_value,
+            key,
+            parent_font_size,
+            root_font_size,
+            viewport,
+            scratch,
+        );
+        return;
+    }
     let cache_key = (scope_id, dyn_idx);
     if !scratch.dyn_decl_cache.contains_key(&cache_key) {
         let entry = match custom_props.resolve_value(node, raw_value) {
@@ -1206,6 +1228,7 @@ fn apply_compiled_dynamic_declaration(
 
 #[allow(clippy::too_many_arguments)]
 fn apply_dynamic_declaration(
+    dom: &DomArena,
     custom_props: &CustomPropertyTable,
     node: NodeId,
     name: &str,
@@ -1216,7 +1239,18 @@ fn apply_dynamic_declaration(
     viewport: Viewport,
     scratch: &mut CascadeScratch,
 ) {
-    let Some(var_resolved) = custom_props.resolve_value(node, raw_value) else {
+    let attr_resolved;
+    let effective_raw = if name != "content" && contains_attr_function(raw_value) {
+        let Some(r) = resolve_attr_functions(dom, node, raw_value) else {
+            insert_unset_for_property(&mut scratch.slots, name, key);
+            return;
+        };
+        attr_resolved = r;
+        attr_resolved.as_str()
+    } else {
+        raw_value
+    };
+    let Some(var_resolved) = custom_props.resolve_value(node, effective_raw) else {
         insert_unset_for_property(&mut scratch.slots, name, key);
         return;
     };
@@ -1266,6 +1300,145 @@ fn insert_unset_for_property(
         _ => return,
     };
     insert_slot(slots, pv, key);
+}
+
+fn contains_attr_function(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut i = 0usize;
+    let mut in_quote: u8 = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quote != 0 {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == in_quote {
+                in_quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_quote = b;
+            i += 1;
+            continue;
+        }
+        if i + 5 <= bytes.len()
+            && value[i..i + 5].eq_ignore_ascii_case("attr(")
+            && (i == 0
+                || (!bytes[i - 1].is_ascii_alphanumeric()
+                    && bytes[i - 1] != b'-'
+                    && bytes[i - 1] != b'_'))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn resolve_attr_functions(dom: &DomArena, node: NodeId, value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut out = String::with_capacity(value.len());
+    let mut i = 0usize;
+    let mut in_quote: u8 = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quote != 0 {
+            out.push(b as char);
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 1;
+                out.push(bytes[i] as char);
+            } else if b == in_quote {
+                in_quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_quote = b;
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if i + 5 <= bytes.len()
+            && value[i..i + 5].eq_ignore_ascii_case("attr(")
+            && (i == 0
+                || (!bytes[i - 1].is_ascii_alphanumeric()
+                    && bytes[i - 1] != b'-'
+                    && bytes[i - 1] != b'_'))
+        {
+            let mut j = i + 5;
+            let mut depth = 1i32;
+            let mut q: u8 = 0;
+            while j < bytes.len() && depth > 0 {
+                let c = bytes[j];
+                if q != 0 {
+                    if c == b'\\' && j + 1 < bytes.len() {
+                        j += 2;
+                        continue;
+                    }
+                    if c == q {
+                        q = 0;
+                    }
+                } else if c == b'"' || c == b'\'' {
+                    q = c;
+                } else if c == b'(' {
+                    depth += 1;
+                } else if c == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            if depth != 0 {
+                return None;
+            }
+            let inner = value[i + 5..j].trim();
+            let resolved = eval_single_attr_func(dom, node, inner)?;
+            out.push_str(&resolved);
+            i = j + 1;
+            continue;
+        }
+        let ch = value[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Some(out)
+}
+
+fn eval_single_attr_func(dom: &DomArena, node: NodeId, inner: &str) -> Option<String> {
+    let (lhs, fallback) = if let Some(comma) = inner.find(',') {
+        (inner[..comma].trim(), Some(inner[comma + 1..].trim()))
+    } else {
+        (inner.trim(), None)
+    };
+    let mut parts = lhs.split_whitespace();
+    let name = parts.next()?;
+    let unit_or_type = parts.next().map(str::to_ascii_lowercase);
+    let raw_attr = dom.attr(node, name);
+
+    let parsed = raw_attr.and_then(|val| match unit_or_type.as_deref() {
+        Some(u @ ("px" | "em" | "rem" | "ex" | "vw" | "vh" | "%")) => {
+            let num: f32 = val.trim().parse().ok()?;
+            if num.is_finite() {
+                Some(format!("{num}{u}"))
+            } else {
+                None
+            }
+        }
+        Some("number") => {
+            let num: f32 = val.trim().parse().ok()?;
+            num.is_finite().then(|| num.to_string())
+        }
+        Some("raw-string") | Some("string") | None => Some(val.to_string()),
+        Some(_) => None,
+    });
+
+    parsed.or_else(|| fallback.map(str::to_string))
 }
 
 fn resolve_font_size(
