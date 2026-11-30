@@ -855,4 +855,51 @@ mod tests {
         );
         assert_eq!(doc.dom.attr(div, "data-click"), Some("t2,|inp->parent"));
     }
+
+    #[test]
+    fn wave3_in_operator_style_read_write_and_stop_propagation() {
+        let mut doc = parse_html(
+            "<!doctype html><html><body><div id=\"outer\"><button id=\"btn\">Go</button></div></body></html>",
+        );
+        let mut rt = JsRuntime::new("https://example.org/", 1280.0, 720.0);
+        rt.exec_script(
+            &mut doc.dom,
+            r#"
+            const hasQS = "querySelector" in document;
+            const hasLS = "localStorage" in window;
+            console.warn("wave3-warn");
+            console.error("wave3-err");
+
+            const outer = document.getElementById("outer");
+            const btn = document.getElementById("btn");
+            btn.style.color = "red";
+            const clr = btn.style.color;
+
+            const span = document.createElement("span");
+            outer.appendChild(span);
+            const hasChildBefore = outer.children.length;
+            outer.removeChild(span);
+            const hasChildAfter = outer.children.length;
+
+            let log = "";
+            outer.addEventListener("click", (e) => { log += "outer:" + (e.currentTarget === outer); });
+            btn.addEventListener("click", (e) => {
+                log += "btn:" + (e.target === btn);
+                e.stopPropagation();
+            });
+
+            outer.setAttribute("data-w3", `${hasQS}|${hasLS}|${clr}|${hasChildBefore}|${hasChildAfter}`);
+            function syncLog() { outer.setAttribute("data-log", log); }
+            "#,
+        )
+        .expect("wave3 script should execute cleanly");
+
+        let btn = css::query_selector(&doc.dom, NodeId::ROOT, "#btn").unwrap();
+        rt.dispatch_click(&mut doc.dom, btn);
+        rt.exec_script(&mut doc.dom, "syncLog();").unwrap();
+
+        let outer = css::query_selector(&doc.dom, NodeId::ROOT, "#outer").unwrap();
+        assert_eq!(doc.dom.attr(outer, "data-w3"), Some("true|true|red|2|1"));
+        assert_eq!(doc.dom.attr(outer, "data-log"), Some("btn:true"));
+    }
 }
