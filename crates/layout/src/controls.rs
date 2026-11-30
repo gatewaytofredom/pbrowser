@@ -24,10 +24,25 @@ pub fn is_atomic_inline_element(dom: &DomArena, node: NodeId) -> bool {
     )
 }
 
-/// Measures an `<img>` element's `(width, height)` in CSS pixels.
+/// Returns `true` if `node` is an `<object>` whose `data` attribute resolved to a decoded image.
+#[inline]
+pub fn is_renderable_image_object(ctx: &LayoutContext<'_>, node: NodeId) -> bool {
+    ctx.dom.kind(node) == NodeKind::Element
+        && ctx.dom.tag(node) == TagId::Object
+        && ctx
+            .dom
+            .attr(node, "data")
+            .is_some_and(|d| ctx.images.get(d).is_some())
+}
+
+/// Measures an `<img>` or image `<object>` element's `(width, height)` in CSS pixels.
 pub fn measure_image(ctx: &LayoutContext<'_>, node: NodeId, max_width: f32) -> (f32, f32) {
     let style = ctx.styles.box_style(node);
-    let src = ctx.dom.attr_src(node).unwrap_or("");
+    let src = if ctx.dom.tag(node) == TagId::Object {
+        ctx.dom.attr(node, "data").unwrap_or("")
+    } else {
+        ctx.dom.attr_src(node).unwrap_or("")
+    };
     let intrinsic = ctx.images.get(src).map(|(w, h)| (w as f32, h as f32));
 
     let attr_w = ctx.dom.attr_width(node).and_then(parse_html_dim);
@@ -241,7 +256,11 @@ pub fn paint_image(ctx: &mut LayoutContext<'_>, node: NodeId, rect: [f32; 4]) {
         return;
     }
     ctx.emit_box_decoration(node, rect);
-    let src = ctx.dom.attr_src(node).unwrap_or("").to_string();
+    let src = if ctx.dom.tag(node) == TagId::Object {
+        ctx.dom.attr(node, "data").unwrap_or("").to_string()
+    } else {
+        ctx.dom.attr_src(node).unwrap_or("").to_string()
+    };
     let alt = ctx.dom.attr_alt(node).unwrap_or("").to_string();
     ctx.arena.display_list.push(DrawCmd::DrawImage {
         rect,

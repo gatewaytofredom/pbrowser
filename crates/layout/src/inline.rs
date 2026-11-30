@@ -682,6 +682,22 @@ fn collect_inline_items(
                 return;
             }
 
+            if crate::controls::is_renderable_image_object(ctx, node) {
+                let edges = BoxEdges::resolve(style, max_width);
+                let (w, h) = measure_image(ctx, node, max_width);
+                if w > 0.0 || h > 0.0 {
+                    out.push(InlineItem::Image {
+                        node_id: node,
+                        width: w,
+                        height: h,
+                        margin_left: edges.margin_left,
+                        margin_right: edges.margin_right,
+                    });
+                    *prev_was_space = false;
+                }
+                return;
+            }
+
             if is_atomic_inline_element(ctx.dom, node)
                 && !(tag == TagId::Button && style.display == Display::InlineFlex)
             {

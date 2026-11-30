@@ -612,6 +612,73 @@ fn run_page_scripts(
     let _ = js.dispatch_dom_content_loaded(dom);
 }
 
+fn percent_decode_bytes(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+fn base64_decode_bytes(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            b' ' | b'\t' | b'\r' | b'\n' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn decode_data_uri(uri: &str) -> Option<(&str, Vec<u8>)> {
+    let rest = uri.strip_prefix("data:")?;
+    let (meta, payload) = rest.split_once(',')?;
+    let is_base64 = meta
+        .split(';')
+        .any(|part| part.trim().eq_ignore_ascii_case("base64"));
+    let bytes = if is_base64 {
+        let decoded_pct = percent_decode_bytes(payload);
+        let s = std::str::from_utf8(&decoded_pct).ok()?;
+        base64_decode_bytes(s)?
+    } else {
+        percent_decode_bytes(payload)
+    };
+    Some((meta, bytes))
+}
+
 fn fetch_subresources(
     client: &NetClient,
     parsed: &ParsedDocument,
@@ -619,12 +686,25 @@ fn fetch_subresources(
     viewport: Viewport,
     cache: Option<&PrefetchCache>,
 ) -> (Vec<String>, ImageMap, ImageSizes, HashMap<String, String>) {
-    // 1. Collect unique external stylesheet URLs.
+    // 1. Collect unique external stylesheet URLs (and inline `data:text/css` stylesheets).
     let mut css_urls: Vec<String> = Vec::new();
+    let mut data_css: Vec<String> = Vec::new();
     let mut seen_css: HashSet<String> = HashSet::new();
     for href in &parsed.stylesheet_hrefs {
-        if css_urls.len() >= MAX_STYLESHEETS {
+        if css_urls.len() + data_css.len() >= MAX_STYLESHEETS {
             break;
+        }
+        let trimmed = href.trim();
+        if trimmed.starts_with("data:") {
+            if let Some((meta, bytes)) = decode_data_uri(trimmed) {
+                let mime = meta.split(';').next().unwrap_or("").trim();
+                if (mime.is_empty() || mime.eq_ignore_ascii_case("text/css"))
+                    && let Ok(text) = String::from_utf8(bytes)
+                {
+                    data_css.push(text);
+                }
+            }
+            continue;
         }
         if let Ok(resolved) = resolve_url(base_url, href)
             && seen_css.insert(resolved.clone())
@@ -633,23 +713,53 @@ fn fetch_subresources(
         }
     }
 
-    // 2. Collect unique `<img src="...">` raw + resolved pairs.
+    // 2. Collect unique `<img src="...">` and `<object data="...">` image pairs.
     let mut img_tasks: Vec<(String, String)> = Vec::new();
+    let mut data_images: Vec<(String, PaintImage)> = Vec::new();
     let mut seen_img: HashSet<String> = HashSet::new();
     for i in 0..parsed.dom.len() {
-        if img_tasks.len() >= MAX_IMAGES {
+        if img_tasks.len() + data_images.len() >= MAX_IMAGES {
             break;
         }
         let id = NodeId(i as u32);
-        if parsed.dom.kind(id) == NodeKind::Element
-            && parsed.dom.tag(id) == TagId::Img
-            && let Some(raw_src) = parsed.dom.attr_src(id)
-        {
+        if parsed.dom.kind(id) != NodeKind::Element {
+            continue;
+        }
+        let tag = parsed.dom.tag(id);
+        let raw_opt = if tag == TagId::Img {
+            parsed.dom.attr_src(id)
+        } else if tag == TagId::Object {
+            parsed.dom.attr(id, "data")
+        } else {
+            None
+        };
+        if let Some(raw_src) = raw_opt {
             let trimmed = raw_src.trim();
-            if trimmed.is_empty() || trimmed.starts_with("data:") {
+            if trimmed.is_empty() {
                 continue;
             }
-            if seen_img.insert(raw_src.to_string())
+            if trimmed.starts_with("data:") {
+                if seen_img.insert(raw_src.to_string())
+                    && let Some((meta, bytes)) = decode_data_uri(trimmed)
+                {
+                    let mime = meta.split(';').next().unwrap_or("").trim();
+                    if mime.starts_with("image/")
+                        && let Ok(decoded) = net::decode_image(&bytes)
+                    {
+                        data_images.push((
+                            raw_src.to_string(),
+                            PaintImage {
+                                width: decoded.width,
+                                height: decoded.height,
+                                rgba: decoded.rgba,
+                            },
+                        ));
+                    }
+                }
+                continue;
+            }
+            if tag == TagId::Img
+                && seen_img.insert(raw_src.to_string())
                 && let Ok(resolved) = resolve_url(base_url, trimmed)
             {
                 img_tasks.push((raw_src.to_string(), resolved));
@@ -774,6 +884,7 @@ fn fetch_subresources(
     });
 
     let mut external_css: Vec<String> = Vec::new();
+    external_css.extend(data_css);
     for (sheet_url, body_opt) in css_urls
         .iter()
         .zip(css_results.into_iter().map(|m| m.into_inner().unwrap()))
@@ -839,7 +950,7 @@ fn fetch_subresources(
 
     let mut images = ImageMap::new();
     let mut image_sizes = ImageSizes::new();
-    for (raw_src, img) in img_results.into_inner().unwrap() {
+    for (raw_src, img) in img_results.into_inner().unwrap().into_iter().chain(data_images) {
         image_sizes.insert(raw_src.clone(), img.width, img.height);
         images.insert(raw_src, img);
     }

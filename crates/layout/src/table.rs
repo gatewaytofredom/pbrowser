@@ -7,14 +7,15 @@
 
 use core_arena::{NodeId, NodeKind, TagId};
 use css::{
-    BorderCollapse, Display, VerticalAlign, Visibility,
+    BorderCollapse, BoxStyle, Display, Position, VerticalAlign, Visibility,
 };
 
-use crate::block::layout_block_children;
+use crate::block::layout_block_children_with_abs;
 use crate::display_list::DrawCmd;
 use crate::fc::{
     BoxEdges, FormattingContext, IntrinsicSizes, LayoutConstraints, LayoutContext, LayoutOutput,
-    apply_opacity, dispatch_layout, dispatch_measure_intrinsic, resolve_content_width,
+    apply_opacity, dispatch_layout, dispatch_measure_intrinsic, layout_abspos_child,
+    resolve_content_width,
 };
 
 /// Table formatting context implementation.
@@ -232,6 +233,7 @@ impl FormattingContext for TableFC {
             // cells in the row to the uniform `row_h` and apply vertical alignment!
             struct LaidCell {
                 node: NodeId,
+                is_explicit_cell: bool,
                 box_slot: usize,
                 bg_idx: Option<usize>,
                 border_idx: Option<usize>,
@@ -243,6 +245,9 @@ impl FormattingContext for TableFC {
                 cell_w: f32,
                 natural_h: f32,
                 valign: VerticalAlign,
+                establishes_cb: bool,
+                border: [f32; 4],
+                abs_children: Vec<(NodeId, f32, f32)>,
             }
 
             let mut laid_cells: Vec<LaidCell> = Vec::with_capacity(row.cells.len());
@@ -251,6 +256,7 @@ impl FormattingContext for TableFC {
                 let c_style = *ctx.styles.box_style(cell.node);
                 let c_inh = *ctx.styles.inherited(cell.node);
                 let c_edges = BoxEdges::resolve(&c_style, inner_target_w);
+                let is_explicit_cell = is_table_cell(ctx, cell.node);
 
                 let c_end = (cell.col_start + cell.colspan).min(parsed.num_cols);
                 let cell_x = col_x[cell.col_start];
@@ -258,10 +264,13 @@ impl FormattingContext for TableFC {
                     + spacing * ((c_end - cell.col_start).saturating_sub(1) as f32);
 
                 let box_slot = ctx.arena.rects.len();
-                ctx.arena.rects.push([cell_x, row_y, cell_w, 0.0]);
-                ctx.arena.node_ids.push(cell.node);
+                if is_explicit_cell {
+                    ctx.arena.rects.push([cell_x, row_y, cell_w, 0.0]);
+                    ctx.arena.node_ids.push(cell.node);
+                }
 
-                let c_bg_idx = if c_inh.visibility == Visibility::Visible
+                let c_bg_idx = if is_explicit_cell
+                    && c_inh.visibility == Visibility::Visible
                     && !c_style.background_color.is_transparent()
                 {
                     let idx = ctx.arena.display_list.len();
@@ -275,7 +284,8 @@ impl FormattingContext for TableFC {
                     None
                 };
 
-                let c_border_idx = if c_inh.visibility == Visibility::Visible
+                let c_border_idx = if is_explicit_cell
+                    && c_inh.visibility == Visibility::Visible
                     && c_style.has_visible_border()
                     && !c_style.border_color.is_transparent()
                 {
@@ -299,23 +309,52 @@ impl FormattingContext for TableFC {
                 let content_cmd_start = ctx.arena.display_list.len();
                 let content_box_start = ctx.arena.rects.len();
 
-                let inner_w = (cell_w - c_edges.horizontal_pb()).max(0.0);
-                let cell_children: Vec<NodeId> = ctx.dom.children(cell.node).collect();
-                let inner_h = layout_block_children(
-                    ctx,
-                    &cell_children,
-                    cell_x + c_edges.left_inset(),
-                    row_y + c_edges.top_inset(),
-                    inner_w,
-                    None,
-                    c_inh.text_align,
-                );
+                let mut cell_abs_children: Vec<(NodeId, f32, f32)> = Vec::new();
+                let natural_h = if is_explicit_cell {
+                    let inner_w = (cell_w - c_edges.horizontal_pb()).max(0.0);
+                    let cell_content_y = row_y + c_edges.top_inset();
+                    let cell_children: Vec<NodeId> = ctx.dom.children(cell.node).collect();
+                    let saved_cell_floats = std::mem::take(&mut ctx.active_floats);
+                    let raw_inner_h = layout_block_children_with_abs(
+                        ctx,
+                        &cell_children,
+                        cell_x + c_edges.left_inset(),
+                        cell_content_y,
+                        inner_w,
+                        None,
+                        c_inh.text_align,
+                        &mut cell_abs_children,
+                    );
+                    // Table cells establish an independent BFC and expand to contain floats (CSS 2.1 §10.6.7).
+                    let mut max_float_bottom = cell_content_y + raw_inner_h;
+                    for af in &ctx.active_floats {
+                        max_float_bottom = max_float_bottom.max(af.bottom);
+                    }
+                    let inner_h = (max_float_bottom - cell_content_y).max(0.0);
+                    ctx.active_floats = saved_cell_floats;
+
+                    let explicit_cell_h = c_style.height.to_px_raw().unwrap_or(0.0);
+                    (inner_h + c_edges.vertical_pb()).max(explicit_cell_h)
+                } else {
+                    // Anonymous table-cell wrapping a non-cell element (CSS 2.1 §17.2.1).
+                    let saved_cell_floats = std::mem::take(&mut ctx.active_floats);
+                    let out = dispatch_layout(
+                        ctx,
+                        cell.node,
+                        LayoutConstraints {
+                            x: cell_x,
+                            y: row_y,
+                            available_width: cell_w,
+                            available_height: None,
+                        },
+                    );
+                    ctx.active_floats = saved_cell_floats;
+                    (out.border_box[3] + out.margin_top + out.margin_bottom).max(0.0)
+                };
 
                 let content_cmd_end = ctx.arena.display_list.len();
                 let content_box_end = ctx.arena.rects.len();
 
-                let explicit_cell_h = c_style.height.to_px_raw().unwrap_or(0.0);
-                let natural_h = (inner_h + c_edges.vertical_pb()).max(explicit_cell_h);
                 // Only contribute full height to single-row cells (multi-row spans don't inflate row 1 unnecessarily).
                 if cell.rowspan <= 1 {
                     row_h = row_h.max(natural_h);
@@ -325,6 +364,7 @@ impl FormattingContext for TableFC {
 
                 laid_cells.push(LaidCell {
                     node: cell.node,
+                    is_explicit_cell,
                     box_slot,
                     bg_idx: c_bg_idx,
                     border_idx: c_border_idx,
@@ -336,6 +376,9 @@ impl FormattingContext for TableFC {
                     cell_w,
                     natural_h,
                     valign: c_style.vertical_align,
+                    establishes_cb: is_explicit_cell && c_style.establishes_containing_block(),
+                    border: c_edges.border,
+                    abs_children: cell_abs_children,
                 });
             }
 
@@ -352,9 +395,11 @@ impl FormattingContext for TableFC {
 
             // Patch all cell heights to uniform `row_h` and apply vertical alignment offset.
             for lc in laid_cells {
-                let cell_rect = [lc.cell_x, row_y, lc.cell_w, row_h];
-                ctx.arena.rects[lc.box_slot] = cell_rect;
-                ctx.arena.record_node_rect(lc.node, cell_rect);
+                if lc.is_explicit_cell {
+                    let cell_rect = [lc.cell_x, row_y, lc.cell_w, row_h];
+                    ctx.arena.rects[lc.box_slot] = cell_rect;
+                    ctx.arena.record_node_rect(lc.node, cell_rect);
+                }
 
                 if let Some(idx) = lc.bg_idx
                     && let DrawCmd::FillRect { rect, .. } = &mut ctx.arena.display_list[idx]
@@ -382,6 +427,39 @@ impl FormattingContext for TableFC {
                     for r in &mut ctx.arena.rects[lc.content_box_start..lc.content_box_end] {
                         r[1] += dy;
                     }
+                }
+
+                if !lc.abs_children.is_empty() {
+                    let prev_cb = ctx.containing_block;
+                    let cell_cb = if lc.establishes_cb {
+                        [
+                            lc.cell_x + lc.border[BoxStyle::LEFT],
+                            row_y + lc.border[BoxStyle::TOP],
+                            (lc.cell_w - lc.border[BoxStyle::LEFT] - lc.border[BoxStyle::RIGHT])
+                                .max(0.0),
+                            (row_h - lc.border[BoxStyle::TOP] - lc.border[BoxStyle::BOTTOM])
+                                .max(0.0),
+                        ]
+                    } else {
+                        prev_cb
+                    };
+                    ctx.containing_block = cell_cb;
+                    let static_dy = if dy > 0.5 { dy } else { 0.0 };
+                    for (abs_child, sx, sy) in lc.abs_children {
+                        let c_pos = ctx.styles.box_style(abs_child).position;
+                        let cb = if c_pos == Position::Fixed {
+                            [
+                                0.0,
+                                0.0,
+                                ctx.arena.viewport_width,
+                                ctx.arena.viewport_height,
+                            ]
+                        } else {
+                            cell_cb
+                        };
+                        layout_abspos_child(ctx, abs_child, cb, (sx, sy + static_dy));
+                    }
+                    ctx.containing_block = prev_cb;
                 }
             }
 
@@ -532,6 +610,7 @@ fn collect_table_structure(ctx: &LayoutContext<'_>, table: NodeId) -> ParsedTabl
                     collect_rows_from(ctx, child, &mut body_rows)
                 }
                 _ if disp == Display::TableRow => body_rows.push(RawTableRow::Explicit(child)),
+                _ if !c_style.is_out_of_flow_positioned() => anon_cells.push(child),
                 _ => {}
             }
         }
@@ -561,7 +640,7 @@ fn collect_table_structure(ctx: &LayoutContext<'_>, table: NodeId) -> ParsedTabl
             if ctx.is_not_rendered(cell_node) || ctx.dom.kind(cell_node) != NodeKind::Element {
                 continue;
             }
-            if !is_table_cell(ctx, cell_node) {
+            if ctx.styles.box_style(cell_node).is_out_of_flow_positioned() {
                 continue;
             }
 

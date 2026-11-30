@@ -452,49 +452,8 @@ impl FormattingContext for BlockFC {
     }
 }
 
-/// Lays out a sequence of child nodes inside a block container's content box,
-/// handling block/inline mixing, vertical margin collapsing, simple floats, and out-of-flow
-/// positioned children.
-pub(crate) fn layout_block_children(
-    ctx: &mut LayoutContext<'_>,
-    children: &[NodeId],
-    content_x: f32,
-    content_y: f32,
-    content_w: f32,
-    avail_h: Option<f32>,
-    text_align: css::TextAlign,
-) -> f32 {
-    let mut abs_children = Vec::new();
-    let h = layout_block_children_with_abs(
-        ctx,
-        children,
-        content_x,
-        content_y,
-        content_w,
-        avail_h,
-        text_align,
-        &mut abs_children,
-    );
-    let active_cb = ctx.containing_block;
-    for (abs_child, sx, sy) in abs_children {
-        let c_pos = ctx.styles.box_style(abs_child).position;
-        let cb = if c_pos == Position::Fixed {
-            [
-                0.0,
-                0.0,
-                ctx.arena.viewport_width,
-                ctx.arena.viewport_height,
-            ]
-        } else {
-            active_cb
-        };
-        layout_abspos_child(ctx, abs_child, cb, (sx, sy));
-    }
-    h
-}
-
 #[allow(clippy::too_many_arguments)]
-fn layout_block_children_with_abs(
+pub(crate) fn layout_block_children_with_abs(
     ctx: &mut LayoutContext<'_>,
     children: &[NodeId],
     content_x: f32,
@@ -696,8 +655,14 @@ fn layout_block_children_with_abs(
             let (child_x, child_avail_w) = if ctx.establishes_bfc(child)
                 || !has_block_children(ctx, child)
             {
-                let (cy, cx, cw) =
-                    find_clear_span_for_content(&ctx.active_floats, content_x, content_w, cur_y);
+                let gutter = if ctx.establishes_bfc(child) { 0.0 } else { 10.0 };
+                let (cy, cx, cw) = find_clear_span_for_content(
+                    &ctx.active_floats,
+                    content_x,
+                    content_w,
+                    cur_y,
+                    gutter,
+                );
                 cur_y = cy;
                 (cx, cw)
             } else {
@@ -767,6 +732,7 @@ fn find_clear_span_for_content(
     content_x: f32,
     content_w: f32,
     start_y: f32,
+    gutter: f32,
 ) -> (f32, f32, f32) {
     if floats.is_empty() {
         return (start_y, content_x, content_w);
@@ -785,8 +751,8 @@ fn find_clear_span_for_content(
                     next_y = next_y.min(af.bottom);
                 }
                 match af.side {
-                    Float::Left => left = left.max(af.right + 10.0),
-                    Float::Right => right = right.min(af.left - 10.0),
+                    Float::Left => left = left.max(af.right + gutter),
+                    Float::Right => right = right.min(af.left - gutter),
                     Float::None => {}
                 }
             }
