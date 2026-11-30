@@ -522,6 +522,209 @@ fn escape_xml_attr(s: &str) -> String {
     escape_xml_text(s).replace('"', "&quot;")
 }
 
+/// Options for [`EventTarget::add_event_listener`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AddEventListenerOptions {
+    pub capture: bool,
+    pub once: bool,
+    pub passive: bool,
+}
+
+/// A DOM `CustomEvent` with optional serialized `detail` payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomEvent {
+    pub event_type: String,
+    pub bubbles: bool,
+    pub cancelable: bool,
+    pub detail: Option<String>,
+    pub default_prevented: bool,
+    in_passive_listener: bool,
+}
+
+impl CustomEvent {
+    pub fn new(
+        event_type: impl Into<String>,
+        bubbles: bool,
+        cancelable: bool,
+        detail: Option<String>,
+    ) -> Self {
+        Self {
+            event_type: event_type.into(),
+            bubbles,
+            cancelable,
+            detail,
+            default_prevented: false,
+            in_passive_listener: false,
+        }
+    }
+
+    pub fn prevent_default(&mut self) {
+        if self.cancelable && !self.in_passive_listener {
+            self.default_prevented = true;
+        }
+    }
+}
+
+type EventCallback = Rc<RefCell<dyn FnMut(&mut CustomEvent)>>;
+
+struct RegisteredListener {
+    event_type: String,
+    options: AddEventListenerOptions,
+    callback: EventCallback,
+}
+
+/// A DOM `EventTarget` supporting `once`, `capture`, and `passive` listener options.
+#[derive(Default)]
+pub struct EventTarget {
+    listeners: Vec<RegisteredListener>,
+}
+
+impl EventTarget {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_event_listener(
+        &mut self,
+        event_type: impl Into<String>,
+        options: AddEventListenerOptions,
+        callback: impl FnMut(&mut CustomEvent) + 'static,
+    ) {
+        self.listeners.push(RegisteredListener {
+            event_type: event_type.into(),
+            options,
+            callback: Rc::new(RefCell::new(callback)),
+        });
+    }
+
+    pub fn listener_count(&self, event_type: &str) -> usize {
+        self.listeners
+            .iter()
+            .filter(|l| l.event_type == event_type)
+            .count()
+    }
+
+    /// Dispatches `event` to matching listeners, returning `true` if `preventDefault()`
+    /// was not called.
+    pub fn dispatch_event(&mut self, event: &mut CustomEvent) -> bool {
+        let mut to_invoke = Vec::new();
+        let mut retained = Vec::with_capacity(self.listeners.len());
+
+        for listener in self.listeners.drain(..) {
+            if listener.event_type == event.event_type {
+                to_invoke.push((listener.options, listener.callback.clone()));
+                if !listener.options.once {
+                    retained.push(listener);
+                }
+            } else {
+                retained.push(listener);
+            }
+        }
+        self.listeners = retained;
+
+        for (opts, cb) in to_invoke {
+            let prev_passive = event.in_passive_listener;
+            event.in_passive_listener = opts.passive;
+            (cb.borrow_mut())(event);
+            event.in_passive_listener = prev_passive;
+        }
+
+        !event.default_prevented
+    }
+}
+
+/// Result of [`TextEncoder::encode_into`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncodeIntoResult {
+    pub read: usize,
+    pub written: usize,
+}
+
+/// Encodes UTF-16/Rust strings into UTF-8 byte sequences.
+#[derive(Debug, Default)]
+pub struct TextEncoder;
+
+impl TextEncoder {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn encoding(&self) -> &'static str {
+        "utf-8"
+    }
+
+    pub fn encode(&self, input: &str) -> Vec<u8> {
+        input.as_bytes().to_vec()
+    }
+
+    pub fn encode_into(&self, source: &str, destination: &mut [u8]) -> EncodeIntoResult {
+        let mut read = 0;
+        let mut written = 0;
+        for ch in source.chars() {
+            let len = ch.len_utf8();
+            if written + len > destination.len() {
+                break;
+            }
+            ch.encode_utf8(&mut destination[written..written + len]);
+            written += len;
+            read += ch.len_utf16();
+        }
+        EncodeIntoResult { read, written }
+    }
+}
+
+/// Decodes UTF-8 byte sequences into strings.
+#[derive(Debug, Clone)]
+pub struct TextDecoder {
+    encoding: String,
+    fatal: bool,
+    ignore_bom: bool,
+}
+
+impl TextDecoder {
+    pub fn new(label: Option<&str>, fatal: bool, ignore_bom: bool) -> Result<Self, String> {
+        let normalized = label.unwrap_or("utf-8").trim().to_ascii_lowercase();
+        if normalized != "utf-8" && normalized != "utf8" {
+            return Err(format!(
+                "RangeError: The encoding label provided ('{normalized}') is invalid."
+            ));
+        }
+        Ok(Self {
+            encoding: "utf-8".to_string(),
+            fatal,
+            ignore_bom,
+        })
+    }
+
+    pub fn encoding(&self) -> &str {
+        &self.encoding
+    }
+
+    pub fn fatal(&self) -> bool {
+        self.fatal
+    }
+
+    pub fn ignore_bom(&self) -> bool {
+        self.ignore_bom
+    }
+
+    pub fn decode(&self, input: &[u8]) -> Result<String, String> {
+        let decoded = if self.fatal {
+            std::str::from_utf8(input)
+                .map(str::to_string)
+                .map_err(|e| format!("TypeError: The encoded data was not valid ({e})"))?
+        } else {
+            String::from_utf8_lossy(input).into_owned()
+        };
+
+        if !self.ignore_bom && decoded.starts_with('\u{FEFF}') {
+            Ok(decoded['\u{FEFF}'.len_utf8()..].to_string())
+        } else {
+            Ok(decoded)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -633,5 +836,66 @@ mod tests {
         assert!(parser
             .parse_from_string("", SupportedType::TextHtml)
             .is_ok());
+    }
+
+    #[test]
+    fn custom_event_and_event_target_options() {
+        let mut target = EventTarget::new();
+        let calls = Rc::new(RefCell::new(0usize));
+        let calls_once = calls.clone();
+        target.add_event_listener(
+            "ping",
+            AddEventListenerOptions {
+                once: true,
+                passive: true,
+                capture: false,
+            },
+            move |ev| {
+                *calls_once.borrow_mut() += 1;
+                // Passive listener cannot preventDefault
+                ev.prevent_default();
+            },
+        );
+        assert_eq!(target.listener_count("ping"), 1);
+
+        let mut ev = CustomEvent::new("ping", true, true, Some("{\"n\":1}".to_string()));
+        assert!(target.dispatch_event(&mut ev));
+        assert!(!ev.default_prevented);
+        assert_eq!(*calls.borrow(), 1);
+        assert_eq!(target.listener_count("ping"), 0);
+
+        // Non-passive cancelable listener
+        target.add_event_listener(
+            "ping",
+            AddEventListenerOptions::default(),
+            |ev| ev.prevent_default(),
+        );
+        let mut ev2 = CustomEvent::new("ping", false, true, None);
+        assert!(!target.dispatch_event(&mut ev2));
+        assert!(ev2.default_prevented);
+    }
+
+    #[test]
+    fn text_encoder_and_decoder_utf8_bom_and_fatal() {
+        let encoder = TextEncoder::new();
+        assert_eq!(encoder.encoding(), "utf-8");
+        assert_eq!(encoder.encode("hi🦀"), b"hi\xf0\x9f\xa6\x80");
+
+        let mut buf = [0u8; 4];
+        let res = encoder.encode_into("hi🦀", &mut buf);
+        assert_eq!(res, EncodeIntoResult { read: 2, written: 2 });
+        assert_eq!(&buf[..2], b"hi");
+
+        let decoder = TextDecoder::new(Some("utf-8"), false, false).unwrap();
+        assert_eq!(decoder.decode(b"\xEF\xBB\xBFhello").unwrap(), "hello");
+        assert_eq!(decoder.decode(b"bad\xFFbyte").unwrap(), "bad\u{FFFD}byte");
+
+        let fatal_decoder = TextDecoder::new(None, true, true).unwrap();
+        assert_eq!(
+            fatal_decoder.decode(b"\xEF\xBB\xBFhello").unwrap(),
+            "\u{FEFF}hello"
+        );
+        assert!(fatal_decoder.decode(b"bad\xFFbyte").is_err());
+        assert!(TextDecoder::new(Some("latin1"), false, false).is_err());
     }
 }
