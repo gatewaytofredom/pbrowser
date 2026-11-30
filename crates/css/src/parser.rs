@@ -102,6 +102,9 @@ pub enum PseudoClass {
     LocalLink,
     Open,
     Closed,
+    PlaceholderShown,
+    ReadOnly,
+    ReadWrite,
     Lang(Vec<String>),
     /// Unsupported pseudo-class or pseudo-element (e.g. `::before`)
     /// which should never match an element.
@@ -1356,6 +1359,9 @@ fn parse_compound_selector(input: &str, i: &mut usize) -> Option<CompoundSelecto
                         "checked" => PseudoClass::Checked,
                         "disabled" => PseudoClass::Disabled,
                         "enabled" => PseudoClass::Enabled,
+                        "placeholder-shown" => PseudoClass::PlaceholderShown,
+                        "read-only" => PseudoClass::ReadOnly,
+                        "read-write" => PseudoClass::ReadWrite,
                         // Legacy single-colon pseudo-elements (`:before`, `:after`, `:first-line`, `:first-letter`)
                         _ => PseudoClass::Unsupported,
                     }
