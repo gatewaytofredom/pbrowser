@@ -845,6 +845,7 @@ fn shift_draw_cmds(cmds: &mut [DrawCmd], dy: f32) {
     for cmd in cmds {
         match cmd {
             DrawCmd::FillRect { rect, .. }
+            | DrawCmd::BackgroundImage { rect, .. }
             | DrawCmd::BorderRect { rect, .. }
             | DrawCmd::DrawImage { rect, .. }
             | DrawCmd::DrawSvg { rect, .. }
