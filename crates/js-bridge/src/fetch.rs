@@ -288,8 +288,36 @@ pub fn fetch(backend: &dyn FetchBackend, request: &Request) -> Result<Response, 
 
 /// Executes a `fetch(url)` GET call against `backend`.
 pub fn fetch_url(backend: &dyn FetchBackend, url: &str) -> Result<Response, FetchError> {
+    if url.starts_with("data:") {
+        return decode_data_url(url);
+    }
     let req = Request::new(url)?;
     fetch(backend, &req)
+}
+
+/// Decodes a `data:[<mediatype>][;base64],<data>` URL into a `Response`.
+pub fn decode_data_url(url: &str) -> Result<Response, FetchError> {
+    let rest = url
+        .strip_prefix("data:")
+        .ok_or_else(|| FetchError::InvalidUrl("not a data: URL".to_string()))?;
+    let (meta, data) = rest
+        .split_once(',')
+        .ok_or_else(|| FetchError::InvalidUrl("missing comma in data: URL".to_string()))?;
+    let mut headers = Headers::new();
+    let media_type = meta.strip_suffix(";base64").unwrap_or(meta);
+    let content_type = if media_type.is_empty() {
+        "text/plain;charset=US-ASCII"
+    } else {
+        media_type
+    };
+    headers.set("Content-Type", content_type)?;
+    Ok(Response::new(
+        url,
+        200,
+        "OK",
+        headers,
+        data.as_bytes().to_vec(),
+    ))
 }
 
 #[cfg(test)]
