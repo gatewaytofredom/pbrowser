@@ -848,4 +848,57 @@ mod tests {
         assert_eq!(table.box_style(search).float, Float::Right);
         assert_eq!(table.box_style(mobile).display, Display::None);
     }
+
+    #[test]
+    fn wave6_selectors_and_body_link() {
+        let mut dom = DomArena::new();
+        let doc = dom.push_document();
+        let html = dom.push_element(doc, "html", &[("lang", "en")]);
+        let body = dom.push_element(html, "body", &[("link", "#ff0000")]);
+        let link_local = dom.push_element(body, "a", &[("href", "")]);
+        let link_remote = dom.push_element(body, "a", &[("href", "https://example.com")]);
+        let details_open = dom.push_element(body, "details", &[("open", "")]);
+        let details_closed = dom.push_element(body, "details", &[]);
+        let div_en = dom.push_element(body, "div", &[]);
+        let div_fr = dom.push_element(body, "div", &[("lang", "fr-FR")]);
+        let div_de = dom.push_element(body, "div", &[("lang", "de")]);
+        dom.finalize_tree();
+
+        let css = r#"
+            :local-link { background-color: #123456; }
+            :open { font-size: 24px; }
+            :closed { font-size: 12px; }
+            div:lang(en) { width: 100px; }
+            div:lang("fr", de) { width: 200px; }
+            /* nested :has() should be rejected as invalid rule */
+            body:has(a:has(span)) { margin: 100px; }
+        "#;
+
+        let table = compute_styles_from_css(
+            &dom,
+            &[css],
+            Viewport::default(),
+            InteractionState::default(),
+        );
+
+        // :local-link matches link_local, but not link_remote
+        assert_eq!(table.box_style(link_local).background_color, Color::rgb(0x12, 0x34, 0x56));
+        assert_eq!(table.box_style(link_remote).background_color, Color::TRANSPARENT);
+
+        // body[link] presentational hint sets link color
+        assert_eq!(table.inherited(link_local).color, Color::rgb(0xff, 0, 0));
+        assert_eq!(table.inherited(link_remote).color, Color::rgb(0xff, 0, 0));
+
+        // :open and :closed
+        assert_eq!(table.inherited(details_open).font_size, 24.0);
+        assert_eq!(table.inherited(details_closed).font_size, 12.0);
+
+        // :lang()
+        assert_eq!(table.box_style(div_en).width.to_px_raw(), Some(100.0));
+        assert_eq!(table.box_style(div_fr).width.to_px_raw(), Some(200.0));
+        assert_eq!(table.box_style(div_de).width.to_px_raw(), Some(200.0));
+
+        // nested :has() invalid rule was dropped, so body margin is standard UA 8px
+        assert_eq!(table.box_style(body).margin_top().to_px_raw(), Some(8.0));
+    }
 }

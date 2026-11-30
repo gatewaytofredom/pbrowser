@@ -99,6 +99,10 @@ pub enum PseudoClass {
     Is(Vec<ComplexSelector>),
     Where(Vec<ComplexSelector>),
     Has(Vec<(Option<Combinator>, ComplexSelector)>),
+    LocalLink,
+    Open,
+    Closed,
+    Lang(Vec<String>),
     /// Unsupported pseudo-class or pseudo-element (e.g. `::before`)
     /// which should never match an element.
     Unsupported,
@@ -1294,10 +1298,20 @@ fn parse_compound_selector(input: &str, i: &mut usize) -> Option<CompoundSelecto
                         }
                         "has" => {
                             let inner = parse_has_selector_list(arg);
-                            if inner.is_empty() {
+                            if inner.is_empty()
+                                || inner.iter().any(|(_, sel)| complex_selector_has_nested_has_or_pseudo_element(sel))
+                            {
                                 PseudoClass::Unsupported
                             } else {
                                 PseudoClass::Has(inner)
+                            }
+                        }
+                        "lang" => {
+                            let langs = parse_lang_arg_list(arg);
+                            if langs.is_empty() {
+                                PseudoClass::Unsupported
+                            } else {
+                                PseudoClass::Lang(langs)
                             }
                         }
                         "nth-child" => match parse_an_plus_b(arg) {
@@ -1322,6 +1336,9 @@ fn parse_compound_selector(input: &str, i: &mut usize) -> Option<CompoundSelecto
                     match name.as_str() {
                         "link" => PseudoClass::Link,
                         "any-link" => PseudoClass::AnyLink,
+                        "local-link" => PseudoClass::LocalLink,
+                        "open" => PseudoClass::Open,
+                        "closed" => PseudoClass::Closed,
                         "visited" => PseudoClass::Visited,
                         "hover" => PseudoClass::Hover,
                         "active" => PseudoClass::Active,
@@ -1459,6 +1476,44 @@ fn parse_attr_selector(input: &str, i: &mut usize) -> Option<AttrSelector> {
     })
 }
 
+fn complex_selector_has_nested_has_or_pseudo_element(sel: &ComplexSelector) -> bool {
+    if sel.pseudo_element.is_some() {
+        return true;
+    }
+    sel.parts.iter().any(|part| {
+        part.pseudo_element.is_some()
+            || part.pseudos.iter().any(|p| match p {
+                PseudoClass::Has(_) => true,
+                PseudoClass::Not(inner) | PseudoClass::Is(inner) | PseudoClass::Where(inner) => {
+                    inner.iter().any(complex_selector_has_nested_has_or_pseudo_element)
+                }
+                PseudoClass::Unsupported => true,
+                _ => false,
+            })
+    })
+}
+
+fn parse_lang_arg_list(arg: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in split_selector_top_level_commas(arg) {
+        let mut s = part.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if ((s.starts_with('"') && s.ends_with('"'))
+            || (s.starts_with('\'') && s.ends_with('\'')))
+            && s.len() >= 2
+        {
+            s = &s[1..s.len() - 1];
+        }
+        let cleaned = s.trim().to_ascii_lowercase();
+        if !cleaned.is_empty() {
+            out.push(cleaned);
+        }
+    }
+    out
+}
+
 fn parse_has_selector_list(arg: &str) -> Vec<(Option<Combinator>, ComplexSelector)> {
     let mut out = Vec::new();
     for part in split_selector_top_level_commas(arg) {
@@ -1477,6 +1532,8 @@ fn parse_has_selector_list(arg: &str) -> Vec<(Option<Combinator>, ComplexSelecto
         };
         if let Some(sel) = parse_complex_selector(rest) {
             out.push((comb, sel));
+        } else {
+            return Vec::new();
         }
     }
     out
