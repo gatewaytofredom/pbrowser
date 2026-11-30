@@ -49,30 +49,17 @@ pub fn paint_background_image(
             rasterize_radial_gradient(fb, tile_rect, grad, box_clip);
         }
         BackgroundImage::Url(url) => {
-            if let Some(img) = images.get(url.as_ref()) {
-                let (tw, th) = resolve_tile_size(
-                    bw,
-                    bh,
-                    Some((img.width as f32, img.height as f32)),
-                    bg.size,
-                );
-                if tw <= 0.0 || th <= 0.0 {
-                    return;
-                }
-                let (ox, oy) = resolve_position(bw, bh, tw, th, bg.position.x, bg.position.y);
-                blit_repeated(
-                    fb,
-                    [bx, by, bw, bh],
-                    [bx + ox, by + oy, tw, th],
-                    bg.repeat,
-                    img.width,
-                    img.height,
-                    &img.rgba,
-                    box_clip,
-                );
-            } else if let Some(svg_xml) = decode_data_svg(url.as_ref()) {
+            if let Some(svg_xml) = decode_data_svg(url.as_ref()) {
                 let intrinsic = parse_svg_intrinsic_size(&svg_xml);
-                let (tw, th) = resolve_tile_size(bw, bh, intrinsic, bg.size);
+                let (mut tw, mut th) = resolve_tile_size(bw, bh, intrinsic, bg.size);
+                let rep_x = matches!(bg.repeat, BackgroundRepeat::Repeat | BackgroundRepeat::RepeatX);
+                let rep_y = matches!(bg.repeat, BackgroundRepeat::Repeat | BackgroundRepeat::RepeatY);
+                if rep_x && tw <= 0.0 {
+                    tw = 0.5;
+                }
+                if rep_y && th <= 0.0 {
+                    th = 0.5;
+                }
                 if tw <= 0.0 || th <= 0.0 {
                     return;
                 }
@@ -106,6 +93,27 @@ pub fn paint_background_image(
                         box_clip,
                     );
                 }
+            } else if let Some(img) = images.get(url.as_ref()) {
+                let (tw, th) = resolve_tile_size(
+                    bw,
+                    bh,
+                    Some((img.width as f32, img.height as f32)),
+                    bg.size,
+                );
+                if tw <= 0.0 || th <= 0.0 {
+                    return;
+                }
+                let (ox, oy) = resolve_position(bw, bh, tw, th, bg.position.x, bg.position.y);
+                blit_repeated(
+                    fb,
+                    [bx, by, bw, bh],
+                    [bx + ox, by + oy, tw, th],
+                    bg.repeat,
+                    img.width,
+                    img.height,
+                    &img.rgba,
+                    box_clip,
+                );
             }
         }
     }
@@ -235,15 +243,17 @@ fn blit_repeated(
     };
 
     // Guard against near-zero tile sizes creating excessive iterations.
-    let step_x = tw.max(0.5);
-    let step_y = th.max(0.5);
+    let draw_w = if rep_x && tw < 1.0 { 1.0 } else { tw };
+    let draw_h = if rep_y && th < 1.0 { 1.0 } else { th };
+    let step_x = if rep_x { tw.max(1.0) } else { tw };
+    let step_y = if rep_y { th.max(1.0) } else { th };
     let mut cy = start_y;
     let mut y_iters = 0usize;
     while cy < end_y && y_iters < 4096 {
         let mut cx = start_x;
         let mut x_iters = 0usize;
         while cx < end_x && x_iters < 4096 {
-            fb.blit_rgba(cx, cy, tw, th, src_w, src_h, rgba, clip);
+            fb.blit_rgba(cx, cy, draw_w, draw_h, src_w, src_h, rgba, clip);
             if !rep_x {
                 break;
             }
@@ -602,5 +612,24 @@ mod tests {
         );
         assert_eq!(tw0, 0.0);
         assert_eq!(th0, 0.0);
+    }
+
+    #[test]
+    fn oversized_svg_viewport_test() {
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='20000' height='676' viewBox='0 0 20000 676'><rect x='80' y='80' width='80' height='80' fill='green'/></svg>";
+        let url = format!("data:image/svg+xml,{}", svg);
+        let bg = BackgroundStyle {
+            image: BackgroundImage::Url(Arc::from(url)),
+            position: BackgroundPosition {
+                x: CompactLength::px(-100.0),
+                y: CompactLength::px(-100.0),
+            },
+            size: BackgroundSize::Auto,
+            repeat: BackgroundRepeat::NoRepeat,
+        };
+        let mut fb = Framebuffer::new(800, 600, [255, 255, 255, 255]);
+        let clip = fb.full_clip();
+        paint_background_image(&mut fb, [0.0, 0.0, 40.0, 40.0], &bg, &ImageMap::new(), clip);
+        assert_eq!(fb.pixels[0], pack_rgb(0, 128, 0));
     }
 }
