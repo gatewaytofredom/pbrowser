@@ -154,6 +154,7 @@ mod tests {
         layout.display_list.push(DrawCmd::BorderRect {
             rect: [4.0, 4.0, 32.0, 32.0],
             widths: [2.0, 2.0, 2.0, 2.0],
+            styles: [css::BorderStyle::Solid; 4],
             color: css::Color::rgb(0, 0, 0),
             border_radius: 10,
         });

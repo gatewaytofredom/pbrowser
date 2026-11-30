@@ -28,6 +28,7 @@ pub enum DrawCmd {
     BorderRect {
         rect: [f32; 4],
         widths: [f32; 4],
+        styles: [css::BorderStyle; 4],
         color: Color,
         border_radius: u8,
     },
