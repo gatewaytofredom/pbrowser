@@ -100,6 +100,69 @@ pub fn rasterize_svg(
     })
 }
 
+/// Rasterizes a visible `[src_x, src_y, out_w, out_h]` window of an SVG scaled to `(tile_w, tile_h)`.
+/// Avoids clamping/squishing oversized SVGs (e.g. `width="20000"`) when only a small sprite
+/// region is visible.
+#[allow(clippy::too_many_arguments)]
+pub fn rasterize_svg_region(
+    svg_xml: &str,
+    tile_w: f32,
+    tile_h: f32,
+    src_x: f32,
+    src_y: f32,
+    out_w: u32,
+    out_h: u32,
+    current_color: [u8; 4],
+) -> Option<PaintImage> {
+    if tile_w <= 0.0 || tile_h <= 0.0 || out_w == 0 || out_h == 0 {
+        return None;
+    }
+    let nodes = parse_svg_xml(svg_xml);
+    let root_idx = nodes.iter().position(|n| n.tag == "svg")?;
+    let root = &nodes[root_idx];
+
+    let attr_w = root.attr("width").and_then(parse_svg_length);
+    let attr_h = root.attr("height").and_then(parse_svg_length);
+    let view_box = root.attr("viewBox").and_then(parse_view_box);
+
+    let (vb_x, vb_y, vb_w, vb_h) = match view_box {
+        Some((x, y, w, h)) if w > 0.0 && h > 0.0 => (x, y, w, h),
+        _ => {
+            let w = attr_w.filter(|&v| v > 0.0).unwrap_or(DEFAULT_DIM as f32);
+            let h = attr_h.filter(|&v| v > 0.0).unwrap_or(DEFAULT_DIM as f32);
+            (0.0, 0.0, w, h)
+        }
+    };
+
+    let scale_x = tile_w / vb_w;
+    let scale_y = tile_h / vb_h;
+    let scale = scale_x.min(scale_y);
+    let offset_x = (tile_w - vb_w * scale) * 0.5 - vb_x * scale - src_x;
+    let offset_y = (tile_h - vb_h * scale) * 0.5 - vb_y * scale - src_y;
+
+    let cw = out_w.clamp(MIN_DIM, MAX_DIM);
+    let ch = out_h.clamp(MIN_DIM, MAX_DIM);
+    let root_transform = Transform2D {
+        a: scale,
+        b: 0.0,
+        c: 0.0,
+        d: scale,
+        e: offset_x,
+        f: offset_y,
+    };
+
+    let ctx = SvgContext::build(&nodes, vb_w, vb_h, current_color);
+    let mut canvas = Canvas::new(cw, ch);
+    let base_style = StyleState::default_with_transform(root_transform);
+    render_node(&ctx, root_idx, &base_style, current_color, &mut canvas, 0, 0);
+
+    Some(PaintImage {
+        width: cw,
+        height: ch,
+        rgba: canvas.rgba,
+    })
+}
+
 fn resolve_target_dimensions(
     target_w: u32,
     target_h: u32,

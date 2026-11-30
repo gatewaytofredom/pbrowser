@@ -107,6 +107,7 @@ enum CompiledPseudo {
     Not(Vec<CompiledSelector>),
     Is(Vec<CompiledSelector>),
     Where(Vec<CompiledSelector>),
+    Has(Vec<(Option<Combinator>, CompiledSelector)>),
 }
 
 #[derive(Clone, Debug)]
@@ -521,6 +522,16 @@ fn compile_compound(
                     return None;
                 }
                 CompiledPseudo::Where(compiled_inner)
+            }
+            PseudoClass::Has(inner_sels) => {
+                let compiled_inner: Vec<(Option<Combinator>, CompiledSelector)> = inner_sels
+                    .iter()
+                    .filter_map(|(c, s)| compile_complex_selector(resolver, s).map(|cs| (*c, cs)))
+                    .collect();
+                if compiled_inner.is_empty() {
+                    return None;
+                }
+                CompiledPseudo::Has(compiled_inner)
             }
             PseudoClass::Unsupported => return None,
         };
@@ -1725,6 +1736,9 @@ fn matches_compound(
             CompiledPseudo::Is(sels) | CompiledPseudo::Where(sels) => sels
                 .iter()
                 .any(|s| matches_complex_selector(dom, s, node, interaction, stats)),
+            CompiledPseudo::Has(sels) => sels
+                .iter()
+                .any(|(comb, s)| matches_has_branch(dom, *comb, s, node, interaction, stats)),
         };
         if !ok {
             return false;
@@ -1732,6 +1746,80 @@ fn matches_compound(
     }
 
     true
+}
+
+#[inline]
+fn matches_has_branch(
+    dom: &DomArena,
+    comb: Option<Combinator>,
+    sel: &CompiledSelector,
+    anchor: NodeId,
+    interaction: InteractionState,
+    stats: &mut StyleStats,
+) -> bool {
+    match comb {
+        None => any_descendant_matches(dom, anchor, sel, interaction, stats),
+        Some(Combinator::Child) => dom
+            .children(anchor)
+            .filter(|&c| dom.kind(c) == NodeKind::Element)
+            .any(|c| matches_complex_selector(dom, sel, c, interaction, stats)),
+        Some(Combinator::AdjacentSibling) => {
+            let Some(parent) = dom.parent(anchor) else {
+                return false;
+            };
+            let mut seen_anchor = false;
+            for c in dom.children(parent) {
+                if c == anchor {
+                    seen_anchor = true;
+                    continue;
+                }
+                if seen_anchor && dom.kind(c) == NodeKind::Element {
+                    return matches_complex_selector(dom, sel, c, interaction, stats);
+                }
+            }
+            false
+        }
+        Some(Combinator::GeneralSibling) => {
+            let Some(parent) = dom.parent(anchor) else {
+                return false;
+            };
+            let mut seen_anchor = false;
+            for c in dom.children(parent) {
+                if c == anchor {
+                    seen_anchor = true;
+                    continue;
+                }
+                if seen_anchor
+                    && dom.kind(c) == NodeKind::Element
+                    && matches_complex_selector(dom, sel, c, interaction, stats)
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        Some(Combinator::Descendant) => any_descendant_matches(dom, anchor, sel, interaction, stats),
+    }
+}
+
+fn any_descendant_matches(
+    dom: &DomArena,
+    root: NodeId,
+    sel: &CompiledSelector,
+    interaction: InteractionState,
+    stats: &mut StyleStats,
+) -> bool {
+    for c in dom.children(root) {
+        if dom.kind(c) != NodeKind::Element {
+            continue;
+        }
+        if matches_complex_selector(dom, sel, c, interaction, stats)
+            || any_descendant_matches(dom, c, sel, interaction, stats)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[inline]

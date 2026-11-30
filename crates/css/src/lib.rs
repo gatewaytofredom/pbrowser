@@ -214,6 +214,41 @@ mod tests {
     }
 
     #[test]
+    fn has_pseudo_case_insensitive_html_attrs_and_css_nesting() {
+        let mut dom = DomArena::new();
+        let doc = dom.push_document();
+        let html = dom.push_element(doc, "html", &[]);
+        let body = dom.push_element(html, "body", &[]);
+        let a_hit = dom.push_element(body, "a", &[("href", "#")]);
+        let em = dom.push_element(a_hit, "em", &[]);
+        let _span = dom.push_element(em, "span", &[]);
+        let a_miss = dom.push_element(body, "a", &[("href", "#")]);
+        let _sib = dom.push_element(a_miss, "b", &[]);
+        let d_type = dom.push_element(body, "div", &[("type", "ONE")]);
+        let d_test = dom.push_element(body, "div", &[("test", "TWO")]);
+        let parent = dom.push_element(body, "div", &[("class", "parent")]);
+        let child = dom.push_element(parent, "span", &[]);
+        dom.finalize_tree();
+
+        let table = compute_styles_from_css(
+            &dom,
+            &[
+                "a:has(span) { color: rgb(255, 165, 0); }",
+                "div[type=one] { background-color: red; }",
+                "div[test=two] { background-color: green; }",
+                ".parent { & > span { color: green; } }",
+            ],
+            Viewport::default(),
+            InteractionState::default(),
+        );
+        assert_eq!(table.inherited(a_hit).color, Color::rgb(255, 165, 0));
+        assert_ne!(table.inherited(a_miss).color, Color::rgb(255, 165, 0));
+        assert_eq!(table.box_style(d_type).background_color, Color::rgb(255, 0, 0));
+        assert_eq!(table.box_style(d_test).background_color, Color::TRANSPARENT);
+        assert_eq!(table.inherited(child).color, Color::rgb(0, 128, 0));
+    }
+
+    #[test]
     fn ua_pre_font_size_and_table_text_align_reset() {
         let mut dom = DomArena::new();
         let doc = dom.push_document();
