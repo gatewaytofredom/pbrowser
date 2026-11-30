@@ -720,6 +720,13 @@ fn collect_inline_items(
             if crate::controls::is_renderable_image_object(ctx, node) {
                 let edges = BoxEdges::resolve(style, max_width);
                 let (w, h) = measure_image(ctx, node, max_width);
+                let is_block = matches!(
+                    style.display,
+                    Display::Block | Display::Flex | Display::Grid | Display::Table
+                );
+                if is_block && !out.is_empty() && !matches!(out.last(), Some(InlineItem::LineBreak { .. })) {
+                    out.push(InlineItem::LineBreak { line_height: 0.0 });
+                }
                 if w > 0.0 || h > 0.0 {
                     out.push(InlineItem::Image {
                         node_id: node,
@@ -729,6 +736,10 @@ fn collect_inline_items(
                         margin_right: edges.margin_right,
                     });
                     *prev_was_space = false;
+                }
+                if is_block {
+                    out.push(InlineItem::LineBreak { line_height: 0.0 });
+                    *prev_was_space = true;
                 }
                 return;
             }
