@@ -208,6 +208,7 @@ impl FormattingContext for BlockFC {
         let children_cmd_start = ctx.arena.display_list.len();
         let mut abs_children: Vec<(NodeId, f32, f32, usize)> = Vec::new();
         let mut paint_slices: Vec<(usize, usize, i8, i32, usize)> = Vec::new();
+        let mut child_neg_margin = 0.0f32;
         let mut auto_content_h = if (ctx.styles.before(node).is_some()
             || ctx.styles.after(node).is_some())
             && !has_block_children(ctx, node)
@@ -226,7 +227,7 @@ impl FormattingContext for BlockFC {
                 inh.text_align,
             )
         } else {
-            layout_block_children_stacked(
+            let raw_h = layout_block_children_stacked_raw(
                 ctx,
                 &children,
                 content_x,
@@ -236,7 +237,13 @@ impl FormattingContext for BlockFC {
                 inh.text_align,
                 &mut abs_children,
                 &mut paint_slices,
-            )
+            );
+            if raw_h < 0.0 {
+                child_neg_margin = raw_h;
+                0.0
+            } else {
+                raw_h
+            }
         };
 
         // BFC roots expand their auto height to contain all floats placed within them (CSS 2.1 §10.6.7).
@@ -418,8 +425,10 @@ impl FormattingContext for BlockFC {
             && edges.vertical_pb() == 0.0
             && border_h == 0.0
         {
-            // CSS 2.1 §8.3.1: self-collapsing empty block collapses its top and bottom margins.
-            (0.0, collapse_margins(edges.margin_top, edges.margin_bottom))
+            // CSS 2.1 §8.3.1: self-collapsing empty block collapses its top and bottom margins
+            // (and any negative margin propagated from empty children).
+            let self_mb = collapse_margins(edges.margin_top, edges.margin_bottom);
+            (0.0, collapse_margins(self_mb, child_neg_margin))
         } else {
             (edges.margin_top, edges.margin_bottom)
         };
@@ -508,7 +517,7 @@ pub(crate) fn layout_block_children_with_abs(
 ) -> f32 {
     let mut abs_with_order = Vec::new();
     let mut paint_slices = Vec::new();
-    let h = layout_block_children_stacked(
+    let h = layout_block_children_stacked_raw(
         ctx,
         children,
         content_x,
@@ -518,7 +527,8 @@ pub(crate) fn layout_block_children_with_abs(
         text_align,
         &mut abs_with_order,
         &mut paint_slices,
-    );
+    )
+    .max(0.0);
     for (node, sx, sy, _) in abs_with_order {
         abs_children.push((node, sx, sy));
     }
@@ -526,7 +536,7 @@ pub(crate) fn layout_block_children_with_abs(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn layout_block_children_stacked(
+fn layout_block_children_stacked_raw(
     ctx: &mut LayoutContext<'_>,
     children: &[NodeId],
     content_x: f32,
@@ -855,7 +865,7 @@ fn layout_block_children_stacked(
         cur_y += mb;
     }
 
-    (cur_y - content_y).max(0.0)
+    cur_y - content_y
 }
 
 fn has_block_children(ctx: &LayoutContext<'_>, node: NodeId) -> bool {
