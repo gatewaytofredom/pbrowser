@@ -358,6 +358,7 @@ impl<'a> LayoutContext<'a> {
             self.arena.display_list.push(DrawCmd::BorderRect {
                 rect: border_box,
                 widths,
+                styles: style.border_style,
                 color: apply_opacity(style.border_color, style.opacity),
                 border_radius: style.border_radius,
             });

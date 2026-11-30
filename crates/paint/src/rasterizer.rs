@@ -141,6 +141,7 @@ pub fn paint_display_list(
             DrawCmd::BorderRect {
                 rect,
                 widths,
+                styles: border_styles,
                 color,
                 border_radius,
             } => {
@@ -157,11 +158,23 @@ pub fn paint_display_list(
                     continue;
                 }
                 let rgba = color.to_rgba_bytes();
+                let to_stroke = |bs: css::BorderStyle, w: f32| -> StrokeStyle {
+                    if w <= 0.0 {
+                        return StrokeStyle::None;
+                    }
+                    match bs {
+                        css::BorderStyle::None | css::BorderStyle::Hidden => StrokeStyle::None,
+                        css::BorderStyle::Double => StrokeStyle::Double,
+                        css::BorderStyle::Dashed => StrokeStyle::Dashed,
+                        css::BorderStyle::Dotted => StrokeStyle::Dotted,
+                        _ => StrokeStyle::Solid,
+                    }
+                };
                 let styles = [
-                    if widths[0] > 0.0 { StrokeStyle::Solid } else { StrokeStyle::None },
-                    if widths[1] > 0.0 { StrokeStyle::Solid } else { StrokeStyle::None },
-                    if widths[2] > 0.0 { StrokeStyle::Solid } else { StrokeStyle::None },
-                    if widths[3] > 0.0 { StrokeStyle::Solid } else { StrokeStyle::None },
+                    to_stroke(border_styles[0], widths[0]),
+                    to_stroke(border_styles[1], widths[1]),
+                    to_stroke(border_styles[2], widths[2]),
+                    to_stroke(border_styles[3], widths[3]),
                 ];
                 if *border_radius > 0 {
                     fb.draw_rounded_border(

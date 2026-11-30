@@ -181,6 +181,7 @@ impl FormattingContext for TableFC {
                     style.border_bottom_px(),
                     style.border_left_px(),
                 ],
+                styles: style.border_style,
                 color: apply_opacity(style.border_color, style.opacity),
                 border_radius: style.border_radius,
             });
@@ -201,7 +202,7 @@ impl FormattingContext for TableFC {
         // 6. Lay out rows sequentially.
         let mut row_y = table_top_y + edges.top_inset() + spacing;
 
-        for row in &parsed.rows {
+        for (row_idx, row) in parsed.rows.iter().enumerate() {
             let row_style = row
                 .node
                 .map(|n| *ctx.styles.box_style(n))
@@ -252,7 +253,7 @@ impl FormattingContext for TableFC {
 
             let mut laid_cells: Vec<LaidCell> = Vec::with_capacity(row.cells.len());
 
-            for cell in &row.cells {
+            for (cell_idx, cell) in row.cells.iter().enumerate() {
                 let c_style = *ctx.styles.box_style(cell.node);
                 let c_inh = *ctx.styles.inherited(cell.node);
                 let c_edges = BoxEdges::resolve(&c_style, inner_target_w);
@@ -289,15 +290,58 @@ impl FormattingContext for TableFC {
                     && c_style.has_visible_border()
                     && !c_style.border_color.is_transparent()
                 {
+                    let mut c_widths = [
+                        c_style.border_top_px(),
+                        c_style.border_right_px(),
+                        c_style.border_bottom_px(),
+                        c_style.border_left_px(),
+                    ];
+                    let mut c_styles = c_style.border_style;
+                    if inh.border_collapse == BorderCollapse::Collapse {
+                        if cell_idx > 0 {
+                            let prev_bs = ctx.styles.box_style(row.cells[cell_idx - 1].node).border_style;
+                            if prev_bs[BoxStyle::RIGHT] == css::BorderStyle::Hidden {
+                                c_styles[BoxStyle::LEFT] = css::BorderStyle::None;
+                                c_widths[BoxStyle::LEFT] = 0.0;
+                            }
+                        }
+                        if cell_idx + 1 < row.cells.len() {
+                            let next_bs = ctx.styles.box_style(row.cells[cell_idx + 1].node).border_style;
+                            if next_bs[BoxStyle::LEFT] == css::BorderStyle::Hidden {
+                                c_styles[BoxStyle::RIGHT] = css::BorderStyle::None;
+                                c_widths[BoxStyle::RIGHT] = 0.0;
+                            }
+                        }
+                        if row_idx > 0
+                            && let Some(above) = parsed.rows[row_idx - 1]
+                                .cells
+                                .iter()
+                                .find(|c| c.col_start == cell.col_start)
+                        {
+                            let above_bs = ctx.styles.box_style(above.node).border_style;
+                            if above_bs[BoxStyle::BOTTOM] == css::BorderStyle::Hidden {
+                                c_styles[BoxStyle::TOP] = css::BorderStyle::None;
+                                c_widths[BoxStyle::TOP] = 0.0;
+                            }
+                        }
+                        if row_idx + 1 < parsed.rows.len()
+                            && let Some(below) = parsed.rows[row_idx + 1]
+                                .cells
+                                .iter()
+                                .find(|c| c.col_start == cell.col_start)
+                        {
+                            let below_bs = ctx.styles.box_style(below.node).border_style;
+                            if below_bs[BoxStyle::TOP] == css::BorderStyle::Hidden {
+                                c_styles[BoxStyle::BOTTOM] = css::BorderStyle::None;
+                                c_widths[BoxStyle::BOTTOM] = 0.0;
+                            }
+                        }
+                    }
                     let idx = ctx.arena.display_list.len();
                     ctx.arena.display_list.push(DrawCmd::BorderRect {
                         rect: [cell_x, row_y, cell_w, 0.0],
-                        widths: [
-                            c_style.border_top_px(),
-                            c_style.border_right_px(),
-                            c_style.border_bottom_px(),
-                            c_style.border_left_px(),
-                        ],
+                        widths: c_widths,
+                        styles: c_styles,
                         color: apply_opacity(c_style.border_color, c_style.opacity),
                         border_radius: c_style.border_radius,
                     });

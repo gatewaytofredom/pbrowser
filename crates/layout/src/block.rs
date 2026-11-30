@@ -151,6 +151,7 @@ impl FormattingContext for BlockFC {
                     style.border_bottom_px(),
                     style.border_left_px(),
                 ],
+                styles: style.border_style,
                 color: apply_opacity(style.border_color, style.opacity),
                 border_radius: style.border_radius,
             });

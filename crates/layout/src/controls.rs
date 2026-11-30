@@ -417,6 +417,7 @@ pub fn paint_form_control(ctx: &mut LayoutContext<'_>, node: NodeId, rect: [f32;
                 ctx.arena.display_list.push(DrawCmd::BorderRect {
                     rect,
                     widths: [1.0; 4],
+                    styles: [css::BorderStyle::Solid; 4],
                     color: apply_opacity(CONTROL_BORDER_COLOR, style.opacity),
                     border_radius: radius,
                 });
@@ -474,6 +475,7 @@ pub fn paint_form_control(ctx: &mut LayoutContext<'_>, node: NodeId, rect: [f32;
                         style.border_bottom_px(),
                         style.border_left_px(),
                     ],
+                    styles: style.border_style,
                     color: apply_opacity(style.border_color, style.opacity),
                     border_radius: style.border_radius,
                 });
@@ -528,6 +530,7 @@ pub fn paint_form_control(ctx: &mut LayoutContext<'_>, node: NodeId, rect: [f32;
             ctx.arena.display_list.push(DrawCmd::BorderRect {
                 rect,
                 widths: [1.0; 4],
+                styles: [css::BorderStyle::Solid; 4],
                 color: CONTROL_BORDER_COLOR,
                 border_radius: style.border_radius.max(2),
             });
@@ -580,6 +583,7 @@ pub fn paint_form_control(ctx: &mut LayoutContext<'_>, node: NodeId, rect: [f32;
             ctx.arena.display_list.push(DrawCmd::BorderRect {
                 rect,
                 widths: [1.0; 4],
+                styles: [css::BorderStyle::Solid; 4],
                 color: CONTROL_BORDER_COLOR,
                 border_radius: style.border_radius.max(2),
             });
@@ -641,6 +645,7 @@ fn paint_button_box(
                 style.border_bottom_px(),
                 style.border_left_px(),
             ],
+            styles: style.border_style,
             color: apply_opacity(style.border_color, style.opacity),
             border_radius: style.border_radius,
         });
