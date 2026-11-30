@@ -8,3 +8,4 @@ pjs = { path = "../../../pjs" }
 core-arena = { path = "../core-arena" }
 html = { path = "../html" }
 css = { path = "../css" }
+net = { path = "../net" }

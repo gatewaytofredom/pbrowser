@@ -20,6 +20,15 @@ pub struct EventListenerEntry {
     pub target: HostHandle,
     pub event_type: String,
     pub callback: Value,
+    pub once: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct PendingDispatch {
+    pub target: HostHandle,
+    pub event_type: String,
+    pub event_val: Value,
+    pub bubbles: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -45,6 +54,10 @@ pub struct HostState {
     pub dom_dirty: bool,
     pub viewport_w: f32,
     pub viewport_h: f32,
+    pub layout_rects: Vec<[f32; 4]>,
+    pub content_width: f32,
+    pub content_height: f32,
+    pub scroll_offsets: HashMap<u32, (f64, f64)>,
     pub location: LocationState,
     pub local_storage: HashMap<String, String>,
     pub local_storage_order: Vec<String>,
@@ -52,10 +65,14 @@ pub struct HostState {
     pub listeners: Vec<EventListenerEntry>,
     pub on_handlers: HashMap<(HostHandle, String), Value>,
     pub events: Vec<EventData>,
+    pub pending_dispatches: Vec<PendingDispatch>,
     pub media_queries: Vec<MediaQueryData>,
     pub pending_timers: Vec<(u32, Value)>,
     pub next_timer_id: u32,
     pub cookies: Vec<(String, String)>,
+    pub written_cookies: Vec<String>,
+    pub pending_navigation: Option<String>,
+    pub net_client: Option<net::NetClient>,
     pub window_props: HashMap<String, Value>,
     pub pending_upgrades: Vec<(String, Value)>,
     pub logs: Vec<String>,
@@ -69,6 +86,10 @@ impl HostState {
             dom_dirty: false,
             viewport_w,
             viewport_h,
+            layout_rects: Vec::new(),
+            content_width: viewport_w,
+            content_height: viewport_h,
+            scroll_offsets: HashMap::new(),
             location: LocationState::from_url(url),
             local_storage: HashMap::new(),
             local_storage_order: Vec::new(),
@@ -76,10 +97,14 @@ impl HostState {
             listeners: Vec::new(),
             on_handlers: HashMap::new(),
             events: Vec::new(),
+            pending_dispatches: Vec::new(),
             media_queries: Vec::new(),
             pending_timers: Vec::new(),
             next_timer_id: 1,
             cookies: Vec::new(),
+            written_cookies: Vec::new(),
+            pending_navigation: None,
+            net_client: None,
             window_props: HashMap::new(),
             pending_upgrades: Vec::new(),
             logs: Vec::new(),
@@ -213,17 +238,31 @@ impl<'a> DomHost<'a> {
         None
     }
 
-    fn add_listener(&mut self, target: HostHandle, args: &[Value], ctx: &HostContext<'_>) {
+    fn add_listener(&mut self, target: HostHandle, args: &[Value], ctx: &mut HostContext<'_>) {
         let Some(&ev_val) = args.first() else { return };
         let Some(&cb) = args.get(1) else { return };
         if !cb.is_callable() {
             return;
         }
         let ev_type = self.value_to_string(ev_val, ctx);
+        let once = if let Some(opt_obj) = args.get(2).and_then(|v| v.as_object()) {
+            let once_atom = ctx.intern("once");
+            ctx.heap
+                .get_own_object_prop(opt_obj, once_atom, ctx.shapes)
+                .is_some_and(|(v, _)| self.is_truthy(v, ctx))
+        } else {
+            false
+        };
+        if self.state.listeners.iter().any(|e| {
+            e.target == target && e.event_type == ev_type && e.callback == cb
+        }) {
+            return;
+        }
         self.state.listeners.push(EventListenerEntry {
             target,
             event_type: ev_type,
             callback: cb,
+            once,
         });
     }
 
@@ -234,6 +273,229 @@ impl<'a> DomHost<'a> {
         self.state
             .listeners
             .retain(|e| !(e.target == target && e.event_type == ev_type && e.callback == cb));
+    }
+
+    fn dispatch_event_on_handle(
+        &mut self,
+        target: HostHandle,
+        args: &[Value],
+        ctx: &mut HostContext<'_>,
+    ) -> Value {
+        let Some(&ev_arg) = args.first() else {
+            return Value::TRUE;
+        };
+        let (event_type, bubbles, default_prevented) = if let Some(oid) = ev_arg.as_object() {
+            let type_atom = ctx.intern("type");
+            let bubbles_atom = ctx.intern("bubbles");
+            let dp_atom = ctx.intern("defaultPrevented");
+            let target_atom = ctx.intern("target");
+            let cur_target_atom = ctx.intern("currentTarget");
+            ctx.heap
+                .set_object_prop(oid, target_atom, Value::from_host(target), ctx.shapes);
+            ctx.heap
+                .set_object_prop(oid, cur_target_atom, Value::from_host(target), ctx.shapes);
+            let ev_type = ctx
+                .heap
+                .get_own_object_prop(oid, type_atom, ctx.shapes)
+                .map(|(v, _)| self.value_to_string(v, ctx))
+                .unwrap_or_default();
+            let bubbles = ctx
+                .heap
+                .get_own_object_prop(oid, bubbles_atom, ctx.shapes)
+                .is_some_and(|(v, _)| self.is_truthy(v, ctx));
+            let dp = ctx
+                .heap
+                .get_own_object_prop(oid, dp_atom, ctx.shapes)
+                .is_some_and(|(v, _)| self.is_truthy(v, ctx));
+            (ev_type, bubbles, dp)
+        } else if let Some(ev_h) = ev_arg.as_host()
+            && let Some(HandleKind::Event(eid)) = HandleKind::from_handle(ev_h)
+            && let Some(ev_data) = self.state.events.get(eid as usize)
+        {
+            (ev_data.event_type.clone(), false, ev_data.default_prevented)
+        } else {
+            let ev_type = self.value_to_string(ev_arg, ctx);
+            (ev_type, false, false)
+        };
+
+        if !event_type.is_empty() {
+            self.state.pending_dispatches.push(PendingDispatch {
+                target,
+                event_type,
+                event_val: ev_arg,
+                bubbles,
+            });
+        }
+        Value::from_bool(!default_prevented)
+    }
+
+    fn parse_css_px(raw: &str) -> Option<f32> {
+        let s = raw.trim();
+        let num_str = s.strip_suffix("px").unwrap_or(s).trim();
+        num_str.parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0)
+    }
+
+    fn element_rect(&self, nid: NodeId) -> [f32; 4] {
+        if let Some(&r) = self.state.layout_rects.get(nid.index())
+            && (r[0] != 0.0 || r[1] != 0.0 || r[2] != 0.0 || r[3] != 0.0)
+        {
+            return r;
+        }
+        if self.dom.kind(nid) == NodeKind::Element {
+            let tag = self.dom.tag_name(nid);
+            if tag.eq_ignore_ascii_case("html") || tag.eq_ignore_ascii_case("body") {
+                return [0.0, 0.0, self.state.viewport_w, self.state.viewport_h];
+            }
+            let style_w = Self::parse_css_px(&get_inline_style_prop(self.dom, nid, "width"));
+            let style_h = Self::parse_css_px(&get_inline_style_prop(self.dom, nid, "height"));
+            let attr_w = self.dom.attr(nid, "width").and_then(Self::parse_css_px);
+            let attr_h = self.dom.attr(nid, "height").and_then(Self::parse_css_px);
+            let w = style_w.or(attr_w).unwrap_or(0.0);
+            let h = style_h.or(attr_h).unwrap_or(0.0);
+            return [0.0, 0.0, w, h];
+        }
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
+    /// Executes an `XMLHttpRequest.send()` call through the attached `net::NetClient`
+    /// (sharing the session cookie jar) or `data:` URL decoder.
+    pub fn handle_xhr_send(
+        &mut self,
+        args: &[Value],
+        ctx: &mut HostContext<'_>,
+    ) -> Result<Value, JsError> {
+        let method = args
+            .first()
+            .map(|&v| self.value_to_string(v, ctx))
+            .unwrap_or_else(|| "GET".to_string());
+        let raw_url = args
+            .get(1)
+            .map(|&v| self.value_to_string(v, ctx))
+            .unwrap_or_default();
+
+        let mut req_headers: Vec<(String, String)> = Vec::new();
+        if let Some(arr_id) = args.get(2).and_then(|v| v.as_array())
+            && let Some(elems) = ctx.heap.arrays.get(arr_id.0 as usize).cloned()
+        {
+            let mut i = 0;
+            while i + 1 < elems.len() {
+                let k = self.value_to_string(elems[i], ctx);
+                let v = self.value_to_string(elems[i + 1], ctx);
+                if !k.is_empty() {
+                    req_headers.push((k, v));
+                }
+                i += 2;
+            }
+        }
+
+        let body_bytes: Option<Vec<u8>> = args.get(3).and_then(|&v| {
+            if v.is_nullish() {
+                None
+            } else {
+                Some(self.value_to_string(v, ctx).into_bytes())
+            }
+        });
+
+        let make_err = |msg: &str, ctx: &mut HostContext<'_>| -> Value {
+            let obj = ctx.heap.alloc_object();
+            let ok_atom = ctx.intern("ok");
+            let err_atom = ctx.intern("error");
+            let err_val = ctx.alloc_string(msg);
+            ctx.heap.set_object_prop(obj, ok_atom, Value::FALSE, ctx.shapes);
+            ctx.heap.set_object_prop(obj, err_atom, err_val, ctx.shapes);
+            Value::from_object(obj)
+        };
+
+        let resolved_url = if raw_url.trim().starts_with("data:") {
+            raw_url.trim().to_string()
+        } else {
+            match net::resolve_url(&self.state.location.href, &raw_url) {
+                Ok(u) => u,
+                Err(e) => return Ok(make_err(&e.to_string(), ctx)),
+            }
+        };
+
+        if resolved_url.starts_with("data:") {
+            return match crate::fetch::decode_data_url(&resolved_url) {
+                Ok(mut resp) => {
+                    let text = resp.text().unwrap_or_default();
+                    let hdrs: Vec<(String, String)> = resp
+                        .headers()
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v))
+                        .collect();
+                    Ok(Self::build_xhr_ok_result(
+                        ctx,
+                        resp.status(),
+                        resp.status_text(),
+                        &resolved_url,
+                        &text,
+                        &hdrs,
+                    ))
+                }
+                Err(e) => Ok(make_err(&e.to_string(), ctx)),
+            };
+        }
+
+        let Some(client) = self.state.net_client.clone() else {
+            return Ok(make_err("no network client configured", ctx));
+        };
+
+        match client.send_request(&method, &resolved_url, &req_headers, body_bytes.as_deref()) {
+            Ok(resp) => {
+                // Sync any Set-Cookie updates from the XHR response back to `document.cookie`.
+                let refreshed = client.cookies_for_url(&self.state.location.href);
+                if !refreshed.is_empty() {
+                    self.state.cookies = refreshed;
+                }
+                let text = String::from_utf8_lossy(&resp.body).into_owned();
+                Ok(Self::build_xhr_ok_result(
+                    ctx,
+                    resp.status,
+                    &resp.status_text,
+                    &resp.final_url,
+                    &text,
+                    &resp.headers,
+                ))
+            }
+            Err(e) => Ok(make_err(&e.to_string(), ctx)),
+        }
+    }
+
+    fn build_xhr_ok_result(
+        ctx: &mut HostContext<'_>,
+        status: u16,
+        status_text: &str,
+        response_url: &str,
+        response_text: &str,
+        headers: &[(String, String)],
+    ) -> Value {
+        let obj = ctx.heap.alloc_object();
+        let hdr_obj = ctx.heap.alloc_object();
+        for (k, v) in headers {
+            let k_atom = ctx.intern(&k.to_ascii_lowercase());
+            let v_val = ctx.alloc_string(v);
+            ctx.heap.set_object_prop(hdr_obj, k_atom, v_val, ctx.shapes);
+        }
+
+        let ok_atom = ctx.intern("ok");
+        let status_atom = ctx.intern("status");
+        let status_text_atom = ctx.intern("statusText");
+        let response_url_atom = ctx.intern("responseURL");
+        let response_text_atom = ctx.intern("responseText");
+        let headers_atom = ctx.intern("headers");
+
+        let st_val = ctx.alloc_string(status_text);
+        let url_val = ctx.alloc_string(response_url);
+        let body_val = ctx.alloc_string(response_text);
+
+        ctx.heap.set_object_prop(obj, ok_atom, Value::TRUE, ctx.shapes);
+        ctx.heap.set_object_prop(obj, status_atom, Value::from_i32(status as i32), ctx.shapes);
+        ctx.heap.set_object_prop(obj, status_text_atom, st_val, ctx.shapes);
+        ctx.heap.set_object_prop(obj, response_url_atom, url_val, ctx.shapes);
+        ctx.heap.set_object_prop(obj, response_text_atom, body_val, ctx.shapes);
+        ctx.heap.set_object_prop(obj, headers_atom, Value::from_object(hdr_obj), ctx.shapes);
+        Value::from_object(obj)
     }
 
     fn get_node_property(
@@ -335,9 +597,53 @@ impl<'a> DomHost<'a> {
             "nextSibling" => Ok(self.node_handle_opt(self.next_sibling(nid))),
             "previousSibling" => Ok(self.node_handle_opt(self.prev_sibling(nid))),
             "ownerDocument" => Ok(Value::from_host(DOCUMENT_HANDLE)),
-            "scrollTop" | "scrollLeft" | "scrollWidth" | "scrollHeight" | "clientWidth"
-            | "clientHeight" | "offsetTop" | "offsetLeft" | "offsetWidth" | "offsetHeight" => {
-                Ok(Value::from_i32(0))
+            "scrollTop" => {
+                let y = self.state.scroll_offsets.get(&stable_id).map(|o| o.1).unwrap_or(0.0);
+                Ok(Value::from_number(y))
+            }
+            "scrollLeft" => {
+                let x = self.state.scroll_offsets.get(&stable_id).map(|o| o.0).unwrap_or(0.0);
+                Ok(Value::from_number(x))
+            }
+            "clientWidth" | "offsetWidth" => {
+                let r = self.element_rect(nid);
+                Ok(Value::from_number(r[2].round() as f64))
+            }
+            "clientHeight" | "offsetHeight" => {
+                let r = self.element_rect(nid);
+                Ok(Value::from_number(r[3].round() as f64))
+            }
+            "scrollWidth" => {
+                let r = self.element_rect(nid);
+                let is_root_doc = kind == NodeKind::Element
+                    && (self.dom.tag_name(nid).eq_ignore_ascii_case("html")
+                        || self.dom.tag_name(nid).eq_ignore_ascii_case("body"));
+                let w = if is_root_doc {
+                    r[2].max(self.state.content_width)
+                } else {
+                    r[2]
+                };
+                Ok(Value::from_number(w.round() as f64))
+            }
+            "scrollHeight" => {
+                let r = self.element_rect(nid);
+                let is_root_doc = kind == NodeKind::Element
+                    && (self.dom.tag_name(nid).eq_ignore_ascii_case("html")
+                        || self.dom.tag_name(nid).eq_ignore_ascii_case("body"));
+                let h = if is_root_doc {
+                    r[3].max(self.state.content_height)
+                } else {
+                    r[3]
+                };
+                Ok(Value::from_number(h.round() as f64))
+            }
+            "offsetLeft" => {
+                let r = self.element_rect(nid);
+                Ok(Value::from_number(r[0].round() as f64))
+            }
+            "offsetTop" => {
+                let r = self.element_rect(nid);
+                Ok(Value::from_number(r[1].round() as f64))
             }
             "getAttribute"
             | "hasAttribute"
@@ -370,7 +676,8 @@ impl<'a> DomHost<'a> {
             | "removeEventListener"
             | "dispatchEvent" => {
                 let atom = ctx.intern(key);
-                let nid = ctx.heap.alloc_native_fn(atom, stable_id);
+                let h = HandleKind::Node(stable_id).to_handle();
+                let nid = ctx.heap.alloc_native_fn(atom, h.0);
                 Ok(Value::from_native_fn(nid))
             }
             _ => {
@@ -493,6 +800,24 @@ impl<'a> DomHost<'a> {
                 let s = self.value_to_string(value, ctx);
                 self.dom.set_attr(nid, key, &s);
                 self.state.dom_dirty = true;
+            }
+            "scrollTop" => {
+                let v = value
+                    .as_i32()
+                    .map(|i| i as f64)
+                    .or_else(|| value.as_number())
+                    .unwrap_or(0.0);
+                let clamped = if v.is_finite() { v.max(0.0) } else { 0.0 };
+                self.state.scroll_offsets.entry(stable_id).or_insert((0.0, 0.0)).1 = clamped;
+            }
+            "scrollLeft" => {
+                let v = value
+                    .as_i32()
+                    .map(|i| i as f64)
+                    .or_else(|| value.as_number())
+                    .unwrap_or(0.0);
+                let clamped = if v.is_finite() { v.max(0.0) } else { 0.0 };
+                self.state.scroll_offsets.entry(stable_id).or_insert((0.0, 0.0)).0 = clamped;
             }
             "nodeValue" | "data" => {
                 let kind = self.dom.kind(nid);
@@ -882,14 +1207,17 @@ impl<'a> DomHost<'a> {
                     .first()
                     .map(|&v| self.value_to_string(v, ctx))
                     .unwrap_or_default();
+                let wanted: Vec<&str> = cls.split_ascii_whitespace().collect();
                 let mut out = Vec::new();
-                for desc in self.dom.descendants(nid) {
-                    if desc != nid
-                        && self.dom.kind(desc) == NodeKind::Element
-                        && let Some(c) = self.dom.attr_class(desc)
-                        && c.split_ascii_whitespace().any(|t| t == cls)
-                    {
-                        out.push(desc);
+                if !wanted.is_empty() {
+                    for desc in self.dom.descendants(nid) {
+                        if desc != nid
+                            && self.dom.kind(desc) == NodeKind::Element
+                            && let Some(c) = self.dom.attr_class(desc)
+                            && wanted.iter().all(|w| c.split_ascii_whitespace().any(|t| t == *w))
+                        {
+                            out.push(desc);
+                        }
                     }
                 }
                 Ok(self.alloc_node_array(&out, ctx))
@@ -903,12 +1231,29 @@ impl<'a> DomHost<'a> {
                 Ok(Value::UNDEFINED)
             }
             "focus" | "blur" | "scrollIntoView" | "select" => Ok(Value::UNDEFINED),
-            "dispatchEvent" => Ok(Value::TRUE),
+            "dispatchEvent" => {
+                let h = HandleKind::Node(stable_id).to_handle();
+                Ok(self.dispatch_event_on_handle(h, args, ctx))
+            }
             "getBoundingClientRect" => {
+                let r = self.element_rect(nid);
+                let x = r[0] as f64;
+                let y = r[1] as f64;
+                let w = r[2] as f64;
+                let h = r[3] as f64;
                 let obj = ctx.heap.alloc_object();
-                for k in ["top", "left", "right", "bottom", "width", "height", "x", "y"] {
+                for (k, v) in [
+                    ("top", y),
+                    ("left", x),
+                    ("right", x + w),
+                    ("bottom", y + h),
+                    ("width", w),
+                    ("height", h),
+                    ("x", x),
+                    ("y", y),
+                ] {
                     let atom = ctx.intern(k);
-                    ctx.heap.set_object_prop(obj, atom, Value::from_i32(0), ctx.shapes);
+                    ctx.heap.set_object_prop(obj, atom, Value::from_number(v), ctx.shapes);
                 }
                 Ok(Value::from_object(obj))
             }
@@ -944,6 +1289,23 @@ impl<'a> HostEnv for DomHost<'a> {
                 "navigator" => Ok(Value::from_host(NAVIGATOR_HANDLE)),
                 "innerWidth" => Ok(Value::from_number(self.state.viewport_w as f64)),
                 "innerHeight" => Ok(Value::from_number(self.state.viewport_h as f64)),
+                "addEventListener"
+                | "removeEventListener"
+                | "dispatchEvent"
+                | "setTimeout"
+                | "clearTimeout"
+                | "setInterval"
+                | "clearInterval"
+                | "requestAnimationFrame"
+                | "cancelAnimationFrame"
+                | "matchMedia"
+                | "getComputedStyle"
+                | "scrollTo"
+                | "alert" => {
+                    let atom = ctx.intern(&name);
+                    let nid = ctx.heap.alloc_native_fn(atom, WINDOW_HANDLE.0);
+                    Ok(Value::from_native_fn(nid))
+                }
                 _ => {
                     if let Some(ev) = name.strip_prefix("on") {
                         return Ok(self
@@ -995,6 +1357,14 @@ impl<'a> HostEnv for DomHost<'a> {
                     Ok(ctx.alloc_string(&joined.join("; ")))
                 }
                 "currentScript" => Ok(Value::NULL),
+                "children" => {
+                    let kids = self.element_children(NodeId::ROOT);
+                    Ok(self.alloc_node_array(&kids, ctx))
+                }
+                "childNodes" => {
+                    let kids: Vec<NodeId> = self.dom.children(NodeId::ROOT).collect();
+                    Ok(self.alloc_node_array(&kids, ctx))
+                }
                 "getElementById"
                 | "querySelector"
                 | "querySelectorAll"
@@ -1010,7 +1380,7 @@ impl<'a> HostEnv for DomHost<'a> {
                 | "write"
                 | "writeln" => {
                     let atom = ctx.intern(&name);
-                    let nid = ctx.heap.alloc_native_fn(atom, 0);
+                    let nid = ctx.heap.alloc_native_fn(atom, DOCUMENT_HANDLE.0);
                     Ok(Value::from_native_fn(nid))
                 }
                 _ => Ok(Value::UNDEFINED),
@@ -1117,7 +1487,8 @@ impl<'a> HostEnv for DomHost<'a> {
                     | "removeEventListener"
                     | "dispatchEvent" => {
                         let atom = ctx.intern(&name);
-                        let nid = ctx.heap.alloc_native_fn(atom, mq_id);
+                        let h = HandleKind::MediaQueryList(mq_id).to_handle();
+                        let nid = ctx.heap.alloc_native_fn(atom, h.0);
                         Ok(Value::from_native_fn(nid))
                     }
                     _ => Ok(Value::UNDEFINED),
@@ -1165,6 +1536,10 @@ impl<'a> HostEnv for DomHost<'a> {
             HandleKind::Document => {
                 if name == "cookie" {
                     let raw = self.value_to_string(value, ctx);
+                    self.state.written_cookies.push(raw.clone());
+                    if let Some(client) = &self.state.net_client {
+                        client.set_cookie_from_js(&self.state.location.href, &raw);
+                    }
                     if let Some(pair) = raw.split(';').next() {
                         let pair = pair.trim();
                         if let Some((k, v)) = pair.split_once('=') {
@@ -1187,7 +1562,12 @@ impl<'a> HostEnv for DomHost<'a> {
                 let s = self.value_to_string(value, ctx);
                 match name.as_str() {
                     "hash" => self.state.location.set_hash(&s),
-                    "href" => self.state.location = LocationState::from_url(&s),
+                    "href" => {
+                        self.state.location = LocationState::from_url(&s);
+                        if !s.is_empty() {
+                            self.state.pending_navigation = Some(s);
+                        }
+                    }
                     _ => {}
                 }
                 Ok(())
@@ -1324,13 +1704,16 @@ impl<'a> HostEnv for DomHost<'a> {
                         .first()
                         .map(|&v| self.value_to_string(v, ctx))
                         .unwrap_or_default();
+                    let wanted: Vec<&str> = cls.split_ascii_whitespace().collect();
                     let mut out = Vec::new();
-                    for desc in self.dom.descendants(NodeId::ROOT) {
-                        if self.dom.kind(desc) == NodeKind::Element
-                            && let Some(c) = self.dom.attr_class(desc)
-                            && c.split_ascii_whitespace().any(|t| t == cls)
-                        {
-                            out.push(desc);
+                    if !wanted.is_empty() {
+                        for desc in self.dom.descendants(NodeId::ROOT) {
+                            if self.dom.kind(desc) == NodeKind::Element
+                                && let Some(c) = self.dom.attr_class(desc)
+                                && wanted.iter().all(|w| c.split_ascii_whitespace().any(|t| t == *w))
+                            {
+                                out.push(desc);
+                            }
                         }
                     }
                     Ok(self.alloc_node_array(&out, ctx))
@@ -1344,6 +1727,7 @@ impl<'a> HostEnv for DomHost<'a> {
                     self.remove_listener(DOCUMENT_HANDLE, args, ctx);
                     Ok(Value::UNDEFINED)
                 }
+                "dispatchEvent" => Ok(self.dispatch_event_on_handle(DOCUMENT_HANDLE, args, ctx)),
                 "contains" => {
                     let Some(other_h) = args.first().and_then(|v| v.as_host()) else {
                         return Ok(Value::FALSE);
@@ -1374,6 +1758,7 @@ impl<'a> HostEnv for DomHost<'a> {
                     self.remove_listener(WINDOW_HANDLE, args, ctx);
                     Ok(Value::UNDEFINED)
                 }
+                "dispatchEvent" => Ok(self.dispatch_event_on_handle(WINDOW_HANDLE, args, ctx)),
                 "matchMedia" => {
                     let q = args
                         .first()
@@ -1476,6 +1861,9 @@ impl<'a> HostEnv for DomHost<'a> {
                     if let Some(&u) = args.first() {
                         let s = self.value_to_string(u, ctx);
                         self.state.location = LocationState::from_url(&s);
+                        if !s.is_empty() {
+                            self.state.pending_navigation = Some(s);
+                        }
                     }
                     Ok(Value::UNDEFINED)
                 }
@@ -1664,6 +2052,7 @@ impl<'a> HostEnv for DomHost<'a> {
                                 target: h,
                                 event_type: "change".to_string(),
                                 callback: cb,
+                                once: false,
                             });
                         }
                         Ok(Value::UNDEFINED)
@@ -1684,7 +2073,7 @@ impl<'a> HostEnv for DomHost<'a> {
                         self.remove_listener(h, args, ctx);
                         Ok(Value::UNDEFINED)
                     }
-                    "dispatchEvent" => Ok(Value::TRUE),
+                    "dispatchEvent" => Ok(self.dispatch_event_on_handle(h, args, ctx)),
                     _ => Ok(Value::UNDEFINED),
                 }
             }

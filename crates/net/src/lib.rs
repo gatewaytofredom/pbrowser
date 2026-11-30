@@ -4,6 +4,7 @@ use std::fmt;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use url::Url;
 
@@ -46,6 +47,16 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
 }
 
+/// Full HTTP response including status reason phrase and response headers (used by XHR / Fetch).
+#[derive(Clone, Debug)]
+pub struct HttpFullResponse {
+    pub final_url: String,
+    pub status: u16,
+    pub status_text: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
 impl HttpResponse {
     /// Decodes the response body as UTF-8 (lossy for non-UTF-8 legacy pages).
     pub fn body_text(&self) -> String {
@@ -61,10 +72,50 @@ pub struct DecodedImage {
     pub rgba: Vec<u8>,
 }
 
-/// Blocking HTTP/HTTPS + `file://` client.
+/// Stored HTTP cookie entry for `NetClient`'s in-memory session cookie jar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CookieEntry {
+    domain: String,
+    host_only: bool,
+    path: String,
+    name: String,
+    value: String,
+}
+
+impl CookieEntry {
+    fn matches(&self, url: &Url) -> bool {
+        let Some(host) = url.host_str() else {
+            return false;
+        };
+        let host_low = host.to_ascii_lowercase();
+        let domain_ok = if self.host_only {
+            host_low == self.domain
+        } else {
+            host_low == self.domain
+                || (host_low.len() > self.domain.len()
+                    && host_low.ends_with(&self.domain)
+                    && host_low.as_bytes()[host_low.len() - self.domain.len() - 1] == b'.')
+        };
+        if !domain_ok {
+            return false;
+        }
+        let req_path = url.path();
+        if req_path == self.path || self.path == "/" {
+            return true;
+        }
+        if let Some(rest) = req_path.strip_prefix(&self.path) {
+            self.path.ends_with('/') || rest.starts_with('/')
+        } else {
+            false
+        }
+    }
+}
+
+/// Blocking HTTP/HTTPS + `file://` client with a shared in-memory session cookie jar.
 #[derive(Clone)]
 pub struct NetClient {
     agent: ureq::Agent,
+    cookies: Arc<Mutex<Vec<CookieEntry>>>,
 }
 
 impl Default for NetClient {
@@ -80,14 +131,116 @@ impl NetClient {
             .redirects(DEFAULT_MAX_REDIRECTS)
             .user_agent(DEFAULT_USER_AGENT)
             .build();
-        Self { agent }
+        Self {
+            agent,
+            cookies: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Returns all session cookies matching `url_str` as `(name, value)` pairs (for `document.cookie`).
+    pub fn cookies_for_url(&self, url_str: &str) -> Vec<(String, String)> {
+        let Ok(parsed) = Url::parse(url_str) else {
+            return Vec::new();
+        };
+        let Ok(jar) = self.cookies.lock() else {
+            return Vec::new();
+        };
+        jar.iter()
+            .filter(|c| c.matches(&parsed))
+            .map(|c| (c.name.clone(), c.value.clone()))
+            .collect()
+    }
+
+    /// Stores a cookie set via JS `document.cookie = "..."` for `url_str`.
+    pub fn set_cookie_from_js(&self, url_str: &str, raw_cookie: &str) {
+        if let Ok(parsed) = Url::parse(url_str) {
+            self.store_set_cookie(&parsed, raw_cookie);
+        }
+    }
+
+    fn cookie_header_for(&self, url: &Url) -> Option<String> {
+        let Ok(jar) = self.cookies.lock() else {
+            return None;
+        };
+        let pairs: Vec<String> = jar
+            .iter()
+            .filter(|c| c.matches(url))
+            .map(|c| format!("{}={}", c.name, c.value))
+            .collect();
+        if pairs.is_empty() {
+            None
+        } else {
+            Some(pairs.join("; "))
+        }
+    }
+
+    fn store_set_cookie(&self, url: &Url, header_val: &str) {
+        let Some(host) = url.host_str() else {
+            return;
+        };
+        let mut parts = header_val.split(';');
+        let Some(first) = parts.next() else {
+            return;
+        };
+        let Some((raw_name, raw_val)) = first.trim().split_once('=') else {
+            return;
+        };
+        let name = raw_name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let value = raw_val.trim().to_string();
+        let mut domain = host.to_ascii_lowercase();
+        let mut host_only = true;
+        let mut path = default_cookie_path(url.path());
+        let mut expired = false;
+
+        for attr in parts {
+            let attr = attr.trim();
+            if let Some((ak, av)) = attr.split_once('=') {
+                let ak = ak.trim();
+                let av = av.trim();
+                if ak.eq_ignore_ascii_case("domain") && !av.is_empty() {
+                    let d = av.trim_start_matches('.').to_ascii_lowercase();
+                    if !d.is_empty()
+                        && (domain == d
+                            || (domain.len() > d.len()
+                                && domain.ends_with(&d)
+                                && domain.as_bytes()[domain.len() - d.len() - 1] == b'.'))
+                    {
+                        domain = d;
+                        host_only = false;
+                    }
+                } else if ak.eq_ignore_ascii_case("path") && av.starts_with('/') {
+                    path = av.to_string();
+                } else if ak.eq_ignore_ascii_case("max-age")
+                    && let Ok(secs) = av.parse::<i64>()
+                    && secs <= 0
+                {
+                    expired = true;
+                }
+            }
+        }
+
+        if let Ok(mut jar) = self.cookies.lock() {
+            jar.retain(|c| !(c.domain == domain && c.path == path && c.name == name));
+            if !expired {
+                jar.push(CookieEntry {
+                    domain,
+                    host_only,
+                    path,
+                    name,
+                    value,
+                });
+            }
+        }
     }
 
     /// Fetches a URL via `GET` (`http://`, `https://`, or `file://`).
     pub fn get(&self, url_str: &str) -> Result<HttpResponse, NetError> {
         let parsed = parse_or_file_url(url_str)?;
         match parsed.scheme() {
-            "http" | "https" => self.http_get(parsed.as_str()),
+            "http" | "https" => self.http_get(&parsed),
             "file" => read_file_url(&parsed),
             other => Err(NetError::UnsupportedScheme(other.to_string())),
         }
@@ -103,7 +256,7 @@ impl NetClient {
         match parsed.scheme() {
             "http" | "https" => {
                 let encoded = encode_form_urlencoded(fields);
-                let resp = self
+                let mut req = self
                     .agent
                     .post(parsed.as_str())
                     .set("Content-Type", "application/x-www-form-urlencoded")
@@ -111,12 +264,117 @@ impl NetClient {
                         "Accept",
                         "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                     )
-                    .set("Accept-Language", "en-US,en;q=0.9")
-                    .send_string(&encoded);
-                read_ureq_response(resp)
+                    .set("Accept-Language", "en-US,en;q=0.9");
+                if let Some(cookie_hdr) = self.cookie_header_for(&parsed) {
+                    req = req.set("Cookie", &cookie_hdr);
+                }
+                let resp = req.send_string(&encoded);
+                self.read_ureq_response(resp)
             }
             other => Err(NetError::UnsupportedScheme(other.to_string())),
         }
+    }
+
+    /// Sends an arbitrary HTTP request (`GET`, `POST`, `PUT`, `DELETE`, etc.) using the
+    /// shared session cookie jar and returns status, status text, headers, and body.
+    pub fn send_request(
+        &self,
+        method: &str,
+        url_str: &str,
+        headers: &[(String, String)],
+        body: Option<&[u8]>,
+    ) -> Result<HttpFullResponse, NetError> {
+        let parsed = parse_or_file_url(url_str)?;
+        match parsed.scheme() {
+            "http" | "https" => {
+                let verb = if method.trim().is_empty() {
+                    "GET".to_string()
+                } else {
+                    method.trim().to_ascii_uppercase()
+                };
+                let mut req = self.agent.request(&verb, parsed.as_str());
+                let mut has_cookie = false;
+                for (k, v) in headers {
+                    if k.eq_ignore_ascii_case("cookie") {
+                        has_cookie = true;
+                    }
+                    if !k.trim().is_empty() {
+                        req = req.set(k.trim(), v);
+                    }
+                }
+                if !has_cookie
+                    && let Some(cookie_hdr) = self.cookie_header_for(&parsed)
+                {
+                    req = req.set("Cookie", &cookie_hdr);
+                }
+                let result = if let Some(bytes) = body {
+                    req.send_bytes(bytes)
+                } else {
+                    req.call()
+                };
+                self.read_ureq_full_response(result)
+            }
+            "file" => {
+                let resp = read_file_url(&parsed)?;
+                Ok(HttpFullResponse {
+                    final_url: resp.final_url,
+                    status: resp.status,
+                    status_text: "OK".to_string(),
+                    headers: vec![("content-type".to_string(), resp.content_type)],
+                    body: resp.body,
+                })
+            }
+            other => Err(NetError::UnsupportedScheme(other.to_string())),
+        }
+    }
+
+    fn read_ureq_full_response(
+        &self,
+        result: Result<ureq::Response, ureq::Error>,
+    ) -> Result<HttpFullResponse, NetError> {
+        let response = match result {
+            Ok(r) => r,
+            Err(ureq::Error::Status(_code, r)) => r,
+            Err(ureq::Error::Transport(t)) => return Err(NetError::Http(t.to_string())),
+        };
+
+        let status = response.status();
+        let status_text = response.status_text().to_string();
+        let final_url = response.get_url().to_string();
+        if let Ok(parsed_final) = Url::parse(&final_url) {
+            for raw_cookie in response.all("set-cookie") {
+                self.store_set_cookie(&parsed_final, raw_cookie);
+            }
+        }
+
+        let mut headers = Vec::new();
+        for name in response.headers_names() {
+            let lower = name.to_ascii_lowercase();
+            if lower == "set-cookie" || lower == "set-cookie2" {
+                continue;
+            }
+            let joined = response.all(&name).join(", ");
+            headers.push((lower, joined));
+        }
+
+        let mut body = Vec::new();
+        response
+            .into_reader()
+            .take((MAX_BODY_BYTES + 1) as u64)
+            .read_to_end(&mut body)
+            .map_err(|e| NetError::Io(e.to_string()))?;
+
+        if body.len() > MAX_BODY_BYTES {
+            body.truncate(MAX_BODY_BYTES);
+        }
+
+        Ok(HttpFullResponse {
+            final_url,
+            status,
+            status_text,
+            headers,
+            body,
+        })
     }
 
     /// Fetches a URL and decodes it as PNG, JPEG, GIF, or SVG into RGBA8 pixels.
@@ -131,53 +389,72 @@ impl NetClient {
         decode_image(&resp.body)
     }
 
-    fn http_get(&self, url_str: &str) -> Result<HttpResponse, NetError> {
-        let resp = self
+    fn http_get(&self, parsed: &Url) -> Result<HttpResponse, NetError> {
+        let mut req = self
             .agent
-            .get(url_str)
+            .get(parsed.as_str())
             .set(
                 "Accept",
                 "text/html,application/xhtml+xml,application/xml;q=0.9,image/svg+xml,image/png,image/jpeg,image/gif,*/*;q=0.8",
             )
-            .set("Accept-Language", "en-US,en;q=0.9")
-            .call();
-        read_ureq_response(resp)
+            .set("Accept-Language", "en-US,en;q=0.9");
+        if let Some(cookie_hdr) = self.cookie_header_for(parsed) {
+            req = req.set("Cookie", &cookie_hdr);
+        }
+        let resp = req.call();
+        self.read_ureq_response(resp)
+    }
+
+    fn read_ureq_response(
+        &self,
+        result: Result<ureq::Response, ureq::Error>,
+    ) -> Result<HttpResponse, NetError> {
+        let response = match result {
+            Ok(r) => r,
+            Err(ureq::Error::Status(_code, r)) => r,
+            Err(ureq::Error::Transport(t)) => return Err(NetError::Http(t.to_string())),
+        };
+
+        let status = response.status();
+        let final_url = response.get_url().to_string();
+        if let Ok(parsed_final) = Url::parse(&final_url) {
+            for raw_cookie in response.all("set-cookie") {
+                self.store_set_cookie(&parsed_final, raw_cookie);
+            }
+        }
+        let content_type = response
+            .header("content-type")
+            .unwrap_or("application/octet-stream")
+            .to_string();
+
+        let mut body = Vec::new();
+        response
+            .into_reader()
+            .take((MAX_BODY_BYTES + 1) as u64)
+            .read_to_end(&mut body)
+            .map_err(|e| NetError::Io(e.to_string()))?;
+
+        if body.len() > MAX_BODY_BYTES {
+            body.truncate(MAX_BODY_BYTES);
+        }
+
+        Ok(HttpResponse {
+            final_url,
+            status,
+            content_type,
+            body,
+        })
     }
 }
 
-fn read_ureq_response(
-    result: Result<ureq::Response, ureq::Error>,
-) -> Result<HttpResponse, NetError> {
-    let response = match result {
-        Ok(r) => r,
-        Err(ureq::Error::Status(_code, r)) => r,
-        Err(ureq::Error::Transport(t)) => return Err(NetError::Http(t.to_string())),
-    };
-
-    let status = response.status();
-    let final_url = response.get_url().to_string();
-    let content_type = response
-        .header("content-type")
-        .unwrap_or("application/octet-stream")
-        .to_string();
-
-    let mut body = Vec::new();
-    response
-        .into_reader()
-        .take((MAX_BODY_BYTES + 1) as u64)
-        .read_to_end(&mut body)
-        .map_err(|e| NetError::Io(e.to_string()))?;
-
-    if body.len() > MAX_BODY_BYTES {
-        body.truncate(MAX_BODY_BYTES);
+fn default_cookie_path(req_path: &str) -> String {
+    if !req_path.starts_with('/') {
+        return "/".to_string();
     }
-
-    Ok(HttpResponse {
-        final_url,
-        status,
-        content_type,
-        body,
-    })
+    match req_path.rfind('/') {
+        Some(0) | None => "/".to_string(),
+        Some(pos) => req_path[..pos].to_string(),
+    }
 }
 
 fn parse_or_file_url(raw: &str) -> Result<Url, NetError> {
@@ -388,5 +665,30 @@ mod tests {
         assert_eq!(decoded.height, 18);
         assert_eq!(decoded.rgba.len(), 18 * 18 * 4);
         assert_eq!(&decoded.rgba[0..4], &[255, 102, 0, 255]);
+    }
+
+    #[test]
+    fn cookie_jar_stores_matches_and_expires_cookies() {
+        let client = NetClient::new();
+        client.set_cookie_from_js(
+            "https://sub.example.com/app/page",
+            "sid=abc123; Domain=example.com; Path=/",
+        );
+        client.set_cookie_from_js("https://sub.example.com/app/page", "local=1; Path=/app");
+
+        let sub_cookies = client.cookies_for_url("https://sub.example.com/app/other");
+        assert_eq!(sub_cookies.len(), 2);
+
+        let root_cookies = client.cookies_for_url("https://example.com/");
+        assert_eq!(root_cookies, vec![("sid".to_string(), "abc123".to_string())]);
+
+        let other_origin = client.cookies_for_url("https://notexample.com/");
+        assert!(other_origin.is_empty());
+
+        client.set_cookie_from_js(
+            "https://sub.example.com/app/page",
+            "sid=; Domain=example.com; Path=/; Max-Age=0",
+        );
+        assert!(client.cookies_for_url("https://example.com/").is_empty());
     }
 }

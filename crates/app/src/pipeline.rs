@@ -215,7 +215,15 @@ fn finish_parsed_page(
     let fetch_ms = initial_fetch_ms + sub_start.elapsed().as_secs_f64() * 1000.0;
 
     let mut js = JsRuntime::new(&final_url, viewport.width, viewport.height);
+    js.set_net_client(client.clone());
+    let initial_cookies = client.cookies_for_url(&final_url);
+    if !initial_cookies.is_empty() {
+        js.seed_cookies(&initial_cookies);
+    }
     run_page_scripts(&mut js, &mut parsed.dom, &parsed.scripts, &base_url, &script_sources);
+    for raw_cookie in js.drain_written_cookies() {
+        client.set_cookie_from_js(&final_url, &raw_cookie);
+    }
     let _ = js.take_dom_dirty();
 
     // External stylesheets first, then inline <style> blocks, then `data:text/css` links.
@@ -317,6 +325,7 @@ fn finish_parsed_page(
         None,
     );
     let layout_us = layout_start.elapsed().as_micros() as u64;
+    js.set_layout_geometry(&layout.node_rects, layout.content_width, layout.content_height);
 
     let node_count = parsed.dom.len();
     let bytes_per_node = parsed.dom.bytes_per_node();
@@ -396,6 +405,7 @@ pub fn load_html_in_memory(html_text: &str, width: u32, height: u32) -> LoadedPa
         None,
     );
     let layout_us = layout_start.elapsed().as_micros() as u64;
+    js.set_layout_geometry(&layout.node_rects, layout.content_width, layout.content_height);
 
     let timings = PageTimings {
         fetch_ms: 0.0,
@@ -467,6 +477,11 @@ pub fn relayout_page(
     );
     page.timings.layout_us = layout_start.elapsed().as_micros() as u64;
     page.timings.layout_memory_bytes = page.layout.memory_bytes();
+    page.js.set_layout_geometry(
+        &page.layout.node_rects,
+        page.layout.content_width,
+        page.layout.content_height,
+    );
 }
 
 /// Paint `page` into a freshly allocated `Framebuffer` and return `(fb, paint_us)`.

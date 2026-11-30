@@ -56,6 +56,7 @@ impl JsRuntime {
         let global_window_fns = [
             "addEventListener",
             "removeEventListener",
+            "dispatchEvent",
             "setTimeout",
             "clearTimeout",
             "setInterval",
@@ -72,6 +73,7 @@ impl JsRuntime {
             "decodeURIComponent",
             "encodeURI",
             "decodeURI",
+            "__pbrowser_xhr_send",
         ];
         let mut native_window_methods = Vec::with_capacity(global_window_fns.len());
         for &name in &global_window_fns {
@@ -84,9 +86,46 @@ impl JsRuntime {
         let mut init_host = DefaultHostEnv::capturing();
         let _ = vm.eval(
             "class EventTarget {\n\
-                 addEventListener() {}\n\
-                 removeEventListener() {}\n\
-                 dispatchEvent() { return true; }\n\
+                 constructor() {\n\
+                     this._listeners = {};\n\
+                 }\n\
+                 addEventListener(type, fn, opts) {\n\
+                     if (typeof fn !== 'function') return;\n\
+                     let t = String(type);\n\
+                     if (!this._listeners) this._listeners = {};\n\
+                     if (!this._listeners[t]) this._listeners[t] = [];\n\
+                     let list = this._listeners[t];\n\
+                     for (let i = 0; i < list.length; i++) {\n\
+                         if (list[i].fn === fn) return;\n\
+                     }\n\
+                     let once = !!(opts && typeof opts === 'object' && opts.once);\n\
+                     list.push({ fn: fn, once: once });\n\
+                 }\n\
+                 removeEventListener(type, fn) {\n\
+                     if (!this._listeners) return;\n\
+                     let t = String(type);\n\
+                     let list = this._listeners[t];\n\
+                     if (!list) return;\n\
+                     this._listeners[t] = list.filter(e => e.fn !== fn);\n\
+                 }\n\
+                 dispatchEvent(ev) {\n\
+                     if (!ev || typeof ev !== 'object') return true;\n\
+                     let t = String(ev.type || '');\n\
+                     ev.target = this;\n\
+                     ev.currentTarget = this;\n\
+                     let list = (this._listeners && this._listeners[t]) ? this._listeners[t].slice() : [];\n\
+                     for (let i = 0; i < list.length; i++) {\n\
+                         let entry = list[i];\n\
+                         if (entry.once) this.removeEventListener(t, entry.fn);\n\
+                         entry.fn.call(this, ev);\n\
+                         if (ev._immediatePropagationStopped) break;\n\
+                     }\n\
+                     if (!ev._immediatePropagationStopped) {\n\
+                         let onHandler = this['on' + t];\n\
+                         if (typeof onHandler === 'function') onHandler.call(this, ev);\n\
+                     }\n\
+                     return !ev.defaultPrevented;\n\
+                 }\n\
              }\n\
              class Node extends EventTarget {\n\
                  contains(other) {\n\
@@ -98,6 +137,18 @@ impl JsRuntime {
                  constructor() {\n\
                      super();\n\
                      this._attrs = {};\n\
+                     this.children = [];\n\
+                     this.childNodes = [];\n\
+                     this.clientWidth = 0;\n\
+                     this.clientHeight = 0;\n\
+                     this.offsetWidth = 0;\n\
+                     this.offsetHeight = 0;\n\
+                     this.offsetTop = 0;\n\
+                     this.offsetLeft = 0;\n\
+                     this.scrollWidth = 0;\n\
+                     this.scrollHeight = 0;\n\
+                     this.scrollTop = 0;\n\
+                     this.scrollLeft = 0;\n\
                  }\n\
                  getAttribute(name) {\n\
                      if (name === null || name === undefined) return null;\n\
@@ -149,6 +200,8 @@ impl JsRuntime {
                  closest() { return null; }\n\
                  querySelector() { return null; }\n\
                  querySelectorAll() { return []; }\n\
+                 getElementsByTagName() { return []; }\n\
+                 getElementsByClassName() { return []; }\n\
              }\n\
              class HTMLElement extends Element {\n\
                  constructor() {\n\
@@ -252,8 +305,34 @@ impl JsRuntime {
                      super(w, h);\n\
                  }\n\
              }\n\
-             class Event { constructor(type) { this.type = type; } }\n\
-             class CustomEvent extends Event { constructor(type, opts) { super(type); this.detail = opts ? opts.detail : undefined; } }\n\
+             class Event {\n\
+                 constructor(type, opts) {\n\
+                     this.type = String(type);\n\
+                     this.bubbles = !!(opts && opts.bubbles);\n\
+                     this.cancelable = !!(opts && opts.cancelable);\n\
+                     this.defaultPrevented = false;\n\
+                     this.target = null;\n\
+                     this.currentTarget = null;\n\
+                     this._propagationStopped = false;\n\
+                     this._immediatePropagationStopped = false;\n\
+                 }\n\
+                 preventDefault() {\n\
+                     if (this.cancelable) this.defaultPrevented = true;\n\
+                 }\n\
+                 stopPropagation() {\n\
+                     this._propagationStopped = true;\n\
+                 }\n\
+                 stopImmediatePropagation() {\n\
+                     this._propagationStopped = true;\n\
+                     this._immediatePropagationStopped = true;\n\
+                 }\n\
+             }\n\
+             class CustomEvent extends Event {\n\
+                 constructor(type, opts) {\n\
+                     super(type, opts);\n\
+                     this.detail = (opts && opts.detail !== undefined) ? opts.detail : null;\n\
+                 }\n\
+             }\n\
              class Date { constructor() {} static now() { return 1700000000000; } getTime() { return 1700000000000; } }\n\
              class MediaQueryList extends EventTarget {\n\
                  constructor(media, matches) {\n\
@@ -265,6 +344,117 @@ impl JsRuntime {
                  addListener(fn) { this.addEventListener('change', fn); }\n\
                  removeListener(fn) { this.removeEventListener('change', fn); }\n\
              }\n\
+             class XMLHttpRequest extends EventTarget {\n\
+                 constructor() {\n\
+                     super();\n\
+                     this.UNSENT = 0;\n\
+                     this.OPENED = 1;\n\
+                     this.HEADERS_RECEIVED = 2;\n\
+                     this.LOADING = 3;\n\
+                     this.DONE = 4;\n\
+                     this.readyState = 0;\n\
+                     this.status = 0;\n\
+                     this.statusText = '';\n\
+                     this.responseURL = '';\n\
+                     this.responseText = '';\n\
+                     this.response = '';\n\
+                     this.responseType = '';\n\
+                     this.onreadystatechange = null;\n\
+                     this.onload = null;\n\
+                     this.onerror = null;\n\
+                     this.onloadend = null;\n\
+                     this.onabort = null;\n\
+                     this._method = 'GET';\n\
+                     this._url = '';\n\
+                     this._headers = {};\n\
+                     this._responseHeaders = {};\n\
+                 }\n\
+                 open(method, url) {\n\
+                     this._method = String(method || 'GET').toUpperCase();\n\
+                     this._url = String(url || '');\n\
+                     this._headers = {};\n\
+                     this._responseHeaders = {};\n\
+                     this.status = 0;\n\
+                     this.statusText = '';\n\
+                     this.responseURL = '';\n\
+                     this.responseText = '';\n\
+                     this.response = '';\n\
+                     this.readyState = 1;\n\
+                     this.dispatchEvent(new Event('readystatechange'));\n\
+                 }\n\
+                 setRequestHeader(k, v) {\n\
+                     let key = String(k).toLowerCase();\n\
+                     let val = String(v);\n\
+                     this._headers[key] = (key in this._headers) ? (this._headers[key] + ', ' + val) : val;\n\
+                 }\n\
+                 getResponseHeader(name) {\n\
+                     if (name === null || name === undefined) return null;\n\
+                     let key = String(name).toLowerCase();\n\
+                     return (this._responseHeaders && (key in this._responseHeaders)) ? this._responseHeaders[key] : null;\n\
+                 }\n\
+                 getAllResponseHeaders() {\n\
+                     if (!this._responseHeaders) return '';\n\
+                     let keys = Object.keys(this._responseHeaders).sort();\n\
+                     let out = '';\n\
+                     for (let i = 0; i < keys.length; i++) {\n\
+                         let k = keys[i];\n\
+                         out += k + ': ' + this._responseHeaders[k] + '\\r\\n';\n\
+                     }\n\
+                     return out;\n\
+                 }\n\
+                 send(body) {\n\
+                     let flatHeaders = [];\n\
+                     let keys = Object.keys(this._headers || {});\n\
+                     for (let i = 0; i < keys.length; i++) {\n\
+                         flatHeaders.push(keys[i]);\n\
+                         flatHeaders.push(this._headers[keys[i]]);\n\
+                     }\n\
+                     let payload = (body === undefined || body === null) ? null : String(body);\n\
+                     let res = __pbrowser_xhr_send(this._method, this._url, flatHeaders, payload);\n\
+                     if (res && res.ok) {\n\
+                         this.status = res.status;\n\
+                         this.statusText = res.statusText || '';\n\
+                         this.responseURL = res.responseURL || this._url;\n\
+                         this._responseHeaders = res.headers || {};\n\
+                         this.readyState = 2;\n\
+                         this.dispatchEvent(new Event('readystatechange'));\n\
+                         this.responseText = res.responseText || '';\n\
+                         if (this.responseType === 'json') {\n\
+                             try {\n\
+                                 this.response = JSON.parse(this.responseText);\n\
+                             } catch (e) {\n\
+                                 this.response = null;\n\
+                             }\n\
+                         } else {\n\
+                             this.response = this.responseText;\n\
+                         }\n\
+                         this.readyState = 3;\n\
+                         this.dispatchEvent(new Event('readystatechange'));\n\
+                         this.readyState = 4;\n\
+                         this.dispatchEvent(new Event('readystatechange'));\n\
+                         this.dispatchEvent(new Event('load'));\n\
+                         this.dispatchEvent(new Event('loadend'));\n\
+                     } else {\n\
+                         this.status = 0;\n\
+                         this.statusText = '';\n\
+                         this.responseText = '';\n\
+                         this.response = '';\n\
+                         this.readyState = 4;\n\
+                         this.dispatchEvent(new Event('readystatechange'));\n\
+                         this.dispatchEvent(new Event('error'));\n\
+                         this.dispatchEvent(new Event('loadend'));\n\
+                     }\n\
+                 }\n\
+                 abort() {\n\
+                     this.readyState = 0;\n\
+                     this.dispatchEvent(new Event('abort'));\n\
+                 }\n\
+             }\n\
+             XMLHttpRequest.UNSENT = 0;\n\
+             XMLHttpRequest.OPENED = 1;\n\
+             XMLHttpRequest.HEADERS_RECEIVED = 2;\n\
+             XMLHttpRequest.LOADING = 3;\n\
+             XMLHttpRequest.DONE = 4;\n\
              class Headers {\n\
                  constructor(init) {\n\
                      this._map = {};\n\
@@ -660,7 +850,10 @@ impl JsRuntime {
             "HTMLLIElement", "HTMLTableElement", "HTMLTableRowElement", "HTMLTableCellElement",
             "HTMLSelectElement", "HTMLOptionElement", "HTMLTextAreaElement", "HTMLIFrameElement",
             "HTMLMetaElement", "SVGElement", "DocumentFragment", "NodeList", "HTMLCollection",
-            "Image", "Event", "CustomEvent", "Date", "MediaQueryList", "URL", "URLSearchParams",
+            "Image", "Event", "CustomEvent", "Date", "MediaQueryList", "XMLHttpRequest",
+            "Headers", "Request", "Response", "fetch", "CanvasRenderingContext2D",
+            "MutationObserver", "ResizeObserver", "IntersectionObserver", "Range",
+            "Selection", "getSelection", "URL", "URLSearchParams", "console",
         ];
         for &name in &window_exposed_globals {
             if let Some(val) = vm.get_global(name) {
@@ -686,7 +879,7 @@ impl JsRuntime {
         self.vm.set_global("innerHeight", Value::from_number(height as f64));
     }
 
-    /// Evaluates a script against `dom`, draining any queued micro-timers.
+    /// Evaluates a script against `dom`, draining any queued upgrades, dispatches, and micro-timers.
     pub fn exec_script(&mut self, dom: &mut DomArena, source: &str) -> Result<(), String> {
         let mut bridge = GlobalForwardingHost {
             inner: DomHost {
@@ -697,8 +890,29 @@ impl JsRuntime {
         };
         let res = self.vm.eval(source, &mut bridge).map(|_| ()).map_err(|e| e.to_string());
         self.drain_upgrades(dom);
+        self.drain_dispatches(dom);
         self.drain_timers(dom);
+        self.drain_dispatches(dom);
         res
+    }
+
+    /// Attaches a shared `net::NetClient` (with its session `CookieJar`) for `XMLHttpRequest.send()`.
+    pub fn set_net_client(&mut self, client: net::NetClient) {
+        self.state.net_client = Some(client);
+    }
+
+    /// Updates cached layout geometry (`[x, y, w, h]` per `NodeId`) for element geometry getters
+    /// (`clientWidth`, `clientHeight`, `offsetWidth`, `offsetHeight`, `scrollWidth`, `scrollHeight`,
+    /// `getBoundingClientRect()`).
+    pub fn set_layout_geometry(
+        &mut self,
+        node_rects: &[[f32; 4]],
+        content_width: f32,
+        content_height: f32,
+    ) {
+        self.state.layout_rects = node_rects.to_vec();
+        self.state.content_width = content_width;
+        self.state.content_height = content_height;
     }
 
     /// Returns and clears the `dom_dirty` flag.
@@ -762,6 +976,22 @@ impl JsRuntime {
         self.dispatch_simple_event(dom, WINDOW_HANDLE, "hashchange", "", 0, false)
     }
 
+    /// Seeds `document.cookie` with session cookies from `NetClient`.
+    pub fn seed_cookies(&mut self, cookies: &[(String, String)]) {
+        self.state.cookies = cookies.to_vec();
+    }
+
+    /// Drains any raw `document.cookie = "..."` writes made by JS since the last sync.
+    pub fn drain_written_cookies(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.state.written_cookies)
+    }
+
+    /// Takes any pending URL navigation triggered by `location.href = ...`,
+    /// `location.assign(...)`, or `location.replace(...)`.
+    pub fn take_pending_navigation(&mut self) -> Option<String> {
+        self.state.pending_navigation.take()
+    }
+
     fn drain_upgrades(&mut self, dom: &mut DomArena) {
         if self.state.pending_upgrades.is_empty() {
             return;
@@ -806,6 +1036,43 @@ impl JsRuntime {
                 let _ = self
                     .vm
                     .call_value(cb, Value::from_host(h), &[], &mut bridge);
+            }
+        }
+    }
+
+    fn drain_dispatches(&mut self, dom: &mut DomArena) {
+        let mut depth = 0;
+        while !self.state.pending_dispatches.is_empty() && depth < 16 {
+            depth += 1;
+            let dispatches = std::mem::take(&mut self.state.pending_dispatches);
+            for disp in dispatches {
+                let mut path = vec![disp.target];
+                if disp.bubbles {
+                    if let Some(HandleKind::Node(sid)) = HandleKind::from_handle(disp.target)
+                        && let Some(nid) = self.state.nodes.resolve(sid)
+                    {
+                        let mut cur = NodeId(dom.parent[nid.index()]);
+                        while cur.is_some() {
+                            path.push(self.state.nodes.handle_for(cur));
+                            cur = NodeId(dom.parent[cur.index()]);
+                        }
+                        path.push(DOCUMENT_HANDLE);
+                        path.push(WINDOW_HANDLE);
+                    } else if disp.target == DOCUMENT_HANDLE {
+                        path.push(WINDOW_HANDLE);
+                    }
+                }
+                let eid = self.state.events.len() as u32;
+                self.state.events.push(EventData {
+                    event_type: disp.event_type.clone(),
+                    target: disp.target,
+                    current_target: disp.target,
+                    key: String::new(),
+                    key_code: 0,
+                    default_prevented: false,
+                    propagation_stopped: false,
+                });
+                self.run_listeners_for_path(dom, eid, disp.event_val, &disp.event_type, &path);
             }
         }
     }
@@ -916,21 +1183,26 @@ impl JsRuntime {
             }
             self.state.events[eid as usize].current_target = cur_target;
 
-            let mut callbacks: Vec<Value> = self
+            let mut callbacks: Vec<(Value, bool)> = self
                 .state
                 .listeners
                 .iter()
                 .filter(|e| e.target == cur_target && e.event_type == event_type)
-                .map(|e| e.callback)
+                .map(|e| (e.callback, e.once))
                 .collect();
             if let Some(&on_cb) = self.state.on_handlers.get(&(cur_target, event_type.to_string()))
                 && on_cb.is_callable()
             {
-                callbacks.push(on_cb);
+                callbacks.push((on_cb, false));
             }
 
             let this_val = Value::from_host(cur_target);
-            for cb in callbacks {
+            for (cb, once) in callbacks {
+                if once {
+                    self.state.listeners.retain(|e| {
+                        !(e.target == cur_target && e.event_type == event_type && e.callback == cb)
+                    });
+                }
                 let mut bridge = GlobalForwardingHost {
                     inner: DomHost {
                         dom,
@@ -987,6 +1259,9 @@ impl<'a, 'b> HostEnv for GlobalForwardingHost<'a, 'b> {
         ctx: &mut HostContext<'_>,
     ) -> Result<Value, JsError> {
         if let Some(&(_, name)) = self.native_window_methods.iter().find(|&&(nid, _)| nid == id) {
+            if name == "__pbrowser_xhr_send" {
+                return self.inner.handle_xhr_send(args, ctx);
+            }
             if let Some(val) = eval_standard_global_fn(name, args, ctx) {
                 return Ok(val);
             }
@@ -996,25 +1271,8 @@ impl<'a, 'b> HostEnv for GlobalForwardingHost<'a, 'b> {
         if (id.0 as usize) < ctx.heap.native_fns.len() {
             let entry = ctx.heap.native_fns[id.0 as usize];
             let name_atom = entry.name;
-            if let Some(h) = this.as_host() {
-                return self.inner.call_method(h, name_atom, args, ctx);
-            }
-            let name_str = ctx.atom_str(name_atom);
-            if matches!(
-                name_str,
-                "addListener" | "removeListener" | "addEventListener" | "removeEventListener"
-            ) {
-                let h = HandleKind::MediaQueryList(entry.tag).to_handle();
-                return self.inner.call_method(h, name_atom, args, ctx);
-            }
-            if matches!(
-                name_str,
-                "getElementById" | "createElement" | "createTextNode" | "createDocumentFragment"
-            ) {
-                return self.inner.call_method(DOCUMENT_HANDLE, name_atom, args, ctx);
-            }
-            let h = HandleKind::Node(entry.tag).to_handle();
-            return self.inner.call_method(h, name_atom, args, ctx);
+            let target = this.as_host().unwrap_or(HostHandle(entry.tag));
+            return self.inner.call_method(target, name_atom, args, ctx);
         }
         Err(JsError::HostError(format!("unhandled native fn {}", id.0)))
     }
@@ -1796,6 +2054,365 @@ mod tests {
         assert_eq!(
             doc.dom.attr(out, "data-res"),
             Some("application/json|a, b|POST|true|200|1|function")
+        );
+    }
+
+    #[test]
+    fn event_target_compliance_all_handles() {
+        let mut doc = parse_html(
+            "<!doctype html><html><body><div id='box'><button id='btn'>Go</button></div></body></html>",
+        );
+        let mut rt = JsRuntime::new("https://example.com/", 1280.0, 720.0);
+        rt.exec_script(
+            &mut doc.dom,
+            r#"
+            const log = [];
+            const box = document.getElementById("box");
+            const btn = document.getElementById("btn");
+            const html = document.documentElement;
+            const body = document.body;
+            const mql = window.matchMedia("(min-width: 800px)");
+            const xhr = new XMLHttpRequest();
+
+            // Verify typeof === "function" and `in` operator on every handle
+            const targets = [window, document, html, body, box, mql, xhr];
+            const allHaveMethods = targets.every(t =>
+                typeof t.addEventListener === "function" &&
+                typeof t.removeEventListener === "function" &&
+                typeof t.dispatchEvent === "function" &&
+                ("addEventListener" in t) &&
+                ("removeEventListener" in t) &&
+                ("dispatchEvent" in t)
+            );
+
+            // Global window.console & window.XMLHttpRequest exposed
+            const hasConsole = typeof window.console === "object" && window.console !== null;
+            const hasWindowXhr = typeof window.XMLHttpRequest === "function";
+
+            // Event dispatch & removeEventListener on window, document, documentElement, body, element
+            const removedFn = () => { log.push("SHOULD_NOT_FIRE"); };
+            window.addEventListener("ping", () => { log.push("win"); });
+            window.addEventListener("ping", removedFn);
+            window.removeEventListener("ping", removedFn);
+
+            document.addEventListener("ping", () => { log.push("doc"); });
+            html.addEventListener("ping", () => { log.push("html"); });
+            body.addEventListener("ping", () => { log.push("body"); });
+            box.addEventListener("ping", () => { log.push("box"); });
+            btn.addEventListener("ping", (e) => { log.push("btn:" + e.detail); }, { once: true });
+
+            // Bubbling CustomEvent from btn -> box -> body -> html -> document -> window
+            btn.dispatchEvent(new CustomEvent("ping", { bubbles: true, detail: "ok" }));
+
+            // MediaQueryList host handle dispatchEvent
+            mql.addEventListener("change", () => { log.push("mql"); });
+            mql.dispatchEvent(new Event("change"));
+
+            // XMLHttpRequest (JS EventTarget) synchronous dispatchEvent & removeEventListener
+            const xhrRemoved = () => { log.push("XHR_REMOVED"); };
+            xhr.addEventListener("custom", (e) => { log.push("xhr:" + e.detail); });
+            xhr.addEventListener("custom", xhrRemoved);
+            xhr.removeEventListener("custom", xhrRemoved);
+            xhr.dispatchEvent(new CustomEvent("custom", { detail: 7 }));
+
+            // Bare global dispatchEvent on window
+            window.addEventListener("global-ev", () => { log.push("glob"); });
+            dispatchEvent(new Event("global-ev"));
+
+            box.setAttribute("data-meta", `${allHaveMethods}|${hasConsole}|${hasWindowXhr}`);
+            function saveLog() { box.setAttribute("data-log", log.join(",")); }
+            "#,
+        )
+        .expect("event target script should execute without errors");
+
+        // Second dispatch on btn verifies `{ once: true }` removed the btn listener
+        rt.exec_script(
+            &mut doc.dom,
+            r#"
+            const btn2 = document.getElementById("btn");
+            btn2.dispatchEvent(new CustomEvent("ping", { bubbles: false, detail: "second" }));
+            "#,
+        )
+        .unwrap();
+        rt.exec_script(&mut doc.dom, "saveLog();").unwrap();
+
+        let box_el = css::query_selector(&doc.dom, NodeId::ROOT, "#box").unwrap();
+        assert_eq!(doc.dom.attr(box_el, "data-meta"), Some("true|true|true"));
+        assert_eq!(
+            doc.dom.attr(box_el, "data-log"),
+            Some("xhr:7,btn:ok,box,body,html,doc,win,mql,glob")
+        );
+    }
+
+    #[test]
+    fn element_geometry_and_layout_getters() {
+        let mut doc = parse_html(
+            r#"<!doctype html><html><body>
+                <div id="styled" style="width: 240px; height: 120px;"></div>
+                <canvas id="cv" width="300" height="150"></canvas>
+                <div id="plain">Hello</div>
+            </body></html>"#,
+        );
+        let mut rt = JsRuntime::new("https://example.com/", 1280.0, 720.0);
+
+        // 1. Before layout runs: fallback geometry (viewport for html/body, inline style/attrs, 0 for plain)
+        rt.exec_script(
+            &mut doc.dom,
+            r#"
+            const html = document.documentElement;
+            const styled = document.getElementById("styled");
+            const cv = document.getElementById("cv");
+            const plain = document.getElementById("plain");
+            const jsDiv = new HTMLDivElement();
+
+            const hr = html.getBoundingClientRect();
+            const sr = styled.getBoundingClientRect();
+            const pr = plain.getBoundingClientRect();
+
+            plain.scrollTop = 150;
+            plain.scrollLeft = 40;
+            const st1 = plain.scrollTop;
+            const sl1 = plain.scrollLeft;
+            plain.scrollTop = -25;
+            const st2 = plain.scrollTop;
+
+            plain.setAttribute(
+                "data-pre",
+                `${html.clientWidth}|${html.clientHeight}|${hr.right}|${hr.bottom}|${styled.offsetWidth}|${styled.offsetHeight}|${sr.width}|${cv.clientWidth}|${cv.clientHeight}|${plain.clientWidth}|${pr.height}|${typeof jsDiv.clientWidth}|${jsDiv.clientHeight}|${st1}|${sl1}|${st2}`
+            );
+            "#,
+        )
+        .expect("pre-layout geometry script should succeed");
+
+        let plain = css::query_selector(&doc.dom, NodeId::ROOT, "#plain").unwrap();
+        assert_eq!(
+            doc.dom.attr(plain, "data-pre"),
+            Some("1280|720|1280|720|240|120|240|300|150|0|0|number|0|150|40|0")
+        );
+
+        // 2. After layout geometry is supplied: real laid-out rects & content height
+        let mut rects = vec![[0.0_f32; 4]; doc.dom.len()];
+        rects[plain.index()] = [24.0, 180.0, 500.0, 64.0];
+        rt.set_layout_geometry(&rects, 1280.0, 2400.0);
+
+        rt.exec_script(
+            &mut doc.dom,
+            r#"
+            const plain = document.getElementById("plain");
+            const r = plain.getBoundingClientRect();
+            const html = document.documentElement;
+            plain.setAttribute(
+                "data-post",
+                `${plain.offsetLeft}|${plain.offsetTop}|${plain.offsetWidth}|${plain.offsetHeight}|${plain.clientWidth}|${plain.clientHeight}|${plain.scrollWidth}|${plain.scrollHeight}|${r.x}|${r.y}|${r.left}|${r.top}|${r.right}|${r.bottom}|${r.width}|${r.height}|${html.scrollHeight}`
+            );
+            "#,
+        )
+        .expect("post-layout geometry script should succeed");
+
+        assert_eq!(
+            doc.dom.attr(plain, "data-post"),
+            Some("24|180|500|64|500|64|500|64|24|180|24|180|524|244|500|64|2400")
+        );
+    }
+
+    #[test]
+    fn collections_and_nodelists_return_real_arrays() {
+        let mut doc = parse_html(
+            r#"<!doctype html><html><body>
+                <ul id="list">
+                    text-before
+                    <li class="item active" id="a">A</li>
+                    <li class="item" id="b">B</li>
+                    <li class="item active" id="c">C</li>
+                </ul>
+            </body></html>"#,
+        );
+        let mut rt = JsRuntime::new("https://example.com/", 1280.0, 720.0);
+        rt.exec_script(
+            &mut doc.dom,
+            r##"
+            const list = document.getElementById("list");
+            const qsa = document.querySelectorAll("#list li");
+            const byTag = document.getElementsByTagName("li");
+            const byCls = document.getElementsByClassName("item active");
+            const byClsEmpty = document.getElementsByClassName("   ");
+            const elByCls = list.getElementsByClassName("item");
+            const kids = list.children;
+            const nodes = list.childNodes;
+            const docKids = document.children;
+
+            const allArrays = [qsa, byTag, byCls, byClsEmpty, elByCls, kids, nodes, docKids]
+                .every(c => Array.isArray(c));
+
+            const hasB = qsa.some(el => el.id === "b");
+            const allLi = byTag.every(el => el.tagName === "LI");
+            const mapped = byCls.map(el => el.id).join(",");
+            const filtered = kids.filter(el => el.id !== "b").map(el => el.id).join(",");
+            const sliced = elByCls.slice(1, 3).map(el => el.id).join(",");
+            let eachOut = "";
+            kids.forEach((el, idx) => { eachOut += idx + ":" + el.id + ";"; });
+            const firstId = qsa[0].id;
+            const hasTextNode = nodes.some(n => n.nodeType === 3);
+
+            list.setAttribute(
+                "data-col",
+                `${allArrays}|${hasB}|${allLi}|${mapped}|${filtered}|${sliced}|${eachOut}|${firstId}|${hasTextNode}|${byClsEmpty.length}|${docKids.length}`
+            );
+            "##,
+        )
+        .expect("collections script should execute without errors");
+
+        let list = css::query_selector(&doc.dom, NodeId::ROOT, "#list").unwrap();
+        assert_eq!(
+            doc.dom.attr(list, "data-col"),
+            Some("true|true|true|a,c|a,c|b,c|0:a;1:b;2:c;|a|true|0|1")
+        );
+    }
+
+    #[test]
+    fn xmlhttprequest_send_with_net_client_and_cookies() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut content_len: usize = 0;
+                let mut header_end: Option<usize> = None;
+                loop {
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr_str = String::from_utf8_lossy(&raw[..pos]);
+                        for line in hdr_str.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && raw.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let req = String::from_utf8_lossy(&raw).into_owned();
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("GET /hello") {
+                    let body = r#"{"msg":"hi"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Custom: ok-val\r\nSet-Cookie: sid=xyz123; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if first_line.starts_with("POST /echo") {
+                    let has_cookie = req
+                        .lines()
+                        .any(|l| l.to_ascii_lowercase().starts_with("cookie:") && l.contains("sid=xyz123"));
+                    let has_hdr = req
+                        .lines()
+                        .any(|l| l.to_ascii_lowercase().starts_with("x-req:") && l.contains("42"));
+                    let body_part = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let reply = format!("cookie={has_cookie}|hdr={has_hdr}|body={body_part}");
+                    let resp = format!(
+                        "HTTP/1.1 201 Created\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        reply.len(),
+                        reply
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let mut doc = parse_html("<!doctype html><html><body><div id='out'></div></body></html>");
+        let base_url = format!("http://{addr}/page");
+        let client = net::NetClient::new();
+        let mut rt = JsRuntime::new(&base_url, 1280.0, 720.0);
+        rt.set_net_client(client.clone());
+
+        rt.exec_script(
+            &mut doc.dom,
+            r#"
+            const out = document.getElementById("out");
+
+            // 1. Same-origin GET with response headers, JSON responseType, Set-Cookie, and listeners
+            const states = [];
+            let loadCount = 0;
+            const xhr1 = new XMLHttpRequest();
+            xhr1.responseType = "json";
+            xhr1.addEventListener("readystatechange", () => { states.push(xhr1.readyState); });
+            xhr1.addEventListener("load", () => { loadCount++; });
+            xhr1.onload = () => { loadCount++; };
+            xhr1.open("GET", "/hello");
+            xhr1.send();
+
+            const hdrCustom = xhr1.getResponseHeader("X-Custom");
+            const allHdrs = xhr1.getAllResponseHeaders();
+            const hasAllCustom = allHdrs.indexOf("x-custom: ok-val") >= 0;
+            const cookieAfterGet = document.cookie;
+
+            // 2. Same-origin POST reusing shared CookieJar + custom request header + body
+            const xhr2 = new XMLHttpRequest();
+            xhr2.open("POST", "/echo");
+            xhr2.setRequestHeader("X-Req", "42");
+            xhr2.send("hello-post");
+
+            // 3. data: URL XHR
+            const xhrData = new XMLHttpRequest();
+            xhrData.open("GET", "data:text/plain,hello-data");
+            xhrData.send();
+
+            // 4. Network error fires error listener & sets status 0
+            let errFired = false;
+            const xhrErr = new XMLHttpRequest();
+            xhrErr.addEventListener("error", () => { errFired = true; });
+            xhrErr.open("GET", "http://127.0.0.1:1/unreachable");
+            xhrErr.send();
+
+            out.setAttribute(
+                "data-get",
+                `${xhr1.readyState}|${xhr1.status}|${xhr1.statusText}|${xhr1.response.msg}|${hdrCustom}|${hasAllCustom}|${states.join(",")}|${loadCount}|${cookieAfterGet}`
+            );
+            out.setAttribute(
+                "data-post",
+                `${xhr2.status}|${xhr2.statusText}|${xhr2.responseText}`
+            );
+            out.setAttribute(
+                "data-extra",
+                `${xhrData.status}|${xhrData.responseText}|${errFired}|${xhrErr.status}|${xhrErr.readyState}`
+            );
+            "#,
+        )
+        .expect("XHR script should execute without errors");
+
+        server.join().expect("server thread finished");
+
+        let out = css::query_selector(&doc.dom, NodeId::ROOT, "#out").unwrap();
+        assert_eq!(
+            doc.dom.attr(out, "data-get"),
+            Some("4|200|OK|hi|ok-val|true|1,2,3,4|2|sid=xyz123")
+        );
+        assert_eq!(
+            doc.dom.attr(out, "data-post"),
+            Some("201|Created|cookie=true|hdr=true|body=hello-post")
+        );
+        assert_eq!(
+            doc.dom.attr(out, "data-extra"),
+            Some("200|hello-data|true|0|4")
         );
     }
 }
