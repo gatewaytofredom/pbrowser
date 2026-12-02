@@ -20,8 +20,6 @@ All tests are run with zero crashes and zero timeouts against imported conforman
 
 ## Screenshots (1280×900)
 
-An honest look at how `pbrowser` renders live websites today:
-
 ### Good: The Rust Programming Language Book
 Clean sidebar, icons, typography, code spans, and callout box.
 ![The Rust Book rendered in pbrowser](docs/screenshots/rust_book.png)
