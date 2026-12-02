@@ -17,7 +17,8 @@ use crate::fc::{
     BoxEdges, ClosedClipState, DeferredFixedEntry, DeferredFixedTarget, FlattenedItem,
     FormattingContext, IntrinsicSizes, LayoutConstraints, LayoutContext, LayoutOutput,
     MAX_LAYOUT_DEPTH, apply_opacity, apply_sticky_offset, apply_subtree_opacity,
-    begin_container_clip, clamp_intrinsic_sizes, clamp_rects_to_clip, close_container_clip_layout,
+    begin_container_clip, clamp_intrinsic_sizes, clamp_rects_to_clip, clamp_width,
+    close_container_clip_layout,
     collect_flattened_items, dispatch_layout, dispatch_measure_intrinsic, end_container_clip,
     layout_abspos_child, layout_deferred_fixed_entry, resolve_content_width,
     resolve_definite_content_height, resolve_final_content_height, sort_clipped_stacking_context,
@@ -85,6 +86,8 @@ struct ColGroupInfo {
     start_col: usize,
     num_cols: usize,
     style: css::BoxStyle,
+    /// `true` for a `<col>` element, `false` for a `<colgroup>`.
+    is_col: bool,
 }
 
 struct ParsedTable {
@@ -98,10 +101,16 @@ struct ParsedTable {
 
 struct LaidCell {
     node: Option<NodeId>,
+    /// `[top, bottom]` the cell background leaves for its winning collapsed borders, counting
+    /// only visible winners (0 when the separate model applies).
+    bg_inset: [f32; 2],
     is_explicit_cell: bool,
     box_slot: usize,
     bg_idx: Option<usize>,
     border_idx: Option<usize>,
+    /// Number of consecutive `BorderRect` commands starting at `border_idx` (one per side in
+    /// the collapsing model).
+    border_cmds: usize,
     outline_idx: Option<usize>,
     cell_cmd_start: usize,
     content_cmd_start: usize,
@@ -111,6 +120,9 @@ struct LaidCell {
     cell_x: f32,
     cell_w: f32,
     natural_h: f32,
+    /// Row-pitch contribution of the cell: `natural_h` in the separate model, and the
+    /// content plus the grid-border parts that lie inside the cell in the collapsing model.
+    pitch_req: f32,
     baseline_dy: f32,
     valign: VerticalAlign,
     establishes_cb: bool,
@@ -130,6 +142,493 @@ struct PendingRowspanCell {
     lc: LaidCell,
     end_row: usize,
     start_y: f32,
+}
+
+// Element types that can supply a border on a collapsed grid edge (CSS 2.1 §17.6.2.1), ranked
+// in precedence order: a higher value wins when width and style tie.
+const ORIGIN_TABLE: u8 = 0;
+const ORIGIN_COLGROUP: u8 = 1;
+const ORIGIN_COLUMN: u8 = 2;
+const ORIGIN_ROW: u8 = 4;
+const ORIGIN_CELL: u8 = 5;
+
+/// One border offered for a collapsed grid edge.
+#[derive(Copy, Clone, Debug)]
+struct EdgeCandidate {
+    style: BorderStyle,
+    width: f32,
+    color: Color,
+    origin: u8,
+    /// `0` for the element on the left/top side of the grid line, `1` for the right/bottom side.
+    pos: u8,
+}
+
+/// The border that won a collapsed grid edge. `width` is zero when nothing is drawn.
+#[derive(Copy, Clone, Debug)]
+struct CollapsedEdge {
+    width: f32,
+    style: BorderStyle,
+    color: Color,
+    origin: u8,
+    pos: u8,
+}
+
+impl Default for CollapsedEdge {
+    fn default() -> Self {
+        Self {
+            width: 0.0,
+            style: BorderStyle::None,
+            color: Color::BLACK,
+            origin: ORIGIN_TABLE,
+            pos: 0,
+        }
+    }
+}
+
+/// Collapsing-border-model grid (CSS 2.1 §17.6.2): the winning border on every grid edge, and
+/// the widths that each grid line occupies. A grid line of width `w` covers `grid_start(w)`
+/// before its coordinate and `grid_end(w)` after it.
+struct CollapseGrid {
+    /// `vwin[r][c]`: winner on vertical grid line `c` (`0..=num_cols`) in row `r`.
+    vwin: Vec<Vec<CollapsedEdge>>,
+    /// `hwin[r][c]`: winner on horizontal grid line `r` (`0..=rows`) in column `c`.
+    hwin: Vec<Vec<CollapsedEdge>>,
+    /// Widest winner on each vertical grid line.
+    vline: Vec<f32>,
+    /// Widest winner on each horizontal grid line.
+    hline: Vec<f32>,
+}
+
+impl CollapseGrid {
+    fn vline(&self, c: usize) -> f32 {
+        self.vline.get(c).copied().unwrap_or(0.0)
+    }
+
+    fn hline(&self, r: usize) -> f32 {
+        self.hline.get(r).copied().unwrap_or(0.0)
+    }
+
+    fn vedge(&self, r: usize, c: usize) -> CollapsedEdge {
+        self.vwin.get(r).and_then(|row| row.get(c)).copied().unwrap_or_default()
+    }
+
+    fn hedge(&self, r: usize, c: usize) -> CollapsedEdge {
+        self.hwin.get(r).and_then(|row| row.get(c)).copied().unwrap_or_default()
+    }
+}
+
+/// Part of a collapsed grid border that lies before its grid line (above or left of it). Odd
+/// widths give the extra pixel to the start side, so edges stay on whole pixels.
+fn grid_start(w: f32) -> f32 {
+    ((w + 1.0) * 0.5).floor()
+}
+
+/// Content-box width of a table from its `width`, honouring the computed `box-sizing`.
+/// The UA sets `box-sizing: border-box` on `<table>`, so there the width includes border
+/// and padding; `display: table` elements follow their own box-sizing.
+fn table_content_width(style: &BoxStyle, edges: &BoxEdges, raw: f32) -> f32 {
+    match style.box_sizing {
+        BoxSizing::ContentBox => raw,
+        BoxSizing::BorderBox => (raw - edges.horizontal_pb()).max(0.0),
+    }
+}
+
+/// Part of a collapsed grid border that lies after its grid line (below or right of it).
+fn grid_end(w: f32) -> f32 {
+    w - grid_start(w)
+}
+
+/// Precedence order of border styles when widths tie (CSS 2.1 §17.6.2.1).
+fn border_style_rank(style: BorderStyle) -> u8 {
+    match style {
+        BorderStyle::Double => 8,
+        BorderStyle::Solid => 7,
+        BorderStyle::Dashed => 6,
+        BorderStyle::Dotted => 5,
+        BorderStyle::Ridge => 4,
+        BorderStyle::Outset => 3,
+        BorderStyle::Groove => 2,
+        BorderStyle::Inset => 1,
+        _ => 0,
+    }
+}
+
+/// True when `a` beats `b` on a shared grid edge: wider wins, then the style rank, then the
+/// element type (cell > row > column > column group > table), then the left/top element.
+fn collapsed_candidate_beats(a: &EdgeCandidate, b: &EdgeCandidate) -> bool {
+    if a.width != b.width {
+        return a.width > b.width;
+    }
+    let (ra, rb) = (border_style_rank(a.style), border_style_rank(b.style));
+    if ra != rb {
+        return ra > rb;
+    }
+    if a.origin != b.origin {
+        return a.origin > b.origin;
+    }
+    a.pos < b.pos
+}
+
+/// Resolves the border of one collapsed grid edge (CSS 2.1 §17.6.2.1). A `hidden` candidate
+/// suppresses the border outright; otherwise the widest, then the strongest style, wins.
+fn resolve_collapsed_edge(cands: &[EdgeCandidate]) -> CollapsedEdge {
+    if let Some(h) = cands.iter().find(|c| c.style == BorderStyle::Hidden) {
+        return CollapsedEdge {
+            width: 0.0,
+            style: BorderStyle::Hidden,
+            color: h.color,
+            origin: h.origin,
+            pos: h.pos,
+        };
+    }
+    let mut best: Option<&EdgeCandidate> = None;
+    for c in cands {
+        best = match best {
+            Some(b) if !collapsed_candidate_beats(c, b) => Some(b),
+            _ => Some(c),
+        };
+    }
+    match best {
+        Some(b) if b.width > 0.0 && b.style.is_visible() => CollapsedEdge {
+            width: b.width,
+            style: b.style,
+            color: b.color,
+            origin: b.origin,
+            pos: b.pos,
+        },
+        _ => CollapsedEdge::default(),
+    }
+}
+
+/// Drops rows that take no space in the collapsing model: no cells, no explicit height, and no
+/// rowspan reaching into them. Such a row would add a grid line that duplicates its neighbour's,
+/// so the table would start one line lower than the same table without the row.
+fn drop_empty_collapsed_rows(ctx: &LayoutContext<'_>, parsed: &mut ParsedTable) {
+    let rows = parsed.rows.len();
+    let mut covered = vec![false; rows];
+    for (r, row) in parsed.rows.iter().enumerate() {
+        for cell in &row.cells {
+            for c in covered.iter_mut().take((r + cell.rowspan.max(1)).min(rows)).skip(r + 1) {
+                *c = true;
+            }
+        }
+    }
+    let mut idx = 0;
+    parsed.rows.retain(|row| {
+        let i = idx;
+        idx += 1;
+        if !row.cells.is_empty() || covered[i] {
+            return true;
+        }
+        let height = row
+            .node
+            .map(|n| ctx.styles.box_style(n).height.to_px_raw().unwrap_or(0.0))
+            .unwrap_or(0.0);
+        height > 0.0
+    });
+}
+
+/// Builds the collapsing-border grid for a table. Cells are placed on the slot grid so that
+/// spanned interior edges carry no border; every remaining edge is resolved against the
+/// cells, rows, columns, column groups and table that touch it.
+fn build_collapse_grid(ctx: &LayoutContext<'_>, parsed: &ParsedTable, table: &BoxStyle) -> CollapseGrid {
+    let rows = parsed.rows.len();
+    let cols = parsed.num_cols;
+
+    // owner[r][c]: (row, cell index) of the cell covering slot (r, c).
+    let mut owner: Vec<Vec<Option<(usize, usize)>>> = vec![vec![None; cols]; rows];
+    let mut cell_styles: Vec<Vec<BoxStyle>> = Vec::with_capacity(rows);
+    for (r, row) in parsed.rows.iter().enumerate() {
+        let mut styles = Vec::with_capacity(row.cells.len());
+        for (i, cell) in row.cells.iter().enumerate() {
+            styles.push(cell_box_style(ctx, cell.content).unwrap_or_default());
+            let end_row = (r + cell.rowspan.max(1)).min(rows);
+            let start_col = cell.col_start.min(cols);
+            let end_col = (cell.col_start + cell.colspan.max(1)).min(cols);
+            for orow in &mut owner[r..end_row] {
+                for slot in &mut orow[start_col..end_col] {
+                    *slot = Some((r, i));
+                }
+            }
+        }
+        cell_styles.push(styles);
+    }
+    let row_styles: Vec<BoxStyle> = parsed
+        .rows
+        .iter()
+        .map(|row| row.node.map(|n| *ctx.styles.box_style(n)).unwrap_or_default())
+        .collect();
+
+    let mut vwin = vec![vec![CollapsedEdge::default(); cols + 1]; rows];
+    for (r, vrow) in vwin.iter_mut().enumerate() {
+        for (c, slot) in vrow.iter_mut().enumerate() {
+            let left = if c > 0 { owner[r][c - 1] } else { None };
+            let right = if c < cols { owner[r][c] } else { None };
+            if left.is_some() && left == right {
+                continue;
+            }
+            let mut cands: Vec<EdgeCandidate> = Vec::with_capacity(6);
+            if let Some((lr, li)) = left {
+                let s = &cell_styles[lr][li];
+                cands.push(EdgeCandidate {
+                    style: s.border_style[BoxStyle::RIGHT],
+                    width: s.border_right_px(),
+                    color: s.border_color,
+                    origin: ORIGIN_CELL,
+                    pos: 0,
+                });
+            }
+            if let Some((rr, ri)) = right {
+                let s = &cell_styles[rr][ri];
+                cands.push(EdgeCandidate {
+                    style: s.border_style[BoxStyle::LEFT],
+                    width: s.border_left_px(),
+                    color: s.border_color,
+                    origin: ORIGIN_CELL,
+                    pos: 1,
+                });
+            }
+            let rs = &row_styles[r];
+            if right.is_some() && c == 0 {
+                cands.push(EdgeCandidate {
+                    style: rs.border_style[BoxStyle::LEFT],
+                    width: rs.border_left_px(),
+                    color: rs.border_color,
+                    origin: ORIGIN_ROW,
+                    pos: 1,
+                });
+            }
+            if left.is_some() && c == cols {
+                cands.push(EdgeCandidate {
+                    style: rs.border_style[BoxStyle::RIGHT],
+                    width: rs.border_right_px(),
+                    color: rs.border_color,
+                    origin: ORIGIN_ROW,
+                    pos: 0,
+                });
+            }
+            for g in &parsed.colgroups {
+                if g.num_cols == 0 {
+                    continue;
+                }
+                let origin = if g.is_col { ORIGIN_COLUMN } else { ORIGIN_COLGROUP };
+                if right.is_some() && g.start_col == c {
+                    cands.push(EdgeCandidate {
+                        style: g.style.border_style[BoxStyle::LEFT],
+                        width: g.style.border_left_px(),
+                        color: g.style.border_color,
+                        origin,
+                        pos: 1,
+                    });
+                }
+                if left.is_some() && g.start_col + g.num_cols == c {
+                    cands.push(EdgeCandidate {
+                        style: g.style.border_style[BoxStyle::RIGHT],
+                        width: g.style.border_right_px(),
+                        color: g.style.border_color,
+                        origin,
+                        pos: 0,
+                    });
+                }
+            }
+            if right.is_some() && c == 0 {
+                cands.push(EdgeCandidate {
+                    style: table.border_style[BoxStyle::LEFT],
+                    width: table.border_left_px(),
+                    color: table.border_color,
+                    origin: ORIGIN_TABLE,
+                    pos: 1,
+                });
+            }
+            if left.is_some() && c == cols {
+                cands.push(EdgeCandidate {
+                    style: table.border_style[BoxStyle::RIGHT],
+                    width: table.border_right_px(),
+                    color: table.border_color,
+                    origin: ORIGIN_TABLE,
+                    pos: 0,
+                });
+            }
+            *slot = resolve_collapsed_edge(&cands);
+        }
+    }
+
+    let mut hwin = vec![vec![CollapsedEdge::default(); cols]; rows + 1];
+    for (r, hrow) in hwin.iter_mut().enumerate() {
+        for (c, slot) in hrow.iter_mut().enumerate() {
+            let top = if r > 0 { owner[r - 1][c] } else { None };
+            let bottom = if r < rows { owner[r][c] } else { None };
+            if top.is_some() && top == bottom {
+                continue;
+            }
+            let mut cands: Vec<EdgeCandidate> = Vec::with_capacity(6);
+            if let Some((tr, ti)) = top {
+                let s = &cell_styles[tr][ti];
+                cands.push(EdgeCandidate {
+                    style: s.border_style[BoxStyle::BOTTOM],
+                    width: s.border_bottom_px(),
+                    color: s.border_color,
+                    origin: ORIGIN_CELL,
+                    pos: 0,
+                });
+            }
+            if let Some((br, bi)) = bottom {
+                let s = &cell_styles[br][bi];
+                cands.push(EdgeCandidate {
+                    style: s.border_style[BoxStyle::TOP],
+                    width: s.border_top_px(),
+                    color: s.border_color,
+                    origin: ORIGIN_CELL,
+                    pos: 1,
+                });
+            }
+            // A row's top/bottom border applies to the cells that start in that row.
+            if let Some((br, _)) = bottom
+                && br == r
+            {
+                let rs = &row_styles[r];
+                cands.push(EdgeCandidate {
+                    style: rs.border_style[BoxStyle::TOP],
+                    width: rs.border_top_px(),
+                    color: rs.border_color,
+                    origin: ORIGIN_ROW,
+                    pos: 1,
+                });
+            }
+            if let Some((tr, _)) = top
+                && tr + 1 == r
+            {
+                let rs = &row_styles[r - 1];
+                cands.push(EdgeCandidate {
+                    style: rs.border_style[BoxStyle::BOTTOM],
+                    width: rs.border_bottom_px(),
+                    color: rs.border_color,
+                    origin: ORIGIN_ROW,
+                    pos: 0,
+                });
+            }
+            // Column and column-group borders also reach the table's top and bottom edges.
+            if r == 0 || r == rows {
+                for g in &parsed.colgroups {
+                    if g.num_cols == 0 || c < g.start_col || c >= g.start_col + g.num_cols {
+                        continue;
+                    }
+                    let origin = if g.is_col { ORIGIN_COLUMN } else { ORIGIN_COLGROUP };
+                    if r == 0 && bottom.is_some() {
+                        cands.push(EdgeCandidate {
+                            style: g.style.border_style[BoxStyle::TOP],
+                            width: g.style.border_top_px(),
+                            color: g.style.border_color,
+                            origin,
+                            pos: 1,
+                        });
+                    }
+                    if r == rows && top.is_some() {
+                        cands.push(EdgeCandidate {
+                            style: g.style.border_style[BoxStyle::BOTTOM],
+                            width: g.style.border_bottom_px(),
+                            color: g.style.border_color,
+                            origin,
+                            pos: 0,
+                        });
+                    }
+                }
+            }
+            if r == 0 && bottom.is_some() {
+                cands.push(EdgeCandidate {
+                    style: table.border_style[BoxStyle::TOP],
+                    width: table.border_top_px(),
+                    color: table.border_color,
+                    origin: ORIGIN_TABLE,
+                    pos: 1,
+                });
+            }
+            if r == rows && top.is_some() {
+                cands.push(EdgeCandidate {
+                    style: table.border_style[BoxStyle::BOTTOM],
+                    width: table.border_bottom_px(),
+                    color: table.border_color,
+                    origin: ORIGIN_TABLE,
+                    pos: 0,
+                });
+            }
+            *slot = resolve_collapsed_edge(&cands);
+        }
+    }
+
+    let vline = (0..=cols)
+        .map(|c| vwin.iter().map(|row| row[c].width).fold(0.0f32, f32::max))
+        .collect();
+    let hline = hwin
+        .iter()
+        .map(|row| row.iter().map(|e| e.width).fold(0.0f32, f32::max))
+        .collect();
+    CollapseGrid { vwin, hwin, vline, hline }
+}
+
+/// Table edges for layout in the collapsing model: the table's border-box holds only the part of
+/// each outer grid border that lies outside the grid line; the rest lies inside the table.
+fn collapsed_table_edges(mut edges: BoxEdges, grid: &CollapseGrid, rows: usize, cols: usize) -> BoxEdges {
+    edges.border = [
+        grid_start(grid.hline(0)),
+        grid_end(grid.vline(cols)),
+        grid_end(grid.hline(rows)),
+        grid_start(grid.vline(0)),
+    ];
+    edges
+}
+
+/// Which sides of the table box the table itself paints in the collapsing model: only the
+/// sides where the table's own border won the grid edge (others are painted by the cells).
+fn collapsed_table_sides(grid: &CollapseGrid, rows: usize, cols: usize) -> [Option<CollapsedEdge>; 4] {
+    let pick = |e: CollapsedEdge| (e.origin == ORIGIN_TABLE && e.width > 0.0).then_some(e);
+    [
+        pick(grid.hedge(0, 0)),
+        pick(grid.vedge(0, cols)),
+        pick(grid.hedge(rows, 0)),
+        pick(grid.vedge(0, 0)),
+    ]
+}
+
+/// Which sides of a cell it paints in the collapsing model. A winning cell border is painted
+/// only by its owner; a table border is never painted by a cell; other winners (row, column,
+/// column group) are painted by the cell touching them.
+fn collapsed_cell_side(e: CollapsedEdge, own_pos: u8) -> Option<CollapsedEdge> {
+    if e.width <= 0.0 || !e.style.is_visible() || e.origin == ORIGIN_TABLE {
+        return None;
+    }
+    if e.origin == ORIGIN_CELL && e.pos != own_pos {
+        return None;
+    }
+    Some(e)
+}
+
+/// Pushes one `BorderRect` per painted side (each carrying only that side's width, style and
+/// colour). Returns the index of the first command and how many were pushed.
+fn push_collapsed_side_cmds(
+    ctx: &mut LayoutContext<'_>,
+    rect: [f32; 4],
+    sides: [Option<CollapsedEdge>; 4],
+    opacity: u8,
+    border_radius: [u8; 4],
+) -> (Option<usize>, usize) {
+    let start = ctx.arena.display_list.len();
+    for (s, side) in sides.iter().enumerate() {
+        let Some(e) = side else { continue };
+        let mut widths = [0.0f32; 4];
+        let mut styles = [BorderStyle::None; 4];
+        widths[s] = e.width;
+        styles[s] = e.style;
+        ctx.arena.display_list.push(DrawCmd::BorderRect {
+            rect,
+            widths,
+            styles,
+            color: apply_opacity(e.color, opacity),
+            border_radius,
+        });
+    }
+    let count = ctx.arena.display_list.len() - start;
+    ((count > 0).then_some(start), count)
 }
 
 fn shift_laid_cell(c: &mut LaidCell, cut: usize, delta: usize) {
@@ -225,12 +724,21 @@ fn finalize_table_cell(
     if let Some(idx) = lc.bg_idx
         && let DrawCmd::FillRect { rect, .. } = &mut ctx.arena.display_list[idx]
     {
-        rect[3] = cell_h;
+        if lc.bg_inset[0] + lc.bg_inset[1] > 0.0 {
+            let top = (cell_y + lc.bg_inset[0]).round();
+            let bottom = (cell_y + cell_h - lc.bg_inset[1]).round();
+            rect[1] = top;
+            rect[3] = (bottom - top).max(0.0);
+        } else {
+            rect[3] = cell_h;
+        }
     }
-    if let Some(idx) = lc.border_idx
-        && let DrawCmd::BorderRect { rect, .. } = &mut ctx.arena.display_list[idx]
-    {
-        rect[3] = cell_h;
+    if let Some(idx) = lc.border_idx {
+        for cmd in &mut ctx.arena.display_list[idx..idx + lc.border_cmds] {
+            if let DrawCmd::BorderRect { rect, .. } = cmd {
+                rect[3] = cell_h;
+            }
+        }
     }
     if let Some(idx) = lc.outline_idx
         && let DrawCmd::OutlineRect { rect, .. } = &mut ctx.arena.display_list[idx]
@@ -816,8 +1324,13 @@ pub(crate) fn measure_anonymous_table_intrinsic(
     } else {
         parent_inh.border_spacing_px()
     };
-    let parsed = collect_table_structure_from_items(ctx, items);
-    let (col_min, col_max, _) = compute_column_metrics(ctx, &parsed);
+    let mut parsed = collect_table_structure_from_items(ctx, items);
+    if parent_inh.border_collapse == BorderCollapse::Collapse {
+        drop_empty_collapsed_rows(ctx, &mut parsed);
+    }
+    let grid = (parent_inh.border_collapse == BorderCollapse::Collapse)
+        .then(|| build_collapse_grid(ctx, &parsed, &anonymous_table_box_style()));
+    let (col_min, col_max, _) = compute_column_metrics(ctx, &parsed, grid.as_ref());
     let h_sp = spacing * (parsed.num_cols as f32 + 1.0);
     IntrinsicSizes {
         min_content: (col_min.iter().sum::<f32>() + h_sp).max(0.0),
@@ -859,12 +1372,20 @@ impl FormattingContext for TableFC {
         }
         let style = ctx.styles.box_style(node);
         let inh = ctx.styles.inherited(node);
+        let mut parsed = collect_table_structure(ctx, node);
+        if inh.border_collapse == BorderCollapse::Collapse {
+            drop_empty_collapsed_rows(ctx, &mut parsed);
+        }
+        let grid = (inh.border_collapse == BorderCollapse::Collapse)
+            .then(|| build_collapse_grid(ctx, &parsed, style));
         let edges = BoxEdges::resolve(style, 0.0);
+        let edges = match &grid {
+            Some(g) => collapsed_table_edges(edges, g, parsed.rows.len(), parsed.num_cols),
+            None => edges,
+        };
+        // A table's `width` follows its box-sizing (CSS 2.1 §17.5.2.1; `<table>` is border-box).
         if let Some(px_w) = style.width.to_px_raw() {
-            let cw = match style.box_sizing {
-                BoxSizing::ContentBox => px_w,
-                BoxSizing::BorderBox => (px_w - edges.horizontal_pb()).max(0.0),
-            };
+            let cw = table_content_width(style, &edges, px_w);
             let clamped = clamp_intrinsic_sizes(cw, cw, style, &edges);
             let m = edges.horizontal_pb() + edges.margin_left + edges.margin_right;
             return IntrinsicSizes {
@@ -878,8 +1399,7 @@ impl FormattingContext for TableFC {
         } else {
             inh.border_spacing_px()
         };
-        let parsed = collect_table_structure(ctx, node);
-        let (col_min, col_max, _) = compute_column_metrics(ctx, &parsed);
+        let (col_min, col_max, _) = compute_column_metrics(ctx, &parsed, grid.as_ref());
         let h_sp = spacing * (parsed.num_cols as f32 + 1.0);
         let clamped = clamp_intrinsic_sizes(
             col_min.iter().sum::<f32>() + h_sp,
@@ -902,10 +1422,13 @@ fn layout_parsed_table(
     style: BoxStyle,
     inh: css::InheritedStyle,
     edges: BoxEdges,
-    parsed: ParsedTable,
+    mut parsed: ParsedTable,
     forced_w: Option<f32>,
     constraints: LayoutConstraints,
 ) -> LayoutOutput {
+    if inh.border_collapse == BorderCollapse::Collapse {
+        drop_empty_collapsed_rows(ctx, &mut parsed);
+    }
     let spacing = if inh.border_collapse == BorderCollapse::Collapse {
         0.0
     } else {
@@ -919,11 +1442,19 @@ fn layout_parsed_table(
             };
         }
 
+        // Collapsing model: the grid lines carry the resolved borders (CSS 2.1 §17.6.2).
+        let grid = (inh.border_collapse == BorderCollapse::Collapse)
+            .then(|| build_collapse_grid(ctx, &parsed, &style));
+        let edges = match &grid {
+            Some(g) => collapsed_table_edges(edges, g, parsed.rows.len(), parsed.num_cols),
+            None => edges,
+        };
+
         // Table establishes an independent BFC: isolate floats.
         let saved_floats = std::mem::take(&mut ctx.active_floats);
 
         // 1. Measure intrinsic column widths.
-        let (col_min, col_max, col_pct) = compute_column_metrics(ctx, &parsed);
+        let (col_min, col_max, col_pct) = compute_column_metrics(ctx, &parsed, grid.as_ref());
         let total_h_spacing = spacing * (parsed.num_cols as f32 + 1.0);
         let sum_min: f32 = col_min.iter().sum();
         let mut sum_max: f32 = col_max.iter().sum();
@@ -941,10 +1472,14 @@ fn layout_parsed_table(
         // 2. Resolve table outer width and horizontal position (including `margin: 0 auto`).
         let avail_for_table =
             (constraints.available_width - edges.margin_left - edges.margin_right).max(0.0);
+        // A table's `width` is its border-box width, so borders and padding come out of it.
         let explicit_content_w = if let Some(fw) = forced_w {
             Some((fw - edges.horizontal_pb()).max(0.0))
         } else {
-            resolve_content_width(&style, &edges, constraints.available_width)
+            style.width.resolve(constraints.available_width).map(|raw| {
+                let content = table_content_width(&style, &edges, raw);
+                clamp_width(content, &style, &edges, constraints.available_width)
+            })
         };
         let max_c = style
             .max_width
@@ -964,7 +1499,7 @@ fn layout_parsed_table(
         let fixed_layout = style.is_table_layout_fixed() && explicit_content_w.is_some();
         let fixed_specs = fixed_layout.then(|| {
             let cw = explicit_content_w.unwrap_or(0.0);
-            fixed_layout_column_widths(ctx, &parsed, (cw - total_h_spacing).max(0.0))
+            fixed_layout_column_widths(ctx, &parsed, (cw - total_h_spacing).max(0.0), grid.as_ref())
         });
         let (inner_target_w, col_target_w, scale_cols) = if let Some((_, used)) = &fixed_specs {
             let cw = explicit_content_w.unwrap_or(0.0);
@@ -1089,27 +1624,35 @@ fn layout_parsed_table(
             None
         };
 
-        let border_idx = if inh.visibility == Visibility::Visible
-            && style.opacity > 0
-            && style.has_visible_border()
-            && !style.border_color.is_transparent()
-        {
-            let idx = ctx.arena.display_list.len();
-            ctx.arena.display_list.push(DrawCmd::BorderRect {
-                rect: [border_x, table_top_y, border_w, 0.0],
-                widths: [
-                    style.border_top_px(),
-                    style.border_right_px(),
-                    style.border_bottom_px(),
-                    style.border_left_px(),
-                ],
-                styles: style.border_style,
-                color: apply_opacity(style.border_color, style.opacity),
-                border_radius: style.border_radius,
-            });
-            Some(idx)
+        let (border_idx, border_cmds) = if inh.visibility == Visibility::Visible && style.opacity > 0 {
+            match &grid {
+                Some(g) => push_collapsed_side_cmds(
+                    ctx,
+                    [border_x, table_top_y, border_w, 0.0],
+                    collapsed_table_sides(g, parsed.rows.len(), parsed.num_cols),
+                    style.opacity,
+                    style.border_radius,
+                ),
+                None if style.has_visible_border() && !style.border_color.is_transparent() => {
+                    let idx = ctx.arena.display_list.len();
+                    ctx.arena.display_list.push(DrawCmd::BorderRect {
+                        rect: [border_x, table_top_y, border_w, 0.0],
+                        widths: [
+                            style.border_top_px(),
+                            style.border_right_px(),
+                            style.border_bottom_px(),
+                            style.border_left_px(),
+                        ],
+                        styles: style.border_style,
+                        color: apply_opacity(style.border_color, style.opacity),
+                        border_radius: style.border_radius,
+                    });
+                    (Some(idx), 1)
+                }
+                None => (None, 0),
+            }
         } else {
-            None
+            (None, 0)
         };
 
         let child_rect_start = ctx.arena.rects.len();
@@ -1211,10 +1754,12 @@ fn layout_parsed_table(
             };
 
             let mut row_h = row_style.height.to_px_raw().unwrap_or(0.0);
+            // Top edge of this row's cell boxes: the grid line, less its start part.
+            let row_top = row_y - grid.as_ref().map_or(0.0, |g| grid_start(g.hline(row_idx)));
             let mut laid_cells: std::collections::VecDeque<(LaidCell, usize)> =
                 std::collections::VecDeque::with_capacity(row.cells.len());
 
-            for (cell_idx, cell) in row.cells.iter().enumerate() {
+            for cell in row.cells.iter() {
                 let (c_style, c_inh, is_explicit_cell, node_opt, pseudo_opt) = match cell.content {
                     TableCellContent::Node(n) => (
                         *ctx.styles.box_style(n),
@@ -1248,31 +1793,74 @@ fn layout_parsed_table(
                     .unwrap_or((0, 0));
                 let cell_order = ctx.alloc_stack_order();
                 let cell_cmd_start = ctx.arena.display_list.len();
-                let c_edges = BoxEdges::resolve(&c_style, inner_target_w);
 
                 let c_end = (cell.col_start + cell.colspan).min(parsed.num_cols);
-                let cell_x = col_x[cell.col_start];
-                let cell_w: f32 = col_widths[cell.col_start..c_end].iter().sum::<f32>()
-                    + spacing * ((c_end - cell.col_start).saturating_sub(1) as f32);
-
                 let end_row = (row_idx + cell.rowspan.saturating_sub(1))
                     .min(parsed.rows.len().saturating_sub(1));
+
+                // Collapsing model: the cell's sides are the winning grid borders, ordered
+                // [top, right, bottom, left]. Its box extends over each outer grid border.
+                let grid_sides: Option<[CollapsedEdge; 4]> = grid.as_ref().map(|g| {
+                    [
+                        g.hedge(row_idx, cell.col_start),
+                        g.vedge(row_idx, c_end),
+                        g.hedge(end_row + 1, cell.col_start),
+                        g.vedge(row_idx, cell.col_start),
+                    ]
+                });
+                let mut c_edges = BoxEdges::resolve(&c_style, inner_target_w);
+                if let Some(sides) = &grid_sides {
+                    c_edges.border = sides.map(|e| e.width);
+                }
+                let (half_l, half_r) = grid.as_ref().map_or((0.0, 0.0), |g| {
+                    (grid_start(g.vline(cell.col_start)), grid_end(g.vline(c_end)))
+                });
+                let cell_x = col_x[cell.col_start] - half_l;
+                let cell_w: f32 = col_widths[cell.col_start..c_end].iter().sum::<f32>()
+                    + spacing * ((c_end - cell.col_start).saturating_sub(1) as f32)
+                    + half_l
+                    + half_r;
 
                 let box_slot = ctx.arena.rects.len();
                 if let Some(cell_node) = node_opt
                     && is_explicit_cell
                 {
-                    ctx.arena.rects.push([cell_x, row_y, cell_w, 0.0]);
+                    ctx.arena.rects.push([cell_x, row_top, cell_w, 0.0]);
                     ctx.arena.node_ids.push(cell_node);
                 }
 
+                // Collapsing model: the background stops at the cell's winning borders, so it never
+                // covers a visible border drawn by this or a neighbouring cell. Interior transparent
+                // winners do not inset it (the background shows under them and neighbours meet at
+                // the grid line); the table's outer edges always inset by their winner.
+                // Edges snap to whole pixels, as the borders they stop at do.
+                let (bg_x, bg_y, bg_w, bg_inset) = match &grid_sides {
+                    Some(sides) => {
+                        let rows_n = parsed.rows.len();
+                        let inset = |e: &CollapsedEdge, outer: bool| {
+                            if outer || (e.width > 0.0 && e.style.is_visible() && !e.color.is_transparent()) {
+                                e.width
+                            } else {
+                                0.0
+                            }
+                        };
+                        let bt = inset(&sides[0], row_idx == 0);
+                        let br = inset(&sides[1], c_end == parsed.num_cols);
+                        let bb = inset(&sides[2], end_row + 1 == rows_n);
+                        let bl = inset(&sides[3], cell.col_start == 0);
+                        let x0 = (cell_x + bl).round();
+                        let x1 = (cell_x + cell_w - br).round();
+                        (x0, row_top + bt, (x1 - x0).max(0.0), [bt, bb])
+                    }
+                    None => (cell_x, row_top, cell_w, [0.0, 0.0]),
+                };
                 let c_bg_idx = if is_explicit_cell
                     && c_inh.visibility == Visibility::Visible
                     && !c_style.background_color.is_transparent()
                 {
                     let idx = ctx.arena.display_list.len();
                     ctx.arena.display_list.push(DrawCmd::FillRect {
-                        rect: [cell_x, row_y, cell_w, 0.0],
+                        rect: [bg_x, bg_y, bg_w, 0.0],
                         color: apply_opacity(c_style.background_color, c_style.opacity),
                         border_radius: c_style.border_radius,
                     });
@@ -1281,128 +1869,44 @@ fn layout_parsed_table(
                     None
                 };
 
-                let has_cg_border = inh.border_collapse == BorderCollapse::Collapse
-                    && parsed.colgroups.iter().any(|cg| {
-                        cell.col_start >= cg.start_col
-                            && cell.col_start < cg.start_col + cg.num_cols
-                            && cg.style.has_visible_border()
-                    });
-                let c_border_idx = if is_explicit_cell
+                // Border commands. Collapsed sides are painted by their winner: a cell paints a
+                // winning cell border only when it owns it (`pos` 1 for top/left, 0 for right/bottom).
+                let (c_border_idx, c_border_cmds) = if is_explicit_cell
                     && c_inh.visibility == Visibility::Visible
-                    && (c_style.has_visible_border() || has_cg_border)
                 {
-                    let mut c_widths = [
-                        c_style.border_top_px(),
-                        c_style.border_right_px(),
-                        c_style.border_bottom_px(),
-                        c_style.border_left_px(),
-                    ];
-                    let mut c_styles = c_style.border_style;
-                    let mut c_color = apply_opacity(c_style.border_color, c_style.opacity);
-                    if inh.border_collapse == BorderCollapse::Collapse {
-                        let c_start = cell.col_start;
-                        let c_end = cell.col_start + cell.colspan;
-                        for (cgi, cg) in parsed.colgroups.iter().enumerate() {
-                            if c_start >= cg.start_col && c_start < cg.start_col + cg.num_cols {
-                                if !cg.style.border_color.is_transparent() {
-                                    c_color = apply_opacity(cg.style.border_color, cg.style.opacity);
-                                }
-                                if row_idx == 0 && cg.style.border_top_px() > c_widths[BoxStyle::TOP] {
-                                    c_widths[BoxStyle::TOP] = cg.style.border_top_px();
-                                    c_styles[BoxStyle::TOP] = cg.style.border_style[BoxStyle::TOP];
-                                }
-                                if end_row + 1 == parsed.rows.len()
-                                    && cg.style.border_bottom_px() > c_widths[BoxStyle::BOTTOM]
-                                {
-                                    c_widths[BoxStyle::BOTTOM] = cg.style.border_bottom_px();
-                                    c_styles[BoxStyle::BOTTOM] = cg.style.border_style[BoxStyle::BOTTOM];
-                                }
-                                if c_start == cg.start_col {
-                                    let mut lw = cg.style.border_left_px();
-                                    let mut ls = cg.style.border_style[BoxStyle::LEFT];
-                                    if cgi > 0 {
-                                        let prev_cg = &parsed.colgroups[cgi - 1];
-                                        if prev_cg.style.border_right_px() > lw {
-                                            lw = prev_cg.style.border_right_px();
-                                            ls = prev_cg.style.border_style[BoxStyle::RIGHT];
-                                            if !prev_cg.style.border_color.is_transparent() {
-                                                c_color = apply_opacity(prev_cg.style.border_color, prev_cg.style.opacity);
-                                            }
-                                        }
-                                    }
-                                    if lw > c_widths[BoxStyle::LEFT] {
-                                        c_widths[BoxStyle::LEFT] = lw;
-                                        c_styles[BoxStyle::LEFT] = ls;
-                                    }
-                                }
-                                if c_end == cg.start_col + cg.num_cols {
-                                    let rw = cg.style.border_right_px();
-                                    let rs = cg.style.border_style[BoxStyle::RIGHT];
-                                    let next_is_wider = cgi + 1 < parsed.colgroups.len()
-                                        && parsed.colgroups[cgi + 1].style.border_left_px() >= rw;
-                                    if !next_is_wider && rw > c_widths[BoxStyle::RIGHT] {
-                                        c_widths[BoxStyle::RIGHT] = rw;
-                                        c_styles[BoxStyle::RIGHT] = rs;
-                                    }
-                                }
-                            }
+                    match &grid_sides {
+                        Some(sides) => {
+                            let own = [1u8, 0, 0, 1];
+                            let painted: [Option<CollapsedEdge>; 4] =
+                                std::array::from_fn(|s| collapsed_cell_side(sides[s], own[s]));
+                            push_collapsed_side_cmds(
+                                ctx,
+                                [cell_x, row_top, cell_w, 0.0],
+                                painted,
+                                c_style.opacity,
+                                c_style.border_radius,
+                            )
                         }
-                        if cell_idx > 0
-                            && let Some(prev_bs) =
-                                cell_box_style(ctx, row.cells[cell_idx - 1].content)
-                            && prev_bs.border_style[BoxStyle::RIGHT] == css::BorderStyle::Hidden
-                        {
-                            c_styles[BoxStyle::LEFT] = css::BorderStyle::None;
-                            c_widths[BoxStyle::LEFT] = 0.0;
+                        None if c_style.has_visible_border() => {
+                            let idx = ctx.arena.display_list.len();
+                            ctx.arena.display_list.push(DrawCmd::BorderRect {
+                                rect: [cell_x, row_top, cell_w, 0.0],
+                                widths: [
+                                    c_style.border_top_px(),
+                                    c_style.border_right_px(),
+                                    c_style.border_bottom_px(),
+                                    c_style.border_left_px(),
+                                ],
+                                styles: c_style.border_style,
+                                color: apply_opacity(c_style.border_color, c_style.opacity),
+                                border_radius: c_style.border_radius,
+                            });
+                            (Some(idx), 1)
                         }
-                        if cell_idx + 1 < row.cells.len()
-                            && let Some(next_bs) =
-                                cell_box_style(ctx, row.cells[cell_idx + 1].content)
-                            && next_bs.border_style[BoxStyle::LEFT] == css::BorderStyle::Hidden
-                        {
-                            c_styles[BoxStyle::RIGHT] = css::BorderStyle::None;
-                            c_widths[BoxStyle::RIGHT] = 0.0;
-                        }
-                        if row_idx > 0
-                            && let Some(above) = parsed.rows[row_idx - 1]
-                                .cells
-                                .iter()
-                                .find(|c| c.col_start == cell.col_start)
-                            && let Some(above_bs) = cell_box_style(ctx, above.content)
-                            && above_bs.border_style[BoxStyle::BOTTOM] == css::BorderStyle::Hidden
-                        {
-                            c_styles[BoxStyle::TOP] = css::BorderStyle::None;
-                            c_widths[BoxStyle::TOP] = 0.0;
-                        }
-                        if end_row + 1 < parsed.rows.len()
-                            && let Some(below) = parsed.rows[end_row + 1]
-                                .cells
-                                .iter()
-                                .find(|c| c.col_start == cell.col_start)
-                            && let Some(below_bs) = cell_box_style(ctx, below.content)
-                            && below_bs.border_style[BoxStyle::TOP] == css::BorderStyle::Hidden
-                        {
-                            c_styles[BoxStyle::BOTTOM] = css::BorderStyle::None;
-                            c_widths[BoxStyle::BOTTOM] = 0.0;
-                        }
-                        for side in 0..4 {
-                            if c_styles[side] == css::BorderStyle::Hidden {
-                                c_styles[side] = css::BorderStyle::None;
-                                c_widths[side] = 0.0;
-                            }
-                        }
+                        None => (None, 0),
                     }
-                    let idx = ctx.arena.display_list.len();
-                    ctx.arena.display_list.push(DrawCmd::BorderRect {
-                        rect: [cell_x, row_y, cell_w, 0.0],
-                        widths: c_widths,
-                        styles: c_styles,
-                        color: c_color,
-                        border_radius: c_style.border_radius,
-                    });
-                    Some(idx)
                 } else {
-                    None
+                    (None, 0)
                 };
 
                 let c_outline_idx = if let Some(cell_node) = node_opt
@@ -1416,7 +1920,7 @@ fn layout_parsed_table(
                         if color.a > 0 {
                             let idx = ctx.arena.display_list.len();
                             ctx.arena.display_list.push(DrawCmd::OutlineRect {
-                                rect: [cell_x, row_y, cell_w, 0.0],
+                                rect: [cell_x, row_top, cell_w, 0.0],
                                 width: outline.width,
                                 style: outline.style,
                                 color,
@@ -1449,7 +1953,7 @@ fn layout_parsed_table(
                         let order = ctx.alloc_stack_order();
                         table_paint_slices.push((
                             idx,
-                            idx + 1,
+                            idx + c_border_cmds,
                             cell_sc_key.0,
                             cell_sc_key.1,
                             order,
@@ -1475,7 +1979,7 @@ fn layout_parsed_table(
                         cell_node,
                         &c_style,
                         &c_edges,
-                        [cell_x, row_y, cell_w, 0.0],
+                        [cell_x, row_top, cell_w, 0.0],
                         definite_cell_h,
                         content_box_start,
                     )
@@ -1488,7 +1992,7 @@ fn layout_parsed_table(
                 let natural_h = if let Some(cell_node) = node_opt {
                     if is_explicit_cell {
                         let inner_w = (cell_w - c_edges.horizontal_pb()).max(0.0);
-                        let cell_content_y = row_y + c_edges.top_inset();
+                        let cell_content_y = row_top + c_edges.top_inset();
                         let cell_children: Vec<NodeId> = ctx.dom.children(cell_node).collect();
                         let saved_cell_floats = std::mem::take(&mut ctx.active_floats);
                         let saved_cell_fcb = ctx.fixed_cb;
@@ -1504,7 +2008,7 @@ fn layout_parsed_table(
                                     .unwrap_or(prev_cb[3]);
                                 ctx.fixed_cb = Some([
                                     cell_x + c_edges.border[BoxStyle::LEFT],
-                                    row_y + c_edges.border[BoxStyle::TOP],
+                                    row_top + c_edges.border[BoxStyle::TOP],
                                     (cell_w
                                         - c_edges.border[BoxStyle::LEFT]
                                         - c_edges.border[BoxStyle::RIGHT])
@@ -1556,7 +2060,7 @@ fn layout_parsed_table(
                             cell_node,
                             LayoutConstraints {
                                 x: float_x,
-                                y: row_y,
+                                y: row_top,
                                 available_width: float_w.map_or(cell_w, |w| {
                                     let e = BoxEdges::resolve(ctx.styles.box_style(cell_node), cell_w);
                                     w + e.margin_left + e.margin_right
@@ -1579,7 +2083,7 @@ fn layout_parsed_table(
                         &pseudo,
                         LayoutConstraints {
                             x: cell_x,
-                            y: row_y,
+                            y: row_top,
                             available_width: cell_w,
                             available_height: None,
                         },
@@ -1610,11 +2114,21 @@ fn layout_parsed_table(
                     }
                 }
 
+                // Row pitch: the separate model uses the full box; the collapsing model drops
+                // the cell's own borders and adds the grid-border parts it sits on.
+                let pitch_req = match &grid {
+                    Some(g) => {
+                        natural_h - c_edges.border[BoxStyle::TOP] - c_edges.border[BoxStyle::BOTTOM]
+                            + grid_end(g.hline(row_idx))
+                            + grid_start(g.hline(end_row + 1))
+                    }
+                    None => natural_h,
+                };
                 let eff_span = end_row - row_idx + 1;
                 if eff_span <= 1 {
-                    row_h = row_h.max(natural_h);
+                    row_h = row_h.max(pitch_req);
                 } else {
-                    row_h = row_h.max(natural_h / eff_span as f32);
+                    row_h = row_h.max(pitch_req / eff_span as f32);
                 }
 
                 laid_cells.push_back((
@@ -1623,7 +2137,9 @@ fn layout_parsed_table(
                         is_explicit_cell,
                         box_slot,
                         bg_idx: c_bg_idx,
+                        bg_inset,
                         border_idx: c_border_idx,
+                        border_cmds: c_border_cmds,
                         outline_idx: c_outline_idx,
                         cell_cmd_start,
                         content_cmd_start,
@@ -1633,6 +2149,7 @@ fn layout_parsed_table(
                         cell_x,
                         cell_w,
                         natural_h,
+                        pitch_req,
                         baseline_dy: 0.0,
                         valign: c_style.vertical_align,
                         establishes_cb: is_explicit_cell
@@ -1660,7 +2177,7 @@ fn layout_parsed_table(
                     let b = ctx.arena.display_list[lc.content_cmd_start..lc.content_cmd_end]
                         .iter()
                         .find_map(|cmd| match cmd {
-                            DrawCmd::DrawText { baseline, .. } => Some((*baseline - row_y).max(0.0)),
+                            DrawCmd::DrawText { baseline, .. } => Some((*baseline - row_top).max(0.0)),
                             _ => None,
                         })
                         .unwrap_or(lc.natural_h);
@@ -1673,14 +2190,15 @@ fn layout_parsed_table(
                     let bdy = (row_baseline - b).max(0.0);
                     lc.baseline_dy = bdy;
                     if *end_r == row_idx {
-                        row_h = row_h.max(bdy + lc.natural_h);
+                        row_h = row_h.max(bdy + lc.pitch_req);
                     }
                 }
             }
 
             // Expand the final spanned row `row_idx` to absorb any `rowspan > 1` deficit.
+            let bottom_half = grid.as_ref().map_or(0.0, |g| grid_end(g.hline(row_idx + 1)));
             for p in pending_rowspans.iter().filter(|p| p.end_row == row_idx) {
-                let span_h_so_far = (row_y + row_h) - p.start_y;
+                let span_h_so_far = (row_y + row_h + bottom_half) - p.start_y;
                 if p.lc.natural_h > span_h_so_far {
                     row_h += p.lc.natural_h - span_h_so_far;
                 }
@@ -1702,14 +2220,15 @@ fn layout_parsed_table(
                     pending_rowspans.push(PendingRowspanCell {
                         lc,
                         end_row,
-                        start_y: row_y,
+                        start_y: row_top,
                     });
                 } else {
+                    let cell_h = (row_y + row_h + bottom_half) - row_top;
                     finalize_table_cell(
                         ctx,
                         lc,
-                        row_y,
-                        row_h,
+                        row_top,
+                        cell_h,
                         prev_cb,
                         active_fixed_cb,
                         est_table_cb,
@@ -1728,7 +2247,7 @@ fn layout_parsed_table(
             while idx < pending_rowspans.len() {
                 if pending_rowspans[idx].end_row == row_idx {
                     let p = pending_rowspans.swap_remove(idx);
-                    let total_spanned_h = (row_y + row_h) - p.start_y;
+                    let total_spanned_h = (row_y + row_h + bottom_half) - p.start_y;
                     finalize_table_cell(
                         ctx,
                         p.lc,
@@ -1808,10 +2327,12 @@ fn layout_parsed_table(
         {
             rect[3] = table_border_h;
         }
-        if let Some(idx) = border_idx
-            && let DrawCmd::BorderRect { rect, .. } = &mut ctx.arena.display_list[idx]
-        {
-            rect[3] = table_border_h;
+        if let Some(idx) = border_idx {
+            for cmd in &mut ctx.arena.display_list[idx..idx + border_cmds] {
+                if let DrawCmd::BorderRect { rect, .. } = cmd {
+                    rect[3] = table_border_h;
+                }
+            }
         }
 
         let mut bottom_captions_h = 0.0f32;
@@ -2208,6 +2729,7 @@ fn collect_table_structure_from_items(
                         start_col: col_cursor,
                         num_cols: cols_in_group,
                         style: *c_style,
+                        is_col: false,
                     });
                     col_cursor += cols_in_group;
                 }
@@ -2223,6 +2745,7 @@ fn collect_table_structure_from_items(
                         start_col: col_cursor,
                         num_cols: span,
                         style: *c_style,
+                        is_col: true,
                     });
                     col_cursor += span;
                 }
@@ -2469,9 +2992,31 @@ fn measure_cell_intrinsic(
     }
 }
 
+/// Converts a cell's own intrinsic widths (which include its own border and padding) into the
+/// column-pitch contribution in the collapsing model: padding and content, plus half of the
+/// grid borders on the cell's outer edges (CSS 2.1 §17.6.2.2).
+fn collapsed_intrinsic(
+    ctx: &LayoutContext<'_>,
+    content: TableCellContent,
+    intr: IntrinsicSizes,
+    grid: Option<&CollapseGrid>,
+    start: usize,
+    end: usize,
+) -> IntrinsicSizes {
+    let Some(g) = grid else { return intr };
+    let s = cell_box_style(ctx, content).unwrap_or_default();
+    let own = s.border_left_px() + s.border_right_px();
+    let halves = grid_end(g.vline(start)) + grid_start(g.vline(end));
+    IntrinsicSizes {
+        min_content: (intr.min_content - own + halves).max(0.0),
+        max_content: (intr.max_content - own + halves).max(0.0),
+    }
+}
+
 fn compute_column_metrics(
     ctx: &LayoutContext<'_>,
     parsed: &ParsedTable,
+    grid: Option<&CollapseGrid>,
 ) -> (Vec<f32>, Vec<f32>, Vec<Option<f32>>) {
     let n = parsed.num_cols;
     let mut col_min = vec![0.0f32; n];
@@ -2486,6 +3031,7 @@ fn compute_column_metrics(
             }
             let c = cell.col_start;
             let (pct_opt, intr) = measure_cell_intrinsic(ctx, cell.content);
+            let intr = collapsed_intrinsic(ctx, cell.content, intr, grid, c, c + 1);
             if let Some(pct) = pct_opt {
                 col_pct[c] = Some(col_pct[c].unwrap_or(0.0).max(pct.clamp(0.0, 100.0)));
             }
@@ -2507,6 +3053,7 @@ fn compute_column_metrics(
                 continue;
             }
             let (_, intr) = measure_cell_intrinsic(ctx, cell.content);
+            let intr = collapsed_intrinsic(ctx, cell.content, intr, grid, start, end);
             let cur_min: f32 = col_min[start..end].iter().sum();
             if intr.min_content > cur_min {
                 let extra = (intr.min_content - cur_min) / span as f32;
@@ -2540,6 +3087,7 @@ fn fixed_layout_column_widths(
     ctx: &LayoutContext<'_>,
     parsed: &ParsedTable,
     table_w: f32,
+    grid: Option<&CollapseGrid>,
 ) -> (Vec<Option<f32>>, f32) {
     let n = parsed.num_cols;
     let mut spec: Vec<Option<f32>> = vec![None; n];
@@ -2558,13 +3106,26 @@ fn fixed_layout_column_widths(
             let TableCellContent::Node(node) = cell.content else { continue };
             let cs = ctx.styles.box_style(node);
             let Some(w) = resolve(cs.width) else { continue };
-            let pb = BoxEdges::resolve(cs, table_w).horizontal_pb();
-            let total = match cs.box_sizing {
-                BoxSizing::ContentBox => w + pb,
-                BoxSizing::BorderBox => w.max(pb),
-            };
             let span = cell.colspan.max(1);
-            for c in cell.col_start..(cell.col_start + span).min(n) {
+            let start = cell.col_start.min(n);
+            let end = (cell.col_start + span).min(n);
+            // Column pitch of the cell's span: the separate model counts the full border box,
+            // the collapsing model counts padding and content plus the outer grid-border parts.
+            let total = match (grid, cs.box_sizing) {
+                (None, BoxSizing::ContentBox) => w + BoxEdges::resolve(cs, table_w).horizontal_pb(),
+                (None, BoxSizing::BorderBox) => {
+                    w.max(BoxEdges::resolve(cs, table_w).horizontal_pb())
+                }
+                (Some(g), BoxSizing::ContentBox) => {
+                    let pad = BoxEdges::resolve(cs, table_w);
+                    let pad_lr = pad.padding[BoxStyle::LEFT] + pad.padding[BoxStyle::RIGHT];
+                    w + pad_lr + grid_end(g.vline(start)) + grid_start(g.vline(end))
+                }
+                (Some(g), BoxSizing::BorderBox) => {
+                    (w - grid_start(g.vline(start)) - grid_end(g.vline(end))).max(0.0)
+                }
+            };
+            for c in start..end {
                 if spec[c].is_none() {
                     spec[c] = Some(total / span as f32);
                 }

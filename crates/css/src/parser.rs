@@ -111,11 +111,13 @@ pub enum PseudoClass {
     Unsupported,
 }
 
-/// Supported CSS pseudo-elements (`::before` / `::after`, including legacy `:before` / `:after`).
+/// Supported CSS pseudo-elements (`::before` / `::after`, including legacy `:before` / `:after`,
+/// and `::first-letter` / `:first-letter`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PseudoElement {
     Before,
     After,
+    FirstLetter,
 }
 
 /// A single compound selector (e.g. `a.btn.primary#main[href]:first-child`).
@@ -1405,6 +1407,10 @@ fn parse_compound_selector(input: &str, i: &mut usize) -> Option<CompoundSelecto
                         sel.pseudo_element = Some(PseudoElement::After);
                         consumed_any = true;
                         continue;
+                    } else if paren_arg.is_none() && name == "first-letter" {
+                        sel.pseudo_element = Some(PseudoElement::FirstLetter);
+                        consumed_any = true;
+                        continue;
                     }
                     sel.pseudos.push(PseudoClass::Unsupported);
                     consumed_any = true;
@@ -1417,6 +1423,11 @@ fn parse_compound_selector(input: &str, i: &mut usize) -> Option<CompoundSelecto
                 }
                 if paren_arg.is_none() && name == "after" {
                     sel.pseudo_element = Some(PseudoElement::After);
+                    consumed_any = true;
+                    continue;
+                }
+                if paren_arg.is_none() && name == "first-letter" {
+                    sel.pseudo_element = Some(PseudoElement::FirstLetter);
                     consumed_any = true;
                     continue;
                 }
@@ -1509,7 +1520,7 @@ fn parse_compound_selector(input: &str, i: &mut usize) -> Option<CompoundSelecto
                         "placeholder-shown" => PseudoClass::PlaceholderShown,
                         "read-only" => PseudoClass::ReadOnly,
                         "read-write" => PseudoClass::ReadWrite,
-                        // Legacy single-colon pseudo-elements (`:before`, `:after`, `:first-line`, `:first-letter`)
+                        // Legacy single-colon pseudo-elements (`:before`, `:after`, `:first-line`)
                         _ => PseudoClass::Unsupported,
                     }
                 };

@@ -19,7 +19,8 @@ use crate::properties::{
 };
 use crate::style::{
     AlignContent, AlignSelf, BackgroundImage, BackgroundOrigin, BackgroundPosition, BackgroundSize,
-    BackgroundStyle, BorderStyle, BoxAlignmentStyle, BoxStyle, Color, CompactLength, FlexStyle,
+    BackgroundStyle, BorderStyle, BoxAlignmentStyle, BoxStyle, Color, CompactLength, FirstLetterDecls,
+    FlexStyle,
     GradientStop, GridStyle, GridTrack, InheritedStyle, InsetStyle, JustifyItems, LinearGradient,
     OutlineStyleData, OverflowWrap, PseudoElementStyle, RadialGradient, StyleStats, StyleTable,
     TextOverflow, TextWrapStyle, Transform2D, Viewport, WordBreak,
@@ -654,6 +655,7 @@ struct CascadeScratch {
     matched_rules: Vec<u32>,
     matched_before: Vec<u32>,
     matched_after: Vec<u32>,
+    matched_first_letter: Vec<u32>,
     inline_expanded: Vec<PropertyValue>,
     var_scratch: CustomPropScratch,
     pending_math: Vec<PendingMathDecl>,
@@ -668,6 +670,7 @@ impl CascadeScratch {
             matched_rules: Vec::with_capacity(32),
             matched_before: Vec::with_capacity(8),
             matched_after: Vec::with_capacity(8),
+            matched_first_letter: Vec::with_capacity(4),
             inline_expanded: Vec::with_capacity(16),
             var_scratch: CustomPropScratch::new(),
             pending_math: Vec::with_capacity(8),
@@ -745,6 +748,8 @@ pub fn compute_styles_compiled(
     let mut backgrounds: HashMap<NodeId, BackgroundStyle> = HashMap::new();
     let mut before_styles: HashMap<NodeId, PseudoElementStyle> = HashMap::new();
     let mut after_styles: HashMap<NodeId, PseudoElementStyle> = HashMap::new();
+    let mut first_letter_styles: HashMap<NodeId, PseudoElementStyle> = HashMap::new();
+    let mut first_letter_decls: HashMap<NodeId, FirstLetterDecls> = HashMap::new();
     let mut box_alignments: HashMap<NodeId, BoxAlignmentStyle> = HashMap::new();
     let mut text_wraps: HashMap<NodeId, TextWrapStyle> = HashMap::new();
     let mut outlines: HashMap<NodeId, OutlineStyleData> = HashMap::new();
@@ -828,6 +833,7 @@ pub fn compute_styles_compiled(
                 // Partition matched rules into element rules vs `::before` / `::after` pseudo rules.
                 scratch.matched_before.clear();
                 scratch.matched_after.clear();
+                scratch.matched_first_letter.clear();
                 let mut write_idx = 0usize;
                 for read_idx in 0..scratch.matched_rules.len() {
                     let ridx = scratch.matched_rules[read_idx];
@@ -838,6 +844,7 @@ pub fn compute_styles_compiled(
                         }
                         Some(PseudoElement::Before) => scratch.matched_before.push(ridx),
                         Some(PseudoElement::After) => scratch.matched_after.push(ridx),
+                        Some(PseudoElement::FirstLetter) => scratch.matched_first_letter.push(ridx),
                     }
                 }
                 scratch.matched_rules.truncate(write_idx);
@@ -1098,6 +1105,34 @@ pub fn compute_styles_compiled(
                 {
                     after_styles.insert(node, ps);
                 }
+                if !scratch.matched_first_letter.is_empty()
+                    && let Some(ps) = resolve_pseudo_element(
+                        dom,
+                        compiled,
+                        &custom_props,
+                        node,
+                        resolved.inherited,
+                        root_font_size,
+                        viewport,
+                        &mut scratch,
+                        PseudoElement::FirstLetter,
+                    )
+                {
+                    first_letter_decls.insert(
+                        node,
+                        FirstLetterDecls {
+                            values: scratch
+                                .slots
+                                .iter()
+                                .flatten()
+                                .map(|w| w.value.clone())
+                                .collect(),
+                            root_font_size,
+                            viewport,
+                        },
+                    );
+                    first_letter_styles.insert(node, ps);
+                }
             }
         }
     }
@@ -1111,12 +1146,45 @@ pub fn compute_styles_compiled(
     table.backgrounds = backgrounds;
     table.before_styles = before_styles;
     table.after_styles = after_styles;
+    table.first_letter_styles = first_letter_styles;
+    table.first_letter_decls = first_letter_decls;
     table.box_alignments = box_alignments;
     table.text_wraps = text_wraps;
     table.outlines = outlines;
     table.cursors = cursors;
     table.color_schemes = color_schemes;
     table
+}
+
+/// Resolves the `::first-letter` declarations of a block over `parent`, the inherited style of the
+/// element containing the letter. Relative units resolve against that element.
+pub(crate) fn resolve_first_letter_inherited(
+    decls: &FirstLetterDecls,
+    parent: InheritedStyle,
+) -> InheritedStyle {
+    let mut slots: [Option<WinningProp>; NUM_PROPERTIES] = std::array::from_fn(|_| None);
+    for value in &decls.values {
+        insert_slot(
+            &mut slots,
+            value.clone(),
+            CascadeKey {
+                level: 2,
+                specificity: Specificity::default(),
+                source_order: 0,
+            },
+        );
+    }
+    resolve_node_style(
+        &slots,
+        parent,
+        TextWrapStyle::default(),
+        "auto",
+        "normal",
+        None,
+        decls.root_font_size,
+        decls.viewport,
+    )
+    .inherited
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1137,6 +1205,7 @@ fn resolve_pseudo_element(
     let rule_count = match which {
         PseudoElement::Before => scratch.matched_before.len(),
         PseudoElement::After => scratch.matched_after.len(),
+        PseudoElement::FirstLetter => scratch.matched_first_letter.len(),
     };
     let scope_id = custom_props.scope_id(node);
 
@@ -1144,6 +1213,7 @@ fn resolve_pseudo_element(
         let rule_idx = match which {
             PseudoElement::Before => scratch.matched_before[m_idx],
             PseudoElement::After => scratch.matched_after[m_idx],
+            PseudoElement::FirstLetter => scratch.matched_first_letter[m_idx],
         };
         let rule = &compiled.rules[rule_idx as usize];
         let decls = &compiled.decls[rule.decl_start as usize..rule.decl_end as usize];
@@ -1186,16 +1256,22 @@ fn resolve_pseudo_element(
         }
     }
 
-    // Check winning `content` property: `ContentSpec::Text` or `ContentSpec::Attr` generates a pseudo-element box.
-    let content_slot = &scratch.slots[PropertyValue::Content(ContentSpec::Normal).prop_id()];
-    let content_text = match content_slot.as_ref().map(|w| &w.value) {
-        Some(PropertyValue::Content(ContentSpec::Text(s))) => s.to_string(),
-        Some(PropertyValue::Content(ContentSpec::Attr { name, fallback })) => dom
-            .attr(node, name)
-            .map(str::to_string)
-            .or_else(|| fallback.as_ref().map(|f| f.to_string()))
-            .unwrap_or_default(),
-        _ => return None,
+    // `::first-letter` generates no content of its own: it styles text the originating block
+    // already contains, so it has no `content` requirement.
+    let content_text = if which == PseudoElement::FirstLetter {
+        String::new()
+    } else {
+        // Check winning `content` property: `ContentSpec::Text` or `ContentSpec::Attr` generates a pseudo-element box.
+        let content_slot = &scratch.slots[PropertyValue::Content(ContentSpec::Normal).prop_id()];
+        match content_slot.as_ref().map(|w| &w.value) {
+            Some(PropertyValue::Content(ContentSpec::Text(s))) => s.to_string(),
+            Some(PropertyValue::Content(ContentSpec::Attr { name, fallback })) => dom
+                .attr(node, name)
+                .map(str::to_string)
+                .or_else(|| fallback.as_ref().map(|f| f.to_string()))
+                .unwrap_or_default(),
+            _ => return None,
+        }
     };
 
     if !scratch.pending_math.is_empty() {

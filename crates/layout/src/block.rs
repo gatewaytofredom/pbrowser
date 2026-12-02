@@ -10,7 +10,7 @@ use crate::fc::{
     ActiveFloat, BoxEdges, DeferredFixedEntry, DeferredFixedTarget, FlattenedItem,
     FormattingContext, IntrinsicSizes, LayoutConstraints, LayoutContext, LayoutOutput,
     MAX_LAYOUT_DEPTH, apply_opacity, apply_sticky_offset, apply_subtree_opacity,
-    begin_container_clip, clamp_intrinsic_sizes, clamp_width, collapse_margins,
+    begin_container_clip, clamp_intrinsic_sizes, clamp_width,
     collect_flattened_items, dispatch_layout,
     dispatch_measure_intrinsic, end_container_clip, layout_abspos_child,
     layout_deferred_fixed_entry, resolve_block_horizontal, resolve_content_width,
@@ -298,7 +298,6 @@ impl FormattingContext for BlockFC {
 
         let children_cmd_start = ctx.arena.display_list.len();
         let mut paint_slices: Vec<(usize, usize, i8, i32, usize)> = Vec::new();
-        let mut child_neg_margin = 0.0f32;
         let has_only_simple_inline = (inline_before_owner.is_some() || inline_after_owner.is_some())
             && stacked_items.iter().all(|it| match *it {
                 FlattenedItem::Node(c) => {
@@ -358,8 +357,9 @@ impl FormattingContext for BlockFC {
             }
             h
         } else {
-            ctx.collapsed_top_child = collapsing_first_child(ctx, node, constraints.available_width);
-            let raw_h = layout_block_items_stacked_raw(
+            let top = top_walk(ctx, node, constraints.available_width);
+            ctx.collapsed_top_child = top.absorbed;
+            let (raw_h, trailing) = layout_block_items_stacked_raw(
                 ctx,
                 &stacked_items,
                 inline_before_owner,
@@ -370,14 +370,16 @@ impl FormattingContext for BlockFC {
                 child_avail_h,
                 inh.text_align,
                 inh.text_indent.resolve_or_zero(content_w),
+                &top.empties,
                 &mut abs_entries,
                 &mut paint_slices,
             );
-            if raw_h < 0.0 {
-                child_neg_margin = raw_h;
-                0.0
-            } else {
+            // CSS 2.1 §8.3.1: the trailing margins collapse through the bottom edge (and so stay
+            // out of the height) only when this box's bottom margin may collapse with its content.
+            if bottom_collapse_allowed(ctx, node, constraints.available_width) {
                 raw_h
+            } else {
+                raw_h + trailing.value()
             }
         };
 
@@ -831,17 +833,17 @@ impl FormattingContext for BlockFC {
         ctx.arena.record_node_rect(node, final_border_box);
         ctx.update_content_width(final_border_box[0] + final_border_box[2]);
 
-        let (out_mt, out_mb) = if !is_bfc
-            && definite_content_h.is_none()
-            && edges.vertical_pb() == 0.0
-            && border_h == 0.0
-        {
-            // CSS 2.1 §8.3.1: self-collapsing empty block collapses its top and bottom margins
-            // (and any negative margin propagated from empty children).
-            let self_mb = collapse_margins(edges.margin_top, edges.margin_bottom);
-            (0.0, collapse_margins(self_mb, child_neg_margin))
+        // CSS 2.1 §8.3.1: a self-collapsing box passes on all of its margins as one adjoining set.
+        let (out_mt, out_mb) = if is_self_collapsing(ctx, node, constraints.available_width) {
+            (
+                0.0,
+                self_collapse_set(ctx, node, constraints.available_width).value(),
+            )
         } else {
-            (edges.margin_top, edges.margin_bottom)
+            (
+                edges.margin_top,
+                bottom_margin_set(ctx, node, constraints.available_width).value(),
+            )
         };
 
         LayoutOutput {
@@ -1333,7 +1335,9 @@ pub(crate) fn layout_block_children_with_abs_and_slices(
         }
     }
     let mut abs_entries = Vec::new();
-    let h = layout_block_items_stacked_raw(
+    // A box laid out here (a table cell's content) is a BFC root: no child margin collapses out of
+    // it, so its trailing margins stay inside its height.
+    let (raw_h, trailing) = layout_block_items_stacked_raw(
         ctx,
         &flat_items,
         None,
@@ -1344,10 +1348,11 @@ pub(crate) fn layout_block_children_with_abs_and_slices(
         avail_h,
         text_align,
         0.0,
+        &[],
         &mut abs_entries,
         paint_slices,
-    )
-    .max(0.0);
+    );
+    let h = (raw_h + trailing.value()).max(0.0);
     for entry in abs_entries {
         if let AbsChildEntry::Node {
             node,
@@ -1443,14 +1448,16 @@ fn layout_block_items_stacked_raw(
     avail_h: Option<f32>,
     text_align: css::TextAlign,
     first_line_indent: f32,
+    top_empties: &[NodeId],
     abs_entries: &mut Vec<AbsChildEntry>,
     paint_slices: &mut Vec<(usize, usize, i8, i32, usize)>,
-) -> f32 {
+) -> (f32, MarginSet) {
     // `text-indent` applies only to this container's first formatted line: the first
     // `flush_inline` (which always precedes any block-level child) consumes it.
     let pending_indent = std::cell::Cell::new(first_line_indent);
     let mut cur_y = content_y;
-    let mut prev_margin_bottom: Option<f32> = None;
+    // Adjoining margins not yet applied to `cur_y`, from the last in-flow box or empty box.
+    let mut prev_margin_bottom = MarginSet::default();
     let mut inline_run: Vec<FlattenedItem> = Vec::new();
     let mut inline_first_order: usize = ctx.alloc_stack_order();
     let collapsed_top_child = ctx.collapsed_top_child.take();
@@ -1460,7 +1467,7 @@ fn layout_block_items_stacked_raw(
                         before_owner: Option<NodeId>,
                         after_owner: Option<NodeId>,
                         cur_y: &mut f32,
-                        prev_margin_bottom: &mut Option<f32>,
+                        prev_margin_bottom: &mut MarginSet,
                         paint_slices: &mut Vec<(usize, usize, i8, i32, usize)>,
                         abs_entries: &mut Vec<AbsChildEntry>,
                         first_order: usize| {
@@ -1482,9 +1489,7 @@ fn layout_block_items_stacked_raw(
             inline_run.clear();
             return;
         }
-        if let Some(mb) = prev_margin_bottom.take() {
-            *cur_y += mb;
-        }
+        *cur_y += prev_margin_bottom.take_value();
         let max_sk = inline_run_max_stacking_key(ctx, before_owner, after_owner, inline_run);
         let run_cmd_start = ctx.arena.display_list.len();
         let mut abs_anchors = Vec::new();
@@ -1541,7 +1546,7 @@ fn layout_block_items_stacked_raw(
                 }
                 let p_style = &pseudo.box_style;
                 if p_style.is_out_of_flow_positioned() {
-                    let static_y = cur_y + prev_margin_bottom.unwrap_or(0.0);
+                    let static_y = cur_y + prev_margin_bottom.value();
                     abs_entries.push(AbsChildEntry::Pseudo {
                         owner,
                         is_before,
@@ -1563,9 +1568,7 @@ fn layout_block_items_stacked_raw(
                         abs_entries,
                         inline_first_order,
                     );
-                    if let Some(mb) = prev_margin_bottom.take() {
-                        cur_y += mb;
-                    }
+                                cur_y += prev_margin_bottom.take_value();
                     let p_edges = BoxEdges::resolve(p_style, content_w);
                     let max_avail_border =
                         (content_w - p_edges.margin_left - p_edges.margin_right).max(0.0);
@@ -1681,14 +1684,10 @@ fn layout_block_items_stacked_raw(
                     inline_first_order,
                 );
                 let p_edges = BoxEdges::resolve(p_style, content_w);
-                let mt = p_edges.margin_top;
                 let clear = p_style.clear();
                 let cur_y_before_margin = cur_y;
-                if let Some(mb) = prev_margin_bottom.take() {
-                    cur_y += collapse_margins(mb, mt);
-                } else {
-                    cur_y += mt;
-                }
+                let adjoining = prev_margin_bottom.merged(MarginSet::of(p_edges.margin_top));
+                cur_y += adjoining.value();
                 if clear != css::Clear::None {
                     cur_y = compute_clearance_y(
                         &ctx.active_floats,
@@ -1715,7 +1714,7 @@ fn layout_block_items_stacked_raw(
                     paint_slices.push((c_cmd_start, c_cmd_end, layer, z, order));
                 }
                 cur_y = out.border_box[1] + out.border_box[3];
-                prev_margin_bottom = Some(out.margin_bottom);
+                prev_margin_bottom = MarginSet::of(out.margin_bottom);
                 continue;
             }
             FlattenedItem::Node(child) => {
@@ -1737,7 +1736,7 @@ fn layout_block_items_stacked_raw(
                         inline_run.push(FlattenedItem::Node(child));
                         continue;
                     }
-                    let static_y = cur_y + prev_margin_bottom.unwrap_or(0.0);
+                    let static_y = cur_y + prev_margin_bottom.value();
                     abs_entries.push(AbsChildEntry::Node {
                         node: child,
                         sx: content_x,
@@ -1769,7 +1768,7 @@ fn layout_block_items_stacked_raw(
                     // margin collapsing between preceding and following in-flow blocks.
                     // Place the float at the position of the pending bottom margin without
                     // consuming `prev_margin_bottom` or advancing `cur_y`.
-                    let float_start_y = cur_y + prev_margin_bottom.unwrap_or(0.0);
+                    let float_start_y = cur_y + prev_margin_bottom.value();
 
                     let c_style = *ctx.styles.box_style(child);
                     let c_edges = BoxEdges::resolve(&c_style, content_w);
@@ -1975,9 +1974,7 @@ fn layout_block_items_stacked_raw(
                     );
                     let (run, next_idx) = collect_anon_table_run(ctx, items, idx);
                     skip_until = next_idx;
-                    if let Some(mb) = prev_margin_bottom.take() {
-                        cur_y += mb;
-                    }
+                                cur_y += prev_margin_bottom.take_value();
                     let parent_inh = ctx
                         .dom
                         .parent(child)
@@ -2000,7 +1997,7 @@ fn layout_block_items_stacked_raw(
                         paint_slices.push((c_cmd_start, c_cmd_end, 0, 0, order));
                     }
                     cur_y = out.border_box[1] + out.border_box[3];
-                    prev_margin_bottom = Some(0.0);
+                    prev_margin_bottom = MarginSet::default();
                     continue;
                 }
 
@@ -2019,36 +2016,70 @@ fn layout_block_items_stacked_raw(
 
                     let child_style = *ctx.styles.box_style(child);
                     let child_edges = BoxEdges::resolve(&child_style, content_w);
-                    // The parent already applied this child's top margin (collapsed into its own).
-                    let mt = if collapsed_top_child == Some(child) {
-                        0.0
-                    } else if is_plain_block(ctx, child) {
-                        effective_top_margin(ctx, child, content_w)
-                    } else {
-                        child_edges.margin_top
-                    };
                     let clear = child_style.clear();
+                    let self_collapsing = is_self_collapsing(ctx, child, content_w);
+                    // A leading self-collapsing child's margins are already part of this box's own
+                    // collapsed top margin (`top_empties`), so it sits at the top of the content.
+                    let in_parent_top = top_empties.contains(&child);
 
                     let cur_y_before_margin = cur_y;
-                    let can_adjoin_float = prev_margin_bottom.unwrap_or(0.0) == 0.0;
-                    if let Some(mb) = prev_margin_bottom.take() {
-                        cur_y += collapse_margins(mb, mt);
+                    let can_adjoin_float = prev_margin_bottom.value() == 0.0;
+                    // Position of a self-collapsing child, which does not advance `cur_y`: it sits
+                    // where the adjoining margins so far place it, and its margins join the set below.
+                    let mut empty_box_y = cur_y;
+                    let mut clearance_applied = false;
+                    if self_collapsing {
+                        if !in_parent_top {
+                            empty_box_y += prev_margin_bottom
+                                .merged(self_collapse_top(ctx, child, content_w))
+                                .value();
+                            if clear != css::Clear::None {
+                                let cleared = compute_clearance_y(
+                                    &ctx.active_floats,
+                                    clear,
+                                    cur_y_before_margin,
+                                    empty_box_y,
+                                    can_adjoin_float,
+                                );
+                                if (cleared - empty_box_y).abs() > 0.01 {
+                                    // Clearance applies, so the box's top margin is absorbed by it and
+                                    // the margins below the box start afresh from its position.
+                                    clearance_applied = true;
+                                    cur_y = cleared;
+                                    empty_box_y = cleared;
+                                    prev_margin_bottom = MarginSet::default();
+                                }
+                            }
+                        }
                     } else {
-                        cur_y += mt;
-                    }
+                        // The parent already applied the top margin of the first child that
+                        // collapsed through its own top edge.
+                        let mt_set = if in_parent_top || collapsed_top_child == Some(child) {
+                            MarginSet::default()
+                        } else if is_plain_block(ctx, child) {
+                            top_margin_set(ctx, child, content_w)
+                        } else {
+                            MarginSet::of(child_edges.margin_top)
+                        };
+                        let adjoining = prev_margin_bottom.merged(mt_set);
+                        prev_margin_bottom = MarginSet::default();
+                        cur_y += adjoining.value();
 
-                    if clear != css::Clear::None {
-                        cur_y = compute_clearance_y(
-                            &ctx.active_floats,
-                            clear,
-                            cur_y_before_margin,
-                            cur_y,
-                            can_adjoin_float,
-                        );
+                        if clear != css::Clear::None {
+                            cur_y = compute_clearance_y(
+                                &ctx.active_floats,
+                                clear,
+                                cur_y_before_margin,
+                                cur_y,
+                                can_adjoin_float,
+                            );
+                        }
                     }
 
                     let is_child_bfc = ctx.establishes_bfc(child);
-                    let (child_x, child_avail_w) = if is_child_bfc {
+                    // An empty formatting-context root keeps its margins outside, so it is placed at
+                    // the collapsed position rather than cleared against floats.
+                    let (child_x, child_avail_w) = if is_child_bfc && !self_collapsing {
                         let gutter = if is_child_bfc { 0.0 } else { 10.0 };
                         let est_h = if is_child_bfc {
                             child_style.height.to_px_raw().unwrap_or(20.0).max(16.0)
@@ -2105,6 +2136,7 @@ fn layout_block_items_stacked_raw(
                         (content_x, content_w)
                     };
 
+                    let child_y = if self_collapsing { empty_box_y } else { cur_y };
                     let box_slot = ctx.arena.rects.len();
                     ctx.arena.rects.push([0.0; 4]);
                     ctx.arena.node_ids.push(child);
@@ -2126,7 +2158,7 @@ fn layout_block_items_stacked_raw(
                         child,
                         LayoutConstraints {
                             x: child_x,
-                            y: cur_y,
+                            y: child_y,
                             available_width: child_avail_w,
                             available_height: avail_h,
                         },
@@ -2152,8 +2184,19 @@ fn layout_block_items_stacked_raw(
                     } else {
                         0.0
                     };
-                    cur_y = (out.border_box[1] - child_rel_dy) + out.border_box[3];
-                    prev_margin_bottom = Some(out.margin_bottom);
+                    if self_collapsing {
+                        if !in_parent_top {
+                            let margins = if clearance_applied {
+                                self_collapse_below(ctx, child, content_w)
+                            } else {
+                                self_collapse_set(ctx, child, content_w)
+                            };
+                            prev_margin_bottom = prev_margin_bottom.merged(margins);
+                        }
+                    } else {
+                        cur_y = (out.border_box[1] - child_rel_dy) + out.border_box[3];
+                        prev_margin_bottom = bottom_margin_set(ctx, child, content_w);
+                    }
                 } else {
                     if inline_run.is_empty() {
                         inline_first_order = order;
@@ -2176,11 +2219,7 @@ fn layout_block_items_stacked_raw(
         inline_first_order,
     );
 
-    if let Some(mb) = prev_margin_bottom {
-        cur_y += mb;
-    }
-
-    cur_y - content_y
+    (cur_y - content_y, prev_margin_bottom)
 }
 
 /// `true` if `node` is laid out by the plain block formatting path (not replaced, form control,
@@ -2205,12 +2244,69 @@ fn is_plain_block(ctx: &LayoutContext<'_>, node: NodeId) -> bool {
         && !ctx.is_grid_as_flex_fallback(node)
 }
 
-/// CSS 2.1 §8.3.1: the in-flow child of `node` whose top margin collapses with `node`'s own, if
-/// any. Requires a plain block that is not a BFC root and has no top border or padding, and a
-/// first in-flow child that is block-level, uncleared and not preceded by inline content.
-fn collapsing_first_child(ctx: &LayoutContext<'_>, node: NodeId, avail_w: f32) -> Option<NodeId> {
+/// CSS 2.1 §8.3.1: a set of vertically adjoining margins. The set collapses to its largest
+/// positive member plus its most negative member (each defaults to zero).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct MarginSet {
+    pos: f32,
+    neg: f32,
+}
+
+impl MarginSet {
+    fn of(m: f32) -> Self {
+        if m < 0.0 {
+            Self { pos: 0.0, neg: m }
+        } else {
+            Self { pos: m, neg: 0.0 }
+        }
+    }
+
+    fn merged(self, other: Self) -> Self {
+        Self {
+            pos: self.pos.max(other.pos),
+            neg: self.neg.min(other.neg),
+        }
+    }
+
+    fn value(self) -> f32 {
+        self.pos + self.neg
+    }
+
+    /// Returns the collapsed value once the margins are applied to the flow, and resets the set.
+    fn take_value(&mut self) -> f32 {
+        let v = self.value();
+        *self = Self::default();
+        v
+    }
+}
+
+/// How one flow child of a block affects margin collapsing at the block's top or bottom edge.
+enum FlowChild {
+    /// Out of flow, not rendered, collapsible whitespace, or a float (floats never separate margins).
+    Ignored,
+    /// A self-collapsing empty box: all of its margins adjoin its neighbours'.
+    Empty(NodeId),
+    /// A block-level box whose outer margin joins the adjoining set.
+    Block(NodeId),
+    /// Anything that separates the adjoining margins (inline content, pseudo-elements, a cleared
+    /// box, a block after floats that it must clear below, ...).
+    Separator,
+}
+
+/// The leading children of a block whose top margin collapses through the block's top edge
+/// (CSS 2.1 §8.3.1). `empties` are self-collapsing boxes whose margins are already part of the
+/// block's own top margin; `absorbed` is the first non-empty child whose top margin is part of it.
+#[derive(Default)]
+struct TopWalk {
+    empties: Vec<NodeId>,
+    absorbed: Option<NodeId>,
+}
+
+/// `true` if `node` takes part in parent/child margin collapsing: a plain block box that is not a
+/// formatting-context root and is not laid out by a flex, grid, fieldset or multicol container.
+fn is_collapse_participant(ctx: &LayoutContext<'_>, node: NodeId) -> bool {
     if !is_plain_block(ctx, node) {
-        return None;
+        return false;
     }
     let style = ctx.styles.box_style(node);
     // `<body>`'s `overflow` is propagated to the viewport (CSS Overflow §3.3), so on its own it
@@ -2221,9 +2317,8 @@ fn collapsing_first_child(ctx: &LayoutContext<'_>, node: NodeId, avail_w: f32) -
         ctx.establishes_bfc(node)
     };
     if is_bfc {
-        return None;
+        return false;
     }
-    // Flex and grid items establish independent formatting contexts.
     if let Some(parent) = ctx.dom.parent(node)
         && ctx.dom.kind(parent) == NodeKind::Element
         && matches!(
@@ -2231,113 +2326,310 @@ fn collapsing_first_child(ctx: &LayoutContext<'_>, node: NodeId, avail_w: f32) -
             Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
         )
     {
-        return None;
-    }
-    // Fieldsets and `contain: layout|paint` boxes are independent formatting contexts.
-    if ctx.dom.tag(node) == TagId::Fieldset
-        || style.is_multicol()
-        || style.has_extra_stacking_trigger()
-    {
-        return None;
-    }
-    let edges = BoxEdges::resolve(style, avail_w);
-    if edges.border[BoxStyle::TOP] != 0.0 || edges.padding[BoxStyle::TOP] != 0.0 {
-        return None;
-    }
-    if ctx.styles.before(node).is_some_and(is_pseudo_rendered) {
-        return None;
-    }
-    let mut saw_float = false;
-    let mut items = Vec::new();
-    collect_flattened_items(ctx, node, &mut items, 0);
-    for item in items {
-        let child = match item {
-            FlattenedItem::PseudoBefore(_) => return None,
-            FlattenedItem::PseudoAfter(_) => return None,
-            FlattenedItem::Node(c) => c,
-        };
-        match ctx.dom.kind(child) {
-            NodeKind::Text => {
-                if !ctx.dom.text(child).trim().is_empty() {
-                    return None;
-                }
-                continue;
-            }
-            NodeKind::Element => {}
-            _ => continue,
-        }
-        if ctx.is_not_rendered(child) {
-            continue;
-        }
-        let cs = ctx.styles.box_style(child);
-        if cs.is_out_of_flow_positioned() {
-            continue;
-        }
-        if cs.float != Float::None {
-            saw_float = true;
-            continue;
-        }
-        // A BFC root next to earlier floats may be pushed below them, which acts like
-        // clearance: its top margin then does not collapse with the parent's.
-        if saw_float && ctx.establishes_bfc(child) {
-            return None;
-        }
-        let block_level = matches!(
-            cs.display,
-            Display::Block | Display::Flex | Display::Grid | Display::Table
-        );
-        // Empty boxes self-collapse (top and bottom margins together); leave those to the
-        // existing self-collapsing path rather than hoisting only their top margin.
-        let has_content = ctx.dom.children(child).next().is_some() || !cs.height.is_auto();
-        if !(block_level && has_content && cs.clear() == css::Clear::None) {
-            return None;
-        }
-        return (!first_chain_ends_empty(ctx, child, avail_w)).then_some(child);
-    }
-    None
-}
-
-/// `true` if the chain of collapsing first children starting at `node` ends in (or `node`'s
-/// first in-flow child is) an empty box, whose margins would self-collapse through.
-fn first_chain_ends_empty(ctx: &LayoutContext<'_>, node: NodeId, avail_w: f32) -> bool {
-    // Flex/grid/table containers lay their children out in their own formatting context.
-    if !is_plain_block(ctx, node) {
         return false;
     }
-    if let Some(g) = collapsing_first_child(ctx, node, avail_w) {
-        return first_chain_ends_empty(ctx, g, avail_w);
+    !(ctx.dom.tag(node) == TagId::Fieldset
+        || style.is_multicol()
+        || style.has_extra_stacking_trigger())
+}
+
+/// `true` if the text node `text` is collapsible white space only, so it creates no line box: it
+/// holds nothing but space, tab, LF, CR or FF (`&nbsp;` U+00A0 is content, not white space) and
+/// its parent does not preserve white space.
+fn is_collapsible_blank_text(ctx: &LayoutContext<'_>, text: NodeId) -> bool {
+    let preserved = ctx.dom.parent(text).is_some_and(|p| {
+        ctx.is_preformatted_block(p)
+            || matches!(
+                ctx.styles.inherited(p).white_space,
+                css::WhiteSpace::Pre | css::WhiteSpace::PreWrap
+            )
+    });
+    !preserved && ctx.dom.text(text).chars().all(|c| c.is_ascii_whitespace())
+}
+
+/// `true` if a rendered `::before` or `::after` pseudo-element sits on `node`.
+fn has_rendered_pseudo(ctx: &LayoutContext<'_>, node: NodeId) -> bool {
+    ctx.styles.before(node).is_some_and(is_pseudo_rendered)
+        || ctx.styles.after(node).is_some_and(is_pseudo_rendered)
+}
+
+/// CSS 2.1 §8.3.1: `node`'s top margin may collapse with its first in-flow child's.
+fn top_collapse_allowed(ctx: &LayoutContext<'_>, node: NodeId, avail_w: f32) -> bool {
+    if !is_collapse_participant(ctx, node) {
+        return false;
+    }
+    let edges = BoxEdges::resolve(ctx.styles.box_style(node), avail_w);
+    edges.border[BoxStyle::TOP] == 0.0
+        && edges.padding[BoxStyle::TOP] == 0.0
+        && !ctx.styles.before(node).is_some_and(is_pseudo_rendered)
+}
+
+/// CSS 2.1 §8.3.1: `node`'s bottom margin may collapse with its last in-flow child's. Requires an
+/// auto height (`max-height` does not prevent it) and a zero `min-height`. A rendered `::after`
+/// ends the content with a box that separates the margins; a `::before` only matters when no
+/// in-flow content follows it (its line box would then sit above the collapsed margins).
+fn bottom_collapse_allowed(ctx: &LayoutContext<'_>, node: NodeId, avail_w: f32) -> bool {
+    if !is_collapse_participant(ctx, node) {
+        return false;
+    }
+    let style = ctx.styles.box_style(node);
+    if !style.height.is_auto() || style.min_height.to_px_raw().unwrap_or(0.0) > 0.0 {
+        return false;
+    }
+    let edges = BoxEdges::resolve(style, avail_w);
+    if edges.border[BoxStyle::BOTTOM] != 0.0 || edges.padding[BoxStyle::BOTTOM] != 0.0 {
+        return false;
+    }
+    if ctx.styles.after(node).is_some_and(is_pseudo_rendered) {
+        return false;
+    }
+    !ctx.styles.before(node).is_some_and(is_pseudo_rendered)
+        || has_in_flow_content(ctx, node, avail_w)
+}
+
+/// `true` if `node` has any in-flow content other than self-collapsing empty boxes.
+fn has_in_flow_content(ctx: &LayoutContext<'_>, node: NodeId, avail_w: f32) -> bool {
+    let mut items = Vec::new();
+    collect_flattened_items(ctx, node, &mut items, 0);
+    let mut saw_float = false;
+    items.into_iter().any(|item| {
+        match classify_flow_item(ctx, item, false, &mut saw_float, avail_w) {
+            FlowChild::Ignored | FlowChild::Empty(_) => false,
+            FlowChild::Block(_) | FlowChild::Separator => true,
+        }
+    })
+}
+
+/// `true` if `node` may be an empty box whose margins collapse through it: a plain block box that
+/// is not a formatting-context root, or a nested `<html>` element (only the document element is a
+/// root). An empty formatting-context root keeps its margins (`block-no-content-7`).
+fn is_empty_box_candidate(ctx: &LayoutContext<'_>, node: NodeId) -> bool {
+    if ctx.dom.tag(node) == TagId::Html {
+        return ctx.dom.kind(node) == NodeKind::Element
+            && ctx
+                .dom
+                .parent(node)
+                .is_some_and(|p| ctx.dom.kind(p) == NodeKind::Element)
+            && ctx.styles.box_style(node).display == Display::Block;
+    }
+    is_collapse_participant(ctx, node)
+}
+
+/// CSS 2.1 §8.3.1: a box whose margins collapse through it. It has zero height, no line boxes,
+/// no vertical border or padding, a zero `min-height`, and only self-collapsing in-flow children
+/// (floats and out-of-flow boxes do not count). A `clear` on it only matters when clearance
+/// actually applies, which the stacking code checks against the active floats.
+fn is_self_collapsing(ctx: &LayoutContext<'_>, node: NodeId, avail_w: f32) -> bool {
+    if !is_empty_box_candidate(ctx, node) {
+        return false;
+    }
+    let style = ctx.styles.box_style(node);
+    if !(style.height.is_auto() || style.height.to_px_raw() == Some(0.0))
+        || style.min_height.to_px_raw().unwrap_or(0.0) > 0.0
+    {
+        return false;
+    }
+    let edges = BoxEdges::resolve(style, avail_w);
+    if edges.border[BoxStyle::TOP] != 0.0
+        || edges.border[BoxStyle::BOTTOM] != 0.0
+        || edges.padding[BoxStyle::TOP] != 0.0
+        || edges.padding[BoxStyle::BOTTOM] != 0.0
+        || has_rendered_pseudo(ctx, node)
+    {
+        return false;
     }
     let mut items = Vec::new();
     collect_flattened_items(ctx, node, &mut items, 0);
-    for item in items {
-        let FlattenedItem::Node(c) = item else { return false };
+    items.into_iter().all(|item| {
+        let FlattenedItem::Node(c) = item else {
+            return false;
+        };
         match ctx.dom.kind(c) {
-            NodeKind::Text if ctx.dom.text(c).trim().is_empty() => continue,
-            NodeKind::Element if !ctx.is_not_rendered(c) => {
-                let cs = ctx.styles.box_style(c);
-                if cs.is_out_of_flow_positioned() || cs.float != Float::None {
-                    continue;
+            NodeKind::Text => is_collapsible_blank_text(ctx, c),
+            NodeKind::Element => {
+                if ctx.is_not_rendered(c) || ctx.styles.box_style(c).is_out_of_flow_positioned() {
+                    return true;
                 }
-                return matches!(cs.display, Display::Block)
-                    && ctx.dom.children(c).next().is_none()
-                    && cs.height.is_auto()
-                    && !matches!(ctx.dom.tag(c), TagId::Img | TagId::Hr | TagId::Br | TagId::Input);
+                // A cleared child may be pushed down by clearance, which gives this box a
+                // non-zero height, so it cannot collapse through.
+                ctx.styles.box_style(c).clear() == css::Clear::None
+                    && is_self_collapsing(ctx, c, avail_w)
             }
-            NodeKind::Element => continue,
-            NodeKind::Text => return false,
-            _ => continue,
+            _ => true,
+        }
+    })
+}
+
+/// Every margin of a self-collapsing box and of its self-collapsing descendants. They all adjoin
+/// one another, so they collapse into a single set.
+fn self_collapse_set(ctx: &LayoutContext<'_>, node: NodeId, avail_w: f32) -> MarginSet {
+    let top = BoxEdges::resolve(ctx.styles.box_style(node), avail_w).margin_top;
+    MarginSet::of(top).merged(self_collapse_below(ctx, node, avail_w))
+}
+
+/// The margins that adjoin the top edge of a self-collapsing box: its own top margin and those of
+/// its self-collapsing descendants. The box's top border edge sits after these (CSS 2.1 §8.3.1: a
+/// self-collapsing box is placed where it would be with a non-zero bottom border).
+fn self_collapse_top(ctx: &LayoutContext<'_>, node: NodeId, avail_w: f32) -> MarginSet {
+    let top = BoxEdges::resolve(ctx.styles.box_style(node), avail_w).margin_top;
+    let mut set = MarginSet::of(top);
+    let mut items = Vec::new();
+    collect_flattened_items(ctx, node, &mut items, 0);
+    for item in items {
+        if let FlattenedItem::Node(c) = item
+            && ctx.dom.kind(c) == NodeKind::Element
+            && !ctx.styles.box_style(c).is_out_of_flow_positioned()
+            && is_self_collapsing(ctx, c, avail_w)
+        {
+            set = set.merged(self_collapse_top(ctx, c, avail_w));
         }
     }
-    false
+    set
+}
+
+/// The margins of a self-collapsing box that lie below its top edge: its own bottom margin and the
+/// margins of its self-collapsing descendants.
+fn self_collapse_below(ctx: &LayoutContext<'_>, node: NodeId, avail_w: f32) -> MarginSet {
+    let edges = BoxEdges::resolve(ctx.styles.box_style(node), avail_w);
+    let mut set = MarginSet::of(edges.margin_bottom);
+    let mut items = Vec::new();
+    collect_flattened_items(ctx, node, &mut items, 0);
+    for item in items {
+        if let FlattenedItem::Node(c) = item
+            && ctx.dom.kind(c) == NodeKind::Element
+            && !ctx.styles.box_style(c).is_out_of_flow_positioned()
+            && is_self_collapsing(ctx, c, avail_w)
+        {
+            set = set.merged(self_collapse_set(ctx, c, avail_w));
+        }
+    }
+    set
+}
+
+/// Classifies one flow item for the top (`from_top`) or bottom edge walk. `saw_float` records
+/// earlier floats, which make a following block-level formatting-context root clear below them.
+fn classify_flow_item(
+    ctx: &LayoutContext<'_>,
+    item: FlattenedItem,
+    from_top: bool,
+    saw_float: &mut bool,
+    avail_w: f32,
+) -> FlowChild {
+    let child = match item {
+        FlattenedItem::Node(c) => c,
+        FlattenedItem::PseudoBefore(_) | FlattenedItem::PseudoAfter(_) => {
+            return FlowChild::Separator;
+        }
+    };
+    match ctx.dom.kind(child) {
+        NodeKind::Text => {
+            return if is_collapsible_blank_text(ctx, child) {
+                FlowChild::Ignored
+            } else {
+                FlowChild::Separator
+            };
+        }
+        NodeKind::Element => {}
+        _ => return FlowChild::Ignored,
+    }
+    if ctx.is_not_rendered(child) {
+        return FlowChild::Ignored;
+    }
+    let cs = ctx.styles.box_style(child);
+    if cs.is_out_of_flow_positioned() {
+        return FlowChild::Ignored;
+    }
+    if cs.float != Float::None {
+        *saw_float = true;
+        return FlowChild::Ignored;
+    }
+    if !ctx.is_block_level(child) {
+        return FlowChild::Separator;
+    }
+    if from_top
+        && (cs.clear() != css::Clear::None
+            || !matches!(
+                cs.display,
+                Display::Block | Display::Flex | Display::Grid | Display::Table
+            )
+            || (*saw_float && ctx.establishes_bfc(child)))
+    {
+        return FlowChild::Separator;
+    }
+    if is_self_collapsing(ctx, child, avail_w) {
+        return FlowChild::Empty(child);
+    }
+    if from_top && ctx.dom.children(child).next().is_none() && cs.height.is_auto() {
+        return FlowChild::Separator;
+    }
+    FlowChild::Block(child)
+}
+
+/// Walks the leading children of `node` for top margin collapsing.
+fn top_walk(ctx: &LayoutContext<'_>, node: NodeId, avail_w: f32) -> TopWalk {
+    let mut walk = TopWalk::default();
+    if !top_collapse_allowed(ctx, node, avail_w) {
+        return walk;
+    }
+    let mut items = Vec::new();
+    collect_flattened_items(ctx, node, &mut items, 0);
+    let mut saw_float = false;
+    for item in items {
+        match classify_flow_item(ctx, item, true, &mut saw_float, avail_w) {
+            FlowChild::Ignored => {}
+            FlowChild::Empty(c) => walk.empties.push(c),
+            FlowChild::Block(c) => {
+                walk.absorbed = Some(c);
+                break;
+            }
+            FlowChild::Separator => break,
+        }
+    }
+    walk
+}
+
+/// Top margin of `node` after collapsing with the margins of its leading in-flow descendants
+/// (CSS 2.1 §8.3.1): its own top margin, the self-collapsing boxes before its first content, and
+/// the top margin of that content.
+fn top_margin_set(ctx: &LayoutContext<'_>, node: NodeId, avail_w: f32) -> MarginSet {
+    let own = BoxEdges::resolve(ctx.styles.box_style(node), avail_w).margin_top;
+    let walk = top_walk(ctx, node, avail_w);
+    let mut set = MarginSet::of(own);
+    for e in walk.empties {
+        set = set.merged(self_collapse_set(ctx, e, avail_w));
+    }
+    if let Some(c) = walk.absorbed {
+        set = set.merged(top_margin_set(ctx, c, avail_w));
+    }
+    set
+}
+
+/// Bottom margin of `node` after collapsing with the trailing margins of its in-flow descendants
+/// (CSS 2.1 §8.3.1): its own bottom margin, the self-collapsing boxes after its last content, and
+/// the bottom margin of that content.
+fn bottom_margin_set(ctx: &LayoutContext<'_>, node: NodeId, avail_w: f32) -> MarginSet {
+    let own = BoxEdges::resolve(ctx.styles.box_style(node), avail_w).margin_bottom;
+    if !bottom_collapse_allowed(ctx, node, avail_w) {
+        return MarginSet::of(own);
+    }
+    let mut items = Vec::new();
+    collect_flattened_items(ctx, node, &mut items, 0);
+    let mut saw_float = false;
+    let mut set = MarginSet::of(own);
+    for item in items.into_iter().rev() {
+        match classify_flow_item(ctx, item, false, &mut saw_float, avail_w) {
+            FlowChild::Ignored => {}
+            FlowChild::Empty(c) => set = set.merged(self_collapse_set(ctx, c, avail_w)),
+            FlowChild::Block(c) => return set.merged(bottom_margin_set(ctx, c, avail_w)),
+            FlowChild::Separator => break,
+        }
+    }
+    set
 }
 
 /// Top margin of `node` after collapsing with its first in-flow descendants' (CSS 2.1 §8.3.1).
 pub(crate) fn effective_top_margin(ctx: &LayoutContext<'_>, node: NodeId, avail_w: f32) -> f32 {
-    let own = BoxEdges::resolve(ctx.styles.box_style(node), avail_w).margin_top;
-    match collapsing_first_child(ctx, node, avail_w) {
-        Some(child) => collapse_margins(own, effective_top_margin(ctx, child, avail_w)),
-        None => own,
-    }
+    top_margin_set(ctx, node, avail_w).value()
 }
 
 fn compute_clearance_y(

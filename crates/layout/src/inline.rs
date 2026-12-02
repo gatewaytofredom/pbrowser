@@ -6,7 +6,7 @@ use std::borrow::Cow;
 
 use core_arena::{NodeId, NodeKind, TagId};
 use css::{
-    Color, Display, OverflowWrap, TextAlign, TextDecoration, TextOverflow, TextTransform,
+    Color, Display, Float, OverflowWrap, TextAlign, TextDecoration, TextOverflow, TextTransform,
     TextWrapStyle, VerticalAlign, Visibility, WhiteSpace, WordBreak,
 };
 
@@ -16,7 +16,7 @@ use crate::controls::{
 };
 use crate::display_list::DrawCmd;
 use crate::fc::{
-    BoxEdges, DeferredFixedEntry, DeferredFixedTarget, FlattenedItem, FormattingContext,
+    ActiveFloat, BoxEdges, DeferredFixedEntry, DeferredFixedTarget, FlattenedItem, FormattingContext,
     IntrinsicSizes, LayoutConstraints, LayoutContext, LayoutOutput, MAX_LAYOUT_DEPTH,
     apply_opacity, dispatch_layout, dispatch_measure_intrinsic,
 };
@@ -166,6 +166,13 @@ enum InlineItem {
     AbsPosAnchor { node_id: NodeId },
     /// Zero-width marker for an out-of-flow `::before`/`::after` pseudo-element on an inline descendant.
     AbsPosPseudo { owner: NodeId, is_before: bool },
+    /// Floated `::first-letter` text. It is removed from the line flow and placed beside the run's
+    /// lines by `place_first_letter_float`.
+    FloatLetter {
+        owner: NodeId,
+        inherited: css::InheritedStyle,
+        text: String,
+    },
 }
 
 impl InlineFC {
@@ -272,6 +279,7 @@ impl InlineFC {
             && owner_or_parent.is_some_and(|n| ctx.should_clip(n));
 
         let mut items = Vec::new();
+        let mut fl = FirstLetterState::for_run(ctx, before_owner, entries);
         let mut prev_was_space = true; // Trim leading whitespace at start of block/line.
         if let Some(owner_id) = before_owner
             && let Some(before) = ctx.styles.before(owner_id)
@@ -287,6 +295,7 @@ impl InlineFC {
                 base_tw,
                 &mut prev_was_space,
                 &mut items,
+                &mut fl,
             );
         }
         for &entry in entries {
@@ -301,6 +310,7 @@ impl InlineFC {
                         base_tw,
                         &mut prev_was_space,
                         &mut items,
+                        &mut fl,
                         0,
                     );
                 }
@@ -317,6 +327,7 @@ impl InlineFC {
                             base_tw,
                             &mut prev_was_space,
                             &mut items,
+                            &mut fl,
                         );
                     }
                 }
@@ -333,6 +344,7 @@ impl InlineFC {
                             base_tw,
                             &mut prev_was_space,
                             &mut items,
+                            &mut fl,
                         );
                     }
                 }
@@ -352,6 +364,7 @@ impl InlineFC {
                 base_tw,
                 &mut prev_was_space,
                 &mut items,
+                &mut fl,
             );
         }
 
@@ -366,6 +379,20 @@ impl InlineFC {
         ) {
             items.pop();
         }
+
+        // Floated `::first-letter` boxes leave the inline flow and sit beside the lines below.
+        items.retain(|item| match item {
+            InlineItem::FloatLetter {
+                owner,
+                inherited,
+                text,
+                ..
+            } => {
+                place_first_letter_float(ctx, *owner, *inherited, text.clone(), x, y, max_width);
+                false
+            }
+            _ => true,
+        });
 
         if items.is_empty() {
             return 0.0;
@@ -459,7 +486,7 @@ impl InlineFC {
                         ..
                     } => (19.2, margin_left + width + margin_right),
                     InlineItem::InlineGap { width, .. } => (16.0, *width),
-                    InlineItem::AbsPosAnchor { .. } | InlineItem::AbsPosPseudo { .. } => (16.0, 0.0),
+                    InlineItem::AbsPosAnchor { .. } | InlineItem::AbsPosPseudo { .. } | InlineItem::FloatLetter { .. } => (16.0, 0.0),
                 };
                 let (line_y, line_x, line_w) = float_span_for_line(
                     &ctx.active_floats,
@@ -724,7 +751,7 @@ impl InlineFC {
                             }
                             idx = lead_end + 1;
                         }
-                        InlineItem::AbsPosAnchor { .. } | InlineItem::AbsPosPseudo { .. } => {
+                        InlineItem::AbsPosAnchor { .. } | InlineItem::AbsPosPseudo { .. } | InlineItem::FloatLetter { .. } => {
                             for g in items[idx..=lead_end].iter().cloned() {
                                 cur_line.push(g);
                             }
@@ -991,7 +1018,7 @@ impl InlineFC {
                     cur_w += lead_w + width;
                     cur_line.push(item);
                 }
-                InlineItem::AbsPosAnchor { .. } | InlineItem::AbsPosPseudo { .. } => {
+                InlineItem::AbsPosAnchor { .. } | InlineItem::AbsPosPseudo { .. } | InlineItem::FloatLetter { .. } => {
                     for g in items[lead_slice_start..lead_end].iter().cloned() {
                         cur_line.push(g);
                     }
@@ -1062,6 +1089,7 @@ impl InlineFC {
             .map(|n| ctx.styles.text_wrap(n))
             .unwrap_or_default();
         let mut items = Vec::new();
+        let mut fl = FirstLetterState::for_run(ctx, before_owner, entries);
         let mut prev_was_space = true;
         if let Some(owner_id) = before_owner
             && let Some(before) = ctx.styles.before(owner_id)
@@ -1077,6 +1105,7 @@ impl InlineFC {
                 base_tw,
                 &mut prev_was_space,
                 &mut items,
+                &mut fl,
             );
         }
         for &entry in entries {
@@ -1094,6 +1123,7 @@ impl InlineFC {
                         base_tw,
                         &mut prev_was_space,
                         &mut items,
+                        &mut fl,
                         0,
                     );
                 }
@@ -1110,6 +1140,7 @@ impl InlineFC {
                             base_tw,
                             &mut prev_was_space,
                             &mut items,
+                            &mut fl,
                         );
                     }
                 }
@@ -1126,6 +1157,7 @@ impl InlineFC {
                             base_tw,
                             &mut prev_was_space,
                             &mut items,
+                            &mut fl,
                         );
                     }
                 }
@@ -1145,6 +1177,7 @@ impl InlineFC {
                 base_tw,
                 &mut prev_was_space,
                 &mut items,
+                &mut fl,
             );
         }
         while matches!(
@@ -1256,7 +1289,9 @@ impl InlineFC {
                 InlineItem::InlineGap { width, .. } => {
                     line_w += width;
                 }
-                InlineItem::AbsPosAnchor { .. } | InlineItem::AbsPosPseudo { .. } => {}
+                InlineItem::AbsPosAnchor { .. }
+                | InlineItem::AbsPosPseudo { .. }
+                | InlineItem::FloatLetter { .. } => {}
             }
         }
 
@@ -1290,6 +1325,408 @@ fn merge_text_wrap(base: TextWrapStyle, own: TextWrapStyle) -> TextWrapStyle {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Tracks the `::first-letter` split for one inline run (CSS 2.1 §5.12.2, css-pseudo-4).
+///
+/// `owner` is the block container whose `::first-letter` style applies. `pending` stays true
+/// until that first letter has been styled, or until content that ends the first line's text
+/// (an image, control, inline-block, `<br>`, ...) comes first, which disables first-letter.
+#[derive(Copy, Clone, Debug, Default)]
+struct FirstLetterState {
+    owner: Option<NodeId>,
+    pending: bool,
+}
+
+impl FirstLetterState {
+    /// Builds the state for a run of `entries`, optionally preceded by `before_owner`'s inline
+    /// `::before`. The run must start the first formatted line of a block container, either
+    /// directly or through a chain of first in-flow children up to an ancestor that has a
+    /// `::first-letter` rule.
+    fn for_run(
+        ctx: &LayoutContext<'_>,
+        before_owner: Option<NodeId>,
+        entries: &[FlattenedItem],
+    ) -> Self {
+        if !ctx.styles.has_first_letters() {
+            return Self::default();
+        }
+        let block = match before_owner {
+            Some(owner) => Some(owner),
+            None => match entries.first() {
+                Some(&FlattenedItem::Node(n)) => ctx
+                    .dom
+                    .parent(n)
+                    .filter(|&p| is_first_significant_child(ctx, p, n)),
+                Some(&FlattenedItem::PseudoBefore(owner)) => Some(owner),
+                _ => None,
+            },
+        };
+        let owner = block.and_then(|b| first_letter_owner(ctx, b));
+        Self {
+            owner,
+            pending: owner.is_some(),
+        }
+    }
+
+    /// Ends first-letter eligibility: later text on this line is not styled.
+    #[inline]
+    fn block(&mut self) {
+        self.pending = false;
+    }
+
+    /// Finds the first letter in `raw`. Returns `(owner, start, end)` where `raw[start..end]` is
+    /// the first letter with its surrounding punctuation, and `raw[..start]` is the skipped leading
+    /// collapsible white space. Punctuation-only text keeps the state pending so the letter may come
+    /// from a following text node.
+    fn take_split(&mut self, raw: &str) -> Option<(NodeId, usize, usize)> {
+        let owner = self.owner?;
+        if !self.pending {
+            return None;
+        }
+        let mut start = None;
+        let mut end = raw.len();
+        let mut letter_seen = false;
+        for (idx, ch) in raw.char_indices() {
+            if start.is_none() {
+                if is_css_collapsible_space(ch) {
+                    continue;
+                }
+                if !(is_letter_unit(ch) || is_leading_punctuation(ch)) {
+                    self.pending = false;
+                    return None;
+                }
+                start = Some(idx);
+            }
+            if letter_seen {
+                if is_trailing_punctuation(ch) || is_combining_mark(ch) {
+                    continue;
+                }
+                end = idx;
+                break;
+            }
+            if is_letter_unit(ch) {
+                letter_seen = true;
+            } else if !(is_leading_punctuation(ch) || is_combining_mark(ch)) {
+                // Leading punctuation followed by a space, symbol or other non-letter: no letter.
+                self.pending = false;
+                return None;
+            }
+        }
+        let start = start?;
+        if letter_seen {
+            self.pending = false;
+        }
+        Some((owner, start, end))
+    }
+}
+
+/// Block containers that `::first-letter` can style (CSS 2.1 §5.12.2).
+#[inline]
+fn is_first_letter_container(display: Display) -> bool {
+    matches!(
+        display,
+        Display::Block | Display::ListItem | Display::InlineBlock | Display::TableCell
+    )
+}
+
+/// Returns the innermost block container at or above `start` whose `::first-letter` style applies
+/// to the first line of `start`. Only in-flow block boxes pass their first line to their parent,
+/// so atomic inlines (inline-block, table cells) stop the search.
+fn first_letter_owner(ctx: &LayoutContext<'_>, start: NodeId) -> Option<NodeId> {
+    let mut cur = start;
+    loop {
+        if ctx.dom.kind(cur) != NodeKind::Element {
+            return None;
+        }
+        let display = ctx.styles.box_style(cur).display;
+        if !is_first_letter_container(display) {
+            return None;
+        }
+        if ctx.styles.first_letter(cur).is_some() {
+            return Some(cur);
+        }
+        if !matches!(display, Display::Block | Display::ListItem) {
+            return None;
+        }
+        let parent = ctx.dom.parent(cur)?;
+        if ctx.dom.kind(parent) != NodeKind::Element
+            || !is_first_significant_child(ctx, parent, cur)
+        {
+            return None;
+        }
+        cur = parent;
+    }
+}
+
+/// `true` when `child` is the first child of `parent` that contributes to the first formatted
+/// line: every earlier sibling is whitespace, hidden, floated, out-of-flow or otherwise empty.
+fn is_first_significant_child(ctx: &LayoutContext<'_>, parent: NodeId, child: NodeId) -> bool {
+    for c in ctx.dom.children(parent) {
+        if c == child {
+            return true;
+        }
+        if contributes_to_first_line(ctx, c) {
+            return false;
+        }
+    }
+    false
+}
+
+fn contributes_to_first_line(ctx: &LayoutContext<'_>, node: NodeId) -> bool {
+    match ctx.dom.kind(node) {
+        NodeKind::Text => ctx.dom.text(node).chars().any(|c| !is_css_collapsible_space(c)),
+        NodeKind::Element => {
+            if ctx.is_not_rendered(node) {
+                return false;
+            }
+            let style = ctx.styles.box_style(node);
+            if style.is_out_of_flow_positioned() || style.float != Float::None {
+                return false;
+            }
+            let empty = ctx.dom.children(node).next().is_none();
+            let empty_inline = empty
+                && style.display == Display::Inline
+                && ctx.dom.tag(node) != TagId::Br
+                && !is_atomic_inline_element(ctx.dom, node);
+            !empty_inline
+        }
+        _ => false,
+    }
+}
+
+/// CSS collapsible white space (CSS Text 3 §4.1.1): the only characters `::first-letter` skips.
+/// `char::is_whitespace` is deliberately not used: `&nbsp;`, `&ensp;`, `&emsp;` and `&thinsp;`
+/// are content and end the first letter search.
+#[inline]
+fn is_css_collapsible_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{0C}')
+}
+
+/// Combining marks (general category M, approximated by the main combining blocks). They attach to
+/// the preceding character, so they never end a first letter.
+#[inline]
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
+}
+
+/// Typographic letter units start a first letter: letters and numbers.
+#[inline]
+fn is_letter_unit(c: char) -> bool {
+    c.is_alphabetic() || c.is_numeric()
+}
+
+/// `true` when `c` lies in one of the sorted, non-overlapping inclusive `ranges`.
+#[inline]
+fn in_ranges(ranges: &[(char, char)], c: char) -> bool {
+    ranges
+        .binary_search_by(|&(lo, hi)| {
+            if hi < c {
+                std::cmp::Ordering::Less
+            } else if lo > c {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+/// Punctuation that `::first-letter` absorbs before the letter: Ps, Pe, Pi, Pf, Po and Pd.
+#[inline]
+fn is_leading_punctuation(c: char) -> bool {
+    in_ranges(PUNCT_RANGES, c) || in_ranges(PD_RANGES, c)
+}
+
+/// Punctuation that `::first-letter` absorbs after the letter: Pe, Pi, Pf and Po. Opening (Ps) and
+/// dash (Pd) punctuation ends the trailing run.
+#[inline]
+fn is_trailing_punctuation(c: char) -> bool {
+    in_ranges(PUNCT_RANGES, c) && !in_ranges(PS_RANGES, c)
+}
+
+/// Places a floated `::first-letter` box (`text` in the letter's style, inheriting from
+/// `inherited`) at the start of a run. Its margin box sits at `(x, y)` on its float side of
+/// `max_width`, and the run's lines flow beside it through `ctx.active_floats`.
+#[allow(clippy::too_many_arguments)]
+fn place_first_letter_float(
+    ctx: &mut LayoutContext<'_>,
+    owner: NodeId,
+    inherited: css::InheritedStyle,
+    text: String,
+    x: f32,
+    y: f32,
+    max_width: f32,
+) {
+    let Some(mut pseudo) = ctx.styles.first_letter(owner).cloned() else {
+        return;
+    };
+    pseudo.inherited = inherited;
+    pseudo.content = text;
+    let side = pseudo.box_style.float;
+    let edges = BoxEdges::resolve(&pseudo.box_style, max_width);
+    let intr = measure_pseudo_intrinsic(ctx, &pseudo);
+    let outer_w = intr.max_content.min(max_width).max(intr.min_content);
+    let border_w = (outer_w - edges.margin_left - edges.margin_right).max(0.0);
+    let fx = if matches!(side, css::Float::Right) {
+        (x + max_width - outer_w).max(x)
+    } else {
+        x
+    };
+    ctx.forced_border_width = Some(border_w);
+    let saved = std::mem::take(&mut ctx.active_floats);
+    let out = layout_pseudo_box(
+        ctx,
+        &pseudo,
+        LayoutConstraints {
+            x: fx,
+            y,
+            available_width: outer_w,
+            available_height: None,
+        },
+    );
+    ctx.active_floats = saved;
+    ctx.active_floats.push(ActiveFloat {
+        side,
+        left: out.border_box[0] - edges.margin_left,
+        right: out.border_box[0] + out.border_box[2] + edges.margin_right,
+        top: out.border_box[1] - edges.margin_top,
+        bottom: out.border_box[1] + out.border_box[3] + out.margin_bottom,
+    });
+}
+
+/// Emits `raw` as ordinary text styled by `inh`, with the given decoration and wrapping.
+#[allow(clippy::too_many_arguments)]
+fn tokenize_styled_text(
+    ctx: &LayoutContext<'_>,
+    node: NodeId,
+    raw: &str,
+    inh: &css::InheritedStyle,
+    decor: InlineBoxDecor,
+    dec: TextDecoration,
+    tw: TextWrapStyle,
+    v_align: VerticalAlign,
+    prev_was_space: &mut bool,
+    out: &mut Vec<InlineItem>,
+) {
+    let transformed = apply_text_transform(raw, inh.text_transform, *prev_was_space);
+    tokenize_text_into_items(
+        ctx,
+        node,
+        &transformed,
+        FontId::from_inherited(inh),
+        inh.font_size.max(1.0),
+        inh.line_height,
+        inh.color,
+        dec,
+        decor,
+        inh.visibility == Visibility::Visible,
+        matches!(inh.white_space, WhiteSpace::NoWrap | WhiteSpace::Pre),
+        matches!(inh.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap),
+        tw,
+        v_align,
+        prev_was_space,
+        out,
+    );
+}
+
+/// Emits text whose style is `inh`, splitting off the first letter as a `::first-letter` box
+/// when `fl` still has one pending.
+#[allow(clippy::too_many_arguments)]
+fn tokenize_with_first_letter(
+    ctx: &LayoutContext<'_>,
+    node: NodeId,
+    raw: &str,
+    inh: &css::InheritedStyle,
+    decor: InlineBoxDecor,
+    dec: TextDecoration,
+    tw: TextWrapStyle,
+    v_align: VerticalAlign,
+    max_width: f32,
+    prev_was_space: &mut bool,
+    out: &mut Vec<InlineItem>,
+    fl: Option<&mut FirstLetterState>,
+) {
+    let Some((owner, start, end)) = fl.and_then(|state| state.take_split(raw)) else {
+        tokenize_styled_text(ctx, node, raw, inh, decor, dec, tw, v_align, prev_was_space, out);
+        return;
+    };
+    if start > 0 {
+        tokenize_styled_text(
+            ctx,
+            node,
+            &raw[..start],
+            inh,
+            decor,
+            dec,
+            tw,
+            v_align,
+            prev_was_space,
+            out,
+        );
+    }
+    match ctx.styles.first_letter(owner) {
+        Some(style) if style.box_style.float != css::Float::None => {
+            out.push(InlineItem::FloatLetter {
+                owner,
+                inherited: ctx.styles.first_letter_inherited(owner, inh).unwrap_or(*inh),
+                text: raw[start..end].to_string(),
+            });
+        }
+        Some(style) => {
+            // The letter inherits from the element that contains it (`inh`), not the block.
+            let mut letter = style.clone();
+            if let Some(inherited) = ctx.styles.first_letter_inherited(owner, inh) {
+                letter.inherited = inherited;
+            }
+            emit_inline_box(
+                ctx,
+                node,
+                &letter,
+                &raw[start..end],
+                max_width,
+                decor,
+                dec,
+                tw,
+                prev_was_space,
+                out,
+                None,
+            );
+        }
+        None => tokenize_styled_text(
+            ctx,
+            node,
+            &raw[start..end],
+            inh,
+            decor,
+            dec,
+            tw,
+            v_align,
+            prev_was_space,
+            out,
+        ),
+    }
+    if end < raw.len() {
+        tokenize_styled_text(
+            ctx,
+            node,
+            &raw[end..],
+            inh,
+            decor,
+            dec,
+            tw,
+            v_align,
+            prev_was_space,
+            out,
+        );
+    }
+}
+
 fn collect_inline_items(
     ctx: &LayoutContext<'_>,
     node: NodeId,
@@ -1299,6 +1736,7 @@ fn collect_inline_items(
     inherited_tw: TextWrapStyle,
     prev_was_space: &mut bool,
     out: &mut Vec<InlineItem>,
+    fl: &mut FirstLetterState,
     depth: u32,
 ) {
     if depth >= MAX_LAYOUT_DEPTH || ctx.is_not_rendered(node) {
@@ -1312,13 +1750,6 @@ fn collect_inline_items(
                 return;
             }
             let inh = ctx.styles.inherited(node);
-            let font_id = FontId::from_inherited(inh);
-            let font_size = inh.font_size.max(1.0);
-            let line_height = inh.line_height;
-            let color = inh.color;
-            let visible = inh.visibility == Visibility::Visible;
-            let preserve_ws = matches!(inh.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap);
-            let nowrap = matches!(inh.white_space, WhiteSpace::NoWrap | WhiteSpace::Pre);
             let dec = if inh.text_decoration != TextDecoration::None {
                 inh.text_decoration
             } else {
@@ -1329,25 +1760,19 @@ fn collect_inline_items(
                 .parent(node)
                 .map(|p| ctx.styles.box_style(p).vertical_align)
                 .unwrap_or(VerticalAlign::Baseline);
-
-            let transformed = apply_text_transform(raw, inh.text_transform, *prev_was_space);
-            tokenize_text_into_items(
+            tokenize_with_first_letter(
                 ctx,
                 node,
-                &transformed,
-                font_id,
-                font_size,
-                line_height,
-                color,
-                dec,
+                raw,
+                inh,
                 inherited_decor,
-                visible,
-                nowrap,
-                preserve_ws,
+                dec,
                 inherited_tw,
                 v_align,
+                max_width,
                 prev_was_space,
                 out,
+                Some(&mut *fl),
             );
         }
         NodeKind::Element => {
@@ -1365,6 +1790,7 @@ fn collect_inline_items(
             }
 
             if tag == TagId::Br {
+                fl.block();
                 out.push(InlineItem::LineBreak {
                     line_height: inh.line_height,
                 });
@@ -1385,6 +1811,7 @@ fn collect_inline_items(
                         tw,
                         prev_was_space,
                         out,
+                        fl,
                     );
                 }
                 for child in ctx.dom.children(node) {
@@ -1397,6 +1824,7 @@ fn collect_inline_items(
                         tw,
                         prev_was_space,
                         out,
+                        fl,
                         depth + 1,
                     );
                 }
@@ -1412,12 +1840,14 @@ fn collect_inline_items(
                         tw,
                         prev_was_space,
                         out,
+                        fl,
                     );
                 }
                 return;
             }
 
             if crate::controls::is_renderable_image_object(ctx, node) {
+                fl.block();
                 let edges = BoxEdges::resolve(style, max_width);
                 let (w, h) = measure_image(ctx, node, max_width);
                 let is_block = matches!(
@@ -1447,6 +1877,7 @@ fn collect_inline_items(
             if is_atomic_inline_element(ctx.dom, node)
                 && !(tag == TagId::Button && style.display == Display::InlineFlex)
             {
+                fl.block();
                 let edges = BoxEdges::resolve(style, max_width);
                 if tag == TagId::Img {
                     let (w, h) = measure_image(ctx, node, max_width);
@@ -1492,6 +1923,7 @@ fn collect_inline_items(
                 style.display,
                 Display::InlineBlock | Display::InlineFlex | Display::InlineGrid
             ) {
+                fl.block();
                 let edges = BoxEdges::resolve(style, max_width);
                 let explicit_w = if max_width > 0.0 {
                     style.width.resolve(max_width)
@@ -1620,6 +2052,7 @@ fn collect_inline_items(
                     tw,
                     prev_was_space,
                     out,
+                    fl,
                 );
             }
 
@@ -1633,6 +2066,7 @@ fn collect_inline_items(
                     tw,
                     prev_was_space,
                     out,
+                    fl,
                     depth + 1,
                 );
             }
@@ -1649,6 +2083,7 @@ fn collect_inline_items(
                     tw,
                     prev_was_space,
                     out,
+                    fl,
                 );
             }
 
@@ -1683,6 +2118,7 @@ fn emit_pseudo_inline_items(
     inherited_tw: TextWrapStyle,
     prev_was_space: &mut bool,
     out: &mut Vec<InlineItem>,
+    fl: &mut FirstLetterState,
 ) {
     if !is_pseudo_rendered(pseudo) || pseudo.box_style.opacity == 0 {
         return;
@@ -1699,6 +2135,7 @@ fn emit_pseudo_inline_items(
         style.display,
         Display::InlineBlock | Display::InlineFlex | Display::InlineGrid
     ) {
+        fl.block();
         let edges = BoxEdges::resolve(style, max_width);
         let intr = measure_pseudo_intrinsic(ctx, pseudo);
         let raw_w = (intr.max_content - edges.margin_left - edges.margin_right).max(0.0);
@@ -1717,15 +2154,40 @@ fn emit_pseudo_inline_items(
         *prev_was_space = false;
         return;
     }
+    emit_inline_box(
+        ctx,
+        node,
+        pseudo,
+        &pseudo.content,
+        max_width,
+        inherited_decor,
+        inherited_dec,
+        inherited_tw,
+        prev_was_space,
+        out,
+        Some(fl),
+    );
+}
 
+/// Emits an inline-level box for `pseudo` (margin/padding/border gaps around its text `content`).
+/// `fl` is `Some` when the content may contain the first letter of the line.
+#[allow(clippy::too_many_arguments)]
+fn emit_inline_box(
+    ctx: &LayoutContext<'_>,
+    node: NodeId,
+    pseudo: &css::PseudoElementStyle,
+    content: &str,
+    max_width: f32,
+    inherited_decor: InlineBoxDecor,
+    inherited_dec: TextDecoration,
+    inherited_tw: TextWrapStyle,
+    prev_was_space: &mut bool,
+    out: &mut Vec<InlineItem>,
+    fl: Option<&mut FirstLetterState>,
+) {
+    let style = &pseudo.box_style;
     let inh = &pseudo.inherited;
-    let font_id = FontId::from_inherited(inh);
     let font_size = inh.font_size.max(1.0);
-    let line_height = inh.line_height;
-    let color = inh.color;
-    let visible = inh.visibility == Visibility::Visible;
-    let preserve_ws = matches!(inh.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap);
-    let nowrap = matches!(inh.white_space, WhiteSpace::NoWrap | WhiteSpace::Pre);
     let edges = BoxEdges::resolve(style, max_width);
     let bg = if !style.background_color.is_transparent() {
         apply_opacity(style.background_color, style.opacity)
@@ -1775,26 +2237,20 @@ fn emit_pseudo_inline_items(
             decor,
         });
     }
-    if !pseudo.content.is_empty() {
-        let transformed =
-            apply_text_transform(&pseudo.content, inh.text_transform, *prev_was_space);
-        tokenize_text_into_items(
+    if !content.is_empty() {
+        tokenize_with_first_letter(
             ctx,
             node,
-            &transformed,
-            font_id,
-            font_size,
-            line_height,
-            color,
-            dec,
+            content,
+            inh,
             decor,
-            visible,
-            nowrap,
-            preserve_ws,
+            dec,
             inherited_tw,
             style.vertical_align,
+            max_width,
             prev_was_space,
             out,
+            fl,
         );
     }
     if right_pb > 0.0 {
@@ -2595,7 +3051,7 @@ fn place_and_paint_line(
             InlineItem::InlineGap { width, .. } => {
                 line_w += *width;
             }
-            InlineItem::AbsPosAnchor { .. } | InlineItem::AbsPosPseudo { .. } => {}
+            InlineItem::AbsPosAnchor { .. } | InlineItem::AbsPosPseudo { .. } | InlineItem::FloatLetter { .. } => {}
         }
     }
 
@@ -3001,6 +3457,10 @@ fn place_and_paint_line(
                 abs_anchors.push((*node_id, cur_x, y));
                 i += 1;
             }
+            InlineItem::FloatLetter { .. } => {
+                // Floated letters are placed before line breaking and never reach a line.
+                i += 1;
+            }
             InlineItem::AbsPosPseudo { owner, is_before } => {
                 let pseudo_opt = if *is_before {
                     ctx.styles.before(*owner).cloned()
@@ -3119,3 +3579,308 @@ fn resolve_enclosing_inline_owner(
         cur
     })
 }
+
+/// Unicode 15.0.0 general categories Ps, Pe, Pi, Pf, Po (sorted, inclusive ranges).
+const PUNCT_RANGES: &[(char, char)] = &[
+    ('\u{0021}', '\u{0023}'),
+    ('\u{0025}', '\u{002A}'),
+    ('\u{002C}', '\u{002C}'),
+    ('\u{002E}', '\u{002F}'),
+    ('\u{003A}', '\u{003B}'),
+    ('\u{003F}', '\u{0040}'),
+    ('\u{005B}', '\u{005D}'),
+    ('\u{007B}', '\u{007B}'),
+    ('\u{007D}', '\u{007D}'),
+    ('\u{00A1}', '\u{00A1}'),
+    ('\u{00A7}', '\u{00A7}'),
+    ('\u{00AB}', '\u{00AB}'),
+    ('\u{00B6}', '\u{00B7}'),
+    ('\u{00BB}', '\u{00BB}'),
+    ('\u{00BF}', '\u{00BF}'),
+    ('\u{037E}', '\u{037E}'),
+    ('\u{0387}', '\u{0387}'),
+    ('\u{055A}', '\u{055F}'),
+    ('\u{0589}', '\u{0589}'),
+    ('\u{05C0}', '\u{05C0}'),
+    ('\u{05C3}', '\u{05C3}'),
+    ('\u{05C6}', '\u{05C6}'),
+    ('\u{05F3}', '\u{05F4}'),
+    ('\u{0609}', '\u{060A}'),
+    ('\u{060C}', '\u{060D}'),
+    ('\u{061B}', '\u{061B}'),
+    ('\u{061D}', '\u{061F}'),
+    ('\u{066A}', '\u{066D}'),
+    ('\u{06D4}', '\u{06D4}'),
+    ('\u{0700}', '\u{070D}'),
+    ('\u{07F7}', '\u{07F9}'),
+    ('\u{0830}', '\u{083E}'),
+    ('\u{085E}', '\u{085E}'),
+    ('\u{0964}', '\u{0965}'),
+    ('\u{0970}', '\u{0970}'),
+    ('\u{09FD}', '\u{09FD}'),
+    ('\u{0A76}', '\u{0A76}'),
+    ('\u{0AF0}', '\u{0AF0}'),
+    ('\u{0C77}', '\u{0C77}'),
+    ('\u{0C84}', '\u{0C84}'),
+    ('\u{0DF4}', '\u{0DF4}'),
+    ('\u{0E4F}', '\u{0E4F}'),
+    ('\u{0E5A}', '\u{0E5B}'),
+    ('\u{0F04}', '\u{0F12}'),
+    ('\u{0F14}', '\u{0F14}'),
+    ('\u{0F3A}', '\u{0F3D}'),
+    ('\u{0F85}', '\u{0F85}'),
+    ('\u{0FD0}', '\u{0FD4}'),
+    ('\u{0FD9}', '\u{0FDA}'),
+    ('\u{104A}', '\u{104F}'),
+    ('\u{10FB}', '\u{10FB}'),
+    ('\u{1360}', '\u{1368}'),
+    ('\u{166E}', '\u{166E}'),
+    ('\u{169B}', '\u{169C}'),
+    ('\u{16EB}', '\u{16ED}'),
+    ('\u{1735}', '\u{1736}'),
+    ('\u{17D4}', '\u{17D6}'),
+    ('\u{17D8}', '\u{17DA}'),
+    ('\u{1800}', '\u{1805}'),
+    ('\u{1807}', '\u{180A}'),
+    ('\u{1944}', '\u{1945}'),
+    ('\u{1A1E}', '\u{1A1F}'),
+    ('\u{1AA0}', '\u{1AA6}'),
+    ('\u{1AA8}', '\u{1AAD}'),
+    ('\u{1B5A}', '\u{1B60}'),
+    ('\u{1B7D}', '\u{1B7E}'),
+    ('\u{1BFC}', '\u{1BFF}'),
+    ('\u{1C3B}', '\u{1C3F}'),
+    ('\u{1C7E}', '\u{1C7F}'),
+    ('\u{1CC0}', '\u{1CC7}'),
+    ('\u{1CD3}', '\u{1CD3}'),
+    ('\u{2016}', '\u{2027}'),
+    ('\u{2030}', '\u{203E}'),
+    ('\u{2041}', '\u{2043}'),
+    ('\u{2045}', '\u{2051}'),
+    ('\u{2053}', '\u{2053}'),
+    ('\u{2055}', '\u{205E}'),
+    ('\u{207D}', '\u{207E}'),
+    ('\u{208D}', '\u{208E}'),
+    ('\u{2308}', '\u{230B}'),
+    ('\u{2329}', '\u{232A}'),
+    ('\u{2768}', '\u{2775}'),
+    ('\u{27C5}', '\u{27C6}'),
+    ('\u{27E6}', '\u{27EF}'),
+    ('\u{2983}', '\u{2998}'),
+    ('\u{29D8}', '\u{29DB}'),
+    ('\u{29FC}', '\u{29FD}'),
+    ('\u{2CF9}', '\u{2CFC}'),
+    ('\u{2CFE}', '\u{2CFF}'),
+    ('\u{2D70}', '\u{2D70}'),
+    ('\u{2E00}', '\u{2E16}'),
+    ('\u{2E18}', '\u{2E19}'),
+    ('\u{2E1B}', '\u{2E2E}'),
+    ('\u{2E30}', '\u{2E39}'),
+    ('\u{2E3C}', '\u{2E3F}'),
+    ('\u{2E41}', '\u{2E4F}'),
+    ('\u{2E52}', '\u{2E5C}'),
+    ('\u{3001}', '\u{3003}'),
+    ('\u{3008}', '\u{3011}'),
+    ('\u{3014}', '\u{301B}'),
+    ('\u{301D}', '\u{301F}'),
+    ('\u{303D}', '\u{303D}'),
+    ('\u{30FB}', '\u{30FB}'),
+    ('\u{A4FE}', '\u{A4FF}'),
+    ('\u{A60D}', '\u{A60F}'),
+    ('\u{A673}', '\u{A673}'),
+    ('\u{A67E}', '\u{A67E}'),
+    ('\u{A6F2}', '\u{A6F7}'),
+    ('\u{A874}', '\u{A877}'),
+    ('\u{A8CE}', '\u{A8CF}'),
+    ('\u{A8F8}', '\u{A8FA}'),
+    ('\u{A8FC}', '\u{A8FC}'),
+    ('\u{A92E}', '\u{A92F}'),
+    ('\u{A95F}', '\u{A95F}'),
+    ('\u{A9C1}', '\u{A9CD}'),
+    ('\u{A9DE}', '\u{A9DF}'),
+    ('\u{AA5C}', '\u{AA5F}'),
+    ('\u{AADE}', '\u{AADF}'),
+    ('\u{AAF0}', '\u{AAF1}'),
+    ('\u{ABEB}', '\u{ABEB}'),
+    ('\u{FD3E}', '\u{FD3F}'),
+    ('\u{FE10}', '\u{FE19}'),
+    ('\u{FE30}', '\u{FE30}'),
+    ('\u{FE35}', '\u{FE4C}'),
+    ('\u{FE50}', '\u{FE52}'),
+    ('\u{FE54}', '\u{FE57}'),
+    ('\u{FE59}', '\u{FE61}'),
+    ('\u{FE68}', '\u{FE68}'),
+    ('\u{FE6A}', '\u{FE6B}'),
+    ('\u{FF01}', '\u{FF03}'),
+    ('\u{FF05}', '\u{FF0A}'),
+    ('\u{FF0C}', '\u{FF0C}'),
+    ('\u{FF0E}', '\u{FF0F}'),
+    ('\u{FF1A}', '\u{FF1B}'),
+    ('\u{FF1F}', '\u{FF20}'),
+    ('\u{FF3B}', '\u{FF3D}'),
+    ('\u{FF5B}', '\u{FF5B}'),
+    ('\u{FF5D}', '\u{FF5D}'),
+    ('\u{FF5F}', '\u{FF65}'),
+    ('\u{10100}', '\u{10102}'),
+    ('\u{1039F}', '\u{1039F}'),
+    ('\u{103D0}', '\u{103D0}'),
+    ('\u{1056F}', '\u{1056F}'),
+    ('\u{10857}', '\u{10857}'),
+    ('\u{1091F}', '\u{1091F}'),
+    ('\u{1093F}', '\u{1093F}'),
+    ('\u{10A50}', '\u{10A58}'),
+    ('\u{10A7F}', '\u{10A7F}'),
+    ('\u{10AF0}', '\u{10AF6}'),
+    ('\u{10B39}', '\u{10B3F}'),
+    ('\u{10B99}', '\u{10B9C}'),
+    ('\u{10F55}', '\u{10F59}'),
+    ('\u{10F86}', '\u{10F89}'),
+    ('\u{11047}', '\u{1104D}'),
+    ('\u{110BB}', '\u{110BC}'),
+    ('\u{110BE}', '\u{110C1}'),
+    ('\u{11140}', '\u{11143}'),
+    ('\u{11174}', '\u{11175}'),
+    ('\u{111C5}', '\u{111C8}'),
+    ('\u{111CD}', '\u{111CD}'),
+    ('\u{111DB}', '\u{111DB}'),
+    ('\u{111DD}', '\u{111DF}'),
+    ('\u{11238}', '\u{1123D}'),
+    ('\u{112A9}', '\u{112A9}'),
+    ('\u{1144B}', '\u{1144F}'),
+    ('\u{1145A}', '\u{1145B}'),
+    ('\u{1145D}', '\u{1145D}'),
+    ('\u{114C6}', '\u{114C6}'),
+    ('\u{115C1}', '\u{115D7}'),
+    ('\u{11641}', '\u{11643}'),
+    ('\u{11660}', '\u{1166C}'),
+    ('\u{116B9}', '\u{116B9}'),
+    ('\u{1173C}', '\u{1173E}'),
+    ('\u{1183B}', '\u{1183B}'),
+    ('\u{11944}', '\u{11946}'),
+    ('\u{119E2}', '\u{119E2}'),
+    ('\u{11A3F}', '\u{11A46}'),
+    ('\u{11A9A}', '\u{11A9C}'),
+    ('\u{11A9E}', '\u{11AA2}'),
+    ('\u{11B00}', '\u{11B09}'),
+    ('\u{11C41}', '\u{11C45}'),
+    ('\u{11C70}', '\u{11C71}'),
+    ('\u{11EF7}', '\u{11EF8}'),
+    ('\u{11F43}', '\u{11F4F}'),
+    ('\u{11FFF}', '\u{11FFF}'),
+    ('\u{12470}', '\u{12474}'),
+    ('\u{12FF1}', '\u{12FF2}'),
+    ('\u{16A6E}', '\u{16A6F}'),
+    ('\u{16AF5}', '\u{16AF5}'),
+    ('\u{16B37}', '\u{16B3B}'),
+    ('\u{16B44}', '\u{16B44}'),
+    ('\u{16E97}', '\u{16E9A}'),
+    ('\u{16FE2}', '\u{16FE2}'),
+    ('\u{1BC9F}', '\u{1BC9F}'),
+    ('\u{1DA87}', '\u{1DA8B}'),
+    ('\u{1E95E}', '\u{1E95F}'),
+];
+
+/// Unicode 15.0.0 general category Ps (sorted, inclusive ranges).
+const PS_RANGES: &[(char, char)] = &[
+    ('\u{0028}', '\u{0028}'),
+    ('\u{005B}', '\u{005B}'),
+    ('\u{007B}', '\u{007B}'),
+    ('\u{0F3A}', '\u{0F3A}'),
+    ('\u{0F3C}', '\u{0F3C}'),
+    ('\u{169B}', '\u{169B}'),
+    ('\u{201A}', '\u{201A}'),
+    ('\u{201E}', '\u{201E}'),
+    ('\u{2045}', '\u{2045}'),
+    ('\u{207D}', '\u{207D}'),
+    ('\u{208D}', '\u{208D}'),
+    ('\u{2308}', '\u{2308}'),
+    ('\u{230A}', '\u{230A}'),
+    ('\u{2329}', '\u{2329}'),
+    ('\u{2768}', '\u{2768}'),
+    ('\u{276A}', '\u{276A}'),
+    ('\u{276C}', '\u{276C}'),
+    ('\u{276E}', '\u{276E}'),
+    ('\u{2770}', '\u{2770}'),
+    ('\u{2772}', '\u{2772}'),
+    ('\u{2774}', '\u{2774}'),
+    ('\u{27C5}', '\u{27C5}'),
+    ('\u{27E6}', '\u{27E6}'),
+    ('\u{27E8}', '\u{27E8}'),
+    ('\u{27EA}', '\u{27EA}'),
+    ('\u{27EC}', '\u{27EC}'),
+    ('\u{27EE}', '\u{27EE}'),
+    ('\u{2983}', '\u{2983}'),
+    ('\u{2985}', '\u{2985}'),
+    ('\u{2987}', '\u{2987}'),
+    ('\u{2989}', '\u{2989}'),
+    ('\u{298B}', '\u{298B}'),
+    ('\u{298D}', '\u{298D}'),
+    ('\u{298F}', '\u{298F}'),
+    ('\u{2991}', '\u{2991}'),
+    ('\u{2993}', '\u{2993}'),
+    ('\u{2995}', '\u{2995}'),
+    ('\u{2997}', '\u{2997}'),
+    ('\u{29D8}', '\u{29D8}'),
+    ('\u{29DA}', '\u{29DA}'),
+    ('\u{29FC}', '\u{29FC}'),
+    ('\u{2E22}', '\u{2E22}'),
+    ('\u{2E24}', '\u{2E24}'),
+    ('\u{2E26}', '\u{2E26}'),
+    ('\u{2E28}', '\u{2E28}'),
+    ('\u{2E42}', '\u{2E42}'),
+    ('\u{2E55}', '\u{2E55}'),
+    ('\u{2E57}', '\u{2E57}'),
+    ('\u{2E59}', '\u{2E59}'),
+    ('\u{2E5B}', '\u{2E5B}'),
+    ('\u{3008}', '\u{3008}'),
+    ('\u{300A}', '\u{300A}'),
+    ('\u{300C}', '\u{300C}'),
+    ('\u{300E}', '\u{300E}'),
+    ('\u{3010}', '\u{3010}'),
+    ('\u{3014}', '\u{3014}'),
+    ('\u{3016}', '\u{3016}'),
+    ('\u{3018}', '\u{3018}'),
+    ('\u{301A}', '\u{301A}'),
+    ('\u{301D}', '\u{301D}'),
+    ('\u{FD3F}', '\u{FD3F}'),
+    ('\u{FE17}', '\u{FE17}'),
+    ('\u{FE35}', '\u{FE35}'),
+    ('\u{FE37}', '\u{FE37}'),
+    ('\u{FE39}', '\u{FE39}'),
+    ('\u{FE3B}', '\u{FE3B}'),
+    ('\u{FE3D}', '\u{FE3D}'),
+    ('\u{FE3F}', '\u{FE3F}'),
+    ('\u{FE41}', '\u{FE41}'),
+    ('\u{FE43}', '\u{FE43}'),
+    ('\u{FE47}', '\u{FE47}'),
+    ('\u{FE59}', '\u{FE59}'),
+    ('\u{FE5B}', '\u{FE5B}'),
+    ('\u{FE5D}', '\u{FE5D}'),
+    ('\u{FF08}', '\u{FF08}'),
+    ('\u{FF3B}', '\u{FF3B}'),
+    ('\u{FF5B}', '\u{FF5B}'),
+    ('\u{FF5F}', '\u{FF5F}'),
+    ('\u{FF62}', '\u{FF62}'),
+];
+/// Unicode 15.0.0 general category Pd (sorted, inclusive ranges).
+const PD_RANGES: &[(char, char)] = &[
+    ('\u{002D}', '\u{002D}'),
+    ('\u{058A}', '\u{058A}'),
+    ('\u{05BE}', '\u{05BE}'),
+    ('\u{1400}', '\u{1400}'),
+    ('\u{1806}', '\u{1806}'),
+    ('\u{2010}', '\u{2015}'),
+    ('\u{2E17}', '\u{2E17}'),
+    ('\u{2E1A}', '\u{2E1A}'),
+    ('\u{2E3A}', '\u{2E3B}'),
+    ('\u{2E40}', '\u{2E40}'),
+    ('\u{2E5D}', '\u{2E5D}'),
+    ('\u{301C}', '\u{301C}'),
+    ('\u{3030}', '\u{3030}'),
+    ('\u{30A0}', '\u{30A0}'),
+    ('\u{FE31}', '\u{FE32}'),
+    ('\u{FE58}', '\u{FE58}'),
+    ('\u{FE63}', '\u{FE63}'),
+    ('\u{FF0D}', '\u{FF0D}'),
+    ('\u{10EAD}', '\u{10EAD}'),
+];

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use core_arena::NodeId;
 
-use crate::properties::GridLineSpec;
+use crate::properties::{GridLineSpec, PropertyValue};
 
 /// RGBA color stored in 4 bytes (`#[repr(C)]`).
 #[repr(C)]
@@ -1152,7 +1152,17 @@ impl StyleStats {
     }
 }
 
-/// Computed style and generated text for a `::before` or `::after` pseudo-element.
+/// Winning `::first-letter` declarations for one block container. Layout re-applies them over the
+/// inherited style of the element that actually holds the first letter (CSS pseudo-4: the letter
+/// inherits from its innermost containing element, not necessarily the block).
+#[derive(Clone, Debug)]
+pub struct FirstLetterDecls {
+    pub values: Vec<PropertyValue>,
+    pub root_font_size: f32,
+    pub viewport: Viewport,
+}
+
+/// Computed style and generated text for a `::before`, `::after` or `::first-letter` pseudo-element.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PseudoElementStyle {
     pub content: String,
@@ -1453,6 +1463,12 @@ pub struct StyleTable {
     pub before_styles: HashMap<NodeId, PseudoElementStyle>,
     /// Sparse side-table for generated `::after` pseudo-elements.
     pub after_styles: HashMap<NodeId, PseudoElementStyle>,
+    /// Sparse side-table for `::first-letter` styles, keyed by the originating block container.
+    /// Only the style is carried (`content` is empty); layout splits the first letter out of the
+    /// text it applies to.
+    pub first_letter_styles: HashMap<NodeId, PseudoElementStyle>,
+    /// Declarations behind `first_letter_styles`, for re-resolving the letter's inheritance.
+    pub first_letter_decls: HashMap<NodeId, FirstLetterDecls>,
     /// Sparse side-table for `background-image` / `size` / `position` / `repeat`.
     pub backgrounds: HashMap<NodeId, BackgroundStyle>,
     /// Sparse side-table for CSS `quotes`.
@@ -1495,6 +1511,8 @@ impl StyleTable {
             z_indices: HashMap::new(),
             before_styles: HashMap::new(),
             after_styles: HashMap::new(),
+            first_letter_styles: HashMap::new(),
+            first_letter_decls: HashMap::new(),
             backgrounds: HashMap::new(),
             quotes: HashMap::new(),
             text_decorations: HashMap::new(),
@@ -1711,6 +1729,29 @@ impl StyleTable {
     #[inline]
     pub fn after(&self, id: NodeId) -> Option<&PseudoElementStyle> {
         self.after_styles.get(&id)
+    }
+
+    /// Returns the `::first-letter` style originating at block container `id`, if any.
+    #[inline]
+    pub fn first_letter(&self, id: NodeId) -> Option<&PseudoElementStyle> {
+        self.first_letter_styles.get(&id)
+    }
+
+    /// Inherited style of a `::first-letter` box whose letter sits in an element styled by
+    /// `containing`: the block's `::first-letter` declarations applied over that element.
+    pub fn first_letter_inherited(
+        &self,
+        owner: NodeId,
+        containing: &InheritedStyle,
+    ) -> Option<InheritedStyle> {
+        let decls = self.first_letter_decls.get(&owner)?;
+        Some(crate::cascade::resolve_first_letter_inherited(decls, *containing))
+    }
+
+    /// `true` when at least one `::first-letter` style exists in the document.
+    #[inline]
+    pub fn has_first_letters(&self) -> bool {
+        !self.first_letter_styles.is_empty()
     }
 
     /// Returns the background-image/size/position/repeat style for `id`, if any.
@@ -2031,7 +2072,9 @@ impl StyleTable {
                 * (std::mem::size_of::<NodeId>() + std::mem::size_of::<Transform2D>())
             + self.z_indices.capacity()
                 * (std::mem::size_of::<NodeId>() + std::mem::size_of::<i32>())
-            + (self.before_styles.capacity() + self.after_styles.capacity())
+            + (self.before_styles.capacity()
+                + self.after_styles.capacity()
+                + self.first_letter_styles.capacity())
                 * (std::mem::size_of::<NodeId>() + std::mem::size_of::<PseudoElementStyle>())
             + self.box_alignments.capacity()
                 * (std::mem::size_of::<NodeId>() + std::mem::size_of::<BoxAlignmentStyle>())

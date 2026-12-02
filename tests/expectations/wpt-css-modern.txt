@@ -144,7 +144,7 @@ FAIL css-backgrounds/background-clip/clip-text-text-emphasis.html
 PASS css-backgrounds/background-clip/clip-text-transform.html
 FAIL css-backgrounds/background-clip_padding-box.html
 PASS css-backgrounds/background-color-body-propagation-001.html
-FAIL css-backgrounds/background-color-body-propagation-002.html
+PASS css-backgrounds/background-color-body-propagation-002.html
 FAIL css-backgrounds/background-color-body-propagation-003.html
 PASS css-backgrounds/background-color-body-propagation-008.html
 PASS css-backgrounds/background-color-body-propagation-009.html
@@ -499,7 +499,7 @@ FAIL css-backgrounds/box-shadow-radius-001.html
 FAIL css-backgrounds/box-shadow-radius-002.html
 PASS css-backgrounds/box-shadow-radius-generated.html
 PASS css-backgrounds/box-shadow-svg-root-fixed-position.html
-FAIL css-backgrounds/box-shadow-table-border-collapse-001.html
+PASS css-backgrounds/box-shadow-table-border-collapse-001.html
 PASS css-backgrounds/box-shadow-table-row-display.html
 PASS css-backgrounds/box-shadow/block-in-inline-fragmentation-001.html
 PASS css-backgrounds/box-shadow/box-shadow-table-row-display.html
@@ -564,8 +564,8 @@ FAIL css-display/display-contents-dynamic-flex-002-none.html
 FAIL css-display/display-contents-dynamic-flex-003-inline.html
 FAIL css-display/display-contents-dynamic-flex-003-none.html
 PASS css-display/display-contents-dynamic-generated-content-fieldset-001.html
-FAIL css-display/display-contents-dynamic-inline-flex-001-inline.html
-FAIL css-display/display-contents-dynamic-inline-flex-001-none.html
+PASS css-display/display-contents-dynamic-inline-flex-001-inline.html
+PASS css-display/display-contents-dynamic-inline-flex-001-none.html
 PASS css-display/display-contents-dynamic-inline-parent-style.html
 FAIL css-display/display-contents-dynamic-list-001-inline.html
 FAIL css-display/display-contents-dynamic-list-001-none.html
@@ -579,7 +579,7 @@ FAIL css-display/display-contents-dynamic-table-002-none.html
 PASS css-display/display-contents-fieldset-002.html
 PASS css-display/display-contents-fieldset-nested-legend.html
 PASS css-display/display-contents-fieldset.html
-FAIL css-display/display-contents-first-letter-001.html
+PASS css-display/display-contents-first-letter-001.html
 PASS css-display/display-contents-first-letter-002.html
 FAIL css-display/display-contents-first-line-001.html
 PASS css-display/display-contents-first-line-002.html
@@ -589,7 +589,7 @@ FAIL css-display/display-contents-flex-003.html
 PASS css-display/display-contents-float-001.html
 PASS css-display/display-contents-inline-001.html
 PASS css-display/display-contents-inline-002.html
-FAIL css-display/display-contents-inline-flex-001.html
+PASS css-display/display-contents-inline-flex-001.html
 PASS css-display/display-contents-line-height.html
 FAIL css-display/display-contents-list-001.html
 PASS css-display/display-contents-multicol-001.html
@@ -1035,8 +1035,8 @@ PASS css-flexbox/flexbox-items-as-stacking-contexts-003.html
 FAIL css-flexbox/flexbox-justify-content-horiz-001a.xhtml
 FAIL css-flexbox/flexbox-justify-content-horiz-001b.xhtml
 FAIL css-flexbox/flexbox-justify-content-horiz-002.xhtml
-FAIL css-flexbox/flexbox-justify-content-horiz-003.xhtml
-FAIL css-flexbox/flexbox-justify-content-horiz-004.xhtml
+PASS css-flexbox/flexbox-justify-content-horiz-003.xhtml
+PASS css-flexbox/flexbox-justify-content-horiz-004.xhtml
 FAIL css-flexbox/flexbox-justify-content-horiz-005.xhtml
 FAIL css-flexbox/flexbox-justify-content-horiz-006.xhtml
 FAIL css-flexbox/flexbox-justify-content-vert-001a.xhtml
@@ -1069,7 +1069,7 @@ PASS css-flexbox/flexbox-min-width-auto-002a.html
 FAIL css-flexbox/flexbox-min-width-auto-002b.html
 FAIL css-flexbox/flexbox-min-width-auto-002c.html
 PASS css-flexbox/flexbox-min-width-auto-003.html
-FAIL css-flexbox/flexbox-min-width-auto-004.html
+PASS css-flexbox/flexbox-min-width-auto-004.html
 FAIL css-flexbox/flexbox-min-width-auto-005.html
 FAIL css-flexbox/flexbox-min-width-auto-006.html
 PASS css-flexbox/flexbox-order-only-flexitems.html
@@ -1153,7 +1153,7 @@ PASS css-flexbox/flexbox_columns-flexitems-2.html
 PASS css-flexbox/flexbox_columns-flexitems.html
 PASS css-flexbox/flexbox_direction-column-reverse.html
 PASS css-flexbox/flexbox_direction-column.html
-FAIL css-flexbox/flexbox_direction-row-reverse.html
+PASS css-flexbox/flexbox_direction-row-reverse.html
 PASS css-flexbox/flexbox_display.html
 PASS css-flexbox/flexbox_fbfc.html
 FAIL css-flexbox/flexbox_fbfc2.html
@@ -2404,7 +2404,7 @@ FAIL css-tables/col-definite-max-size-001.html
 FAIL css-tables/col-definite-min-size-001.html
 FAIL css-tables/col-definite-size-001.html
 PASS css-tables/collapsed-border-background-inset-spanning-and-missing-cells.html
-FAIL css-tables/collapsed-border-background-inset.html
+PASS css-tables/collapsed-border-background-inset.html
 FAIL css-tables/collapsed-border-color-change-with-compositing.html
 FAIL css-tables/collapsed-border-fragmentation-001-print.html
 FAIL css-tables/collapsed-border-fragmentation-002-print.html
@@ -2423,7 +2423,7 @@ FAIL css-tables/display-contents-001.html
 FAIL css-tables/display-contents-002.html
 FAIL css-tables/display-contents-003.html
 FAIL css-tables/empty-table-height.html
-PASS css-tables/fixed-table-layout-collapsed-border-rtl-001.html
+FAIL css-tables/fixed-table-layout-collapsed-border-rtl-001.html
 PASS css-tables/fixed-table-layout-collapsed-border-rtl-002.html
 FAIL css-tables/height-distribution/percentage-sizing-of-table-cell-007.html
 FAIL css-tables/height-distribution/percentage-sizing-of-table-cell-children-002.html

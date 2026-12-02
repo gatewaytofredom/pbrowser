@@ -45,6 +45,8 @@ enum FlexAbsEntry {
 #[derive(Clone, Debug)]
 struct FlexItem {
     kind: FlexItemKind,
+    /// Text nodes of an anonymous text item (CSS Flexbox §4: contiguous text forms one item).
+    text_run: Vec<NodeId>,
     style: BoxStyle,
     edges: BoxEdges,
     flex: FlexStyle,
@@ -299,10 +301,12 @@ impl FormattingContext for FlexFC {
         let mut abs_entries: Vec<FlexAbsEntry> = Vec::new();
         let mut item_orders: Vec<usize> = Vec::with_capacity(all_entries.len());
 
+        let mut text_run_open = false;
         for entry in all_entries {
             let order = ctx.alloc_stack_order();
             match entry {
                 FlattenedItem::PseudoBefore(owner) | FlattenedItem::PseudoAfter(owner) => {
+                    text_run_open = false;
                     let is_before = matches!(entry, FlattenedItem::PseudoBefore(_));
                     let pseudo_opt = if is_before {
                         ctx.styles.before(owner)
@@ -352,40 +356,29 @@ impl FormattingContext for FlexFC {
                     }
                     match ctx.dom.kind(child) {
                         NodeKind::Text => {
-                            if ctx.dom.text(child).chars().all(|c| c.is_ascii_whitespace()) {
+                            let is_blank = ctx.dom.text(child).chars().all(|c| c.is_ascii_whitespace());
+                            if text_run_open
+                                && let Some(last) = items.last_mut()
+                            {
+                                // Contiguous text (including blank text inside a run) extends the
+                                // current anonymous text item.
+                                last.text_run.push(child);
+                                let run = std::mem::take(&mut last.text_run);
+                                let first = run[0];
+                                *last = build_text_flex_item(ctx, first, run, is_row, content_w);
                                 continue;
                             }
-                            let intr = InlineFC::measure_run_intrinsic(ctx, &[child]);
-                            let item_style = BoxStyle::default();
-                            let item_edges = BoxEdges::default();
-                            let base_main = if is_row {
-                                intr.max_content.min(content_w)
-                            } else {
-                                ctx.styles.inherited(child).line_height.max(16.0)
-                            };
-                            items.push(FlexItem {
-                                kind: FlexItemKind::Text(child),
-                                style: item_style,
-                                edges: item_edges,
-                                flex: FlexStyle::default(),
-                                align_self: AlignSelf::Auto,
-                                raw_base_main: base_main,
-                                base_main,
-                                final_main: base_main,
-                                min_main: if is_row { intr.min_content } else { 0.0 },
-                                max_main: f32::INFINITY,
-                                m_main_start: 0.0,
-                                m_main_end: 0.0,
-                                m_cross_start: 0.0,
-                                m_cross_end: 0.0,
-                                m_main_start_auto: false,
-                                m_main_end_auto: false,
-                                m_cross_start_auto: false,
-                                m_cross_end_auto: false,
-                            });
+                            if is_blank {
+                                continue;
+                            }
+                            items.push(build_text_flex_item(ctx, child, vec![child], is_row, content_w));
                             item_orders.push(order);
+                            text_run_open = true;
                         }
                         NodeKind::Element => {
+                            // Out-of-flow boxes split contiguous text runs; display:none and
+                            // comments do not (CSS Flexbox §4).
+                            text_run_open = false;
                             let c_style = *ctx.styles.box_style(child);
                             if c_style.is_out_of_flow_positioned() {
                                 abs_entries.push(FlexAbsEntry::Node { node: child, order });
@@ -844,7 +837,23 @@ impl FormattingContext for FlexFC {
         let mut max_w = 0.0f32;
         let mut count = 0usize;
 
+        // One measured unit per flex item: contiguous text nodes share one anonymous item.
+        let mut units: Vec<IntrinsicSizes> = Vec::with_capacity(all_entries.len());
+        let mut pending_text: Vec<NodeId> = Vec::new();
         for entry in all_entries {
+            if let FlattenedItem::Node(child) = entry
+                && !ctx.is_not_rendered(child)
+                && ctx.dom.kind(child) == NodeKind::Text
+            {
+                if !ctx.dom.text(child).chars().all(|c| c.is_ascii_whitespace()) {
+                    pending_text.push(child);
+                }
+                continue;
+            }
+            if !pending_text.is_empty() {
+                units.push(InlineFC::measure_run_intrinsic(ctx, &pending_text));
+                pending_text.clear();
+            }
             let intr = match entry {
                 FlattenedItem::PseudoBefore(owner) => {
                     let Some(bp) = ctx.styles.before(owner) else {
@@ -869,12 +878,6 @@ impl FormattingContext for FlexFC {
                         continue;
                     }
                     match ctx.dom.kind(child) {
-                        NodeKind::Text => {
-                            if ctx.dom.text(child).chars().all(|c| c.is_ascii_whitespace()) {
-                                continue;
-                            }
-                            InlineFC::measure_run_intrinsic(ctx, &[child])
-                        }
                         NodeKind::Element => {
                             if ctx.styles.box_style(child).is_out_of_flow_positioned() {
                                 continue;
@@ -885,6 +888,13 @@ impl FormattingContext for FlexFC {
                     }
                 }
             };
+            units.push(intr);
+        }
+        if !pending_text.is_empty() {
+            units.push(InlineFC::measure_run_intrinsic(ctx, &pending_text));
+        }
+
+        for intr in units {
             if is_row {
                 max_w += intr.max_content;
                 if flex.wrap == FlexWrap::NoWrap {
@@ -914,6 +924,12 @@ impl FormattingContext for FlexFC {
             max_content: (clamped.max_content + extra).max(0.0),
         }
     }
+}
+
+/// CSS Overflow §3: when either axis is not `visible`, the other `visible` axis computes to
+/// `auto`. The automatic minimum size (CSS Flexbox §4.5) applies only when both are `visible`.
+fn flex_item_overflow_is_visible(style: &BoxStyle) -> bool {
+    style.overflow_x() == Overflow::Visible && style.overflow_y() == Overflow::Visible
 }
 
 fn replaced_intrinsic_ratio(ctx: &LayoutContext<'_>, node: NodeId) -> Option<f32> {
@@ -1044,6 +1060,43 @@ fn compute_flex_item_content_min_h(
     out.border_box[3].max(0.0)
 }
 
+/// Builds an anonymous flex item for a contiguous text run (CSS Flexbox §4).
+fn build_text_flex_item(
+    ctx: &LayoutContext<'_>,
+    first: NodeId,
+    run: Vec<NodeId>,
+    is_row: bool,
+    content_w: f32,
+) -> FlexItem {
+    let intr = InlineFC::measure_run_intrinsic(ctx, &run);
+    let base_main = if is_row {
+        intr.max_content.min(content_w)
+    } else {
+        ctx.styles.inherited(first).line_height.max(16.0)
+    };
+    FlexItem {
+        kind: FlexItemKind::Text(first),
+        text_run: run,
+        style: BoxStyle::default(),
+        edges: BoxEdges::default(),
+        flex: FlexStyle::default(),
+        align_self: AlignSelf::Auto,
+        raw_base_main: base_main,
+        base_main,
+        final_main: base_main,
+        min_main: if is_row { intr.min_content } else { 0.0 },
+        max_main: f32::INFINITY,
+        m_main_start: 0.0,
+        m_main_end: 0.0,
+        m_cross_start: 0.0,
+        m_cross_end: 0.0,
+        m_main_start_auto: false,
+        m_main_end_auto: false,
+        m_cross_start_auto: false,
+        m_cross_end_auto: false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_flex_item(
     ctx: &LayoutContext<'_>,
@@ -1076,14 +1129,16 @@ fn build_flex_item(
 
         let is_auto_min = style.min_width.is_auto();
         let min_main = if is_auto_min {
-            if style.overflow_x() == Overflow::Visible {
+            if flex_item_overflow_is_visible(&style) {
                 let child_min_w = compute_flex_item_content_min_w(ctx, child);
-                let mut content_size = if ctx.dom.kind(child) == NodeKind::Element
+                let is_replaced = ctx.dom.kind(child) == NodeKind::Element
                     && (matches!(
                         ctx.dom.tag(child),
                         TagId::Img | TagId::Svg | TagId::Input | TagId::Textarea | TagId::Select
-                    ) || crate::controls::is_renderable_image_object(ctx, child))
-                {
+                    ) || crate::controls::is_renderable_image_object(ctx, child));
+                // Content size suggestion (§4.5): min-content size; replaced elements keep the
+                // content-box model used by `measure_image`.
+                let mut content_size = if is_replaced {
                     child_min_w.max(0.0)
                 } else {
                     (child_min_w + edges.horizontal_pb()).max(0.0)
@@ -1097,14 +1152,19 @@ fn build_flex_item(
                     };
                     let cross_def = to_ch(style.height);
                     let cross_max = to_ch(style.max_height);
-                    if cross_def.is_some() || cross_max.is_some() {
-                        let cross_min = to_ch(style.min_height).unwrap_or(0.0);
-                        let h_bound = cross_def
-                            .unwrap_or(f32::INFINITY)
+                    let cross_min = to_ch(style.min_height).unwrap_or(0.0);
+                    // Content size suggestion is clamped by the min/max cross size via the ratio.
+                    content_size = content_size.max(cross_min * ratio);
+                    if let Some(cmax) = cross_max {
+                        content_size = content_size.min(cmax * ratio);
+                    }
+                    // Transferred size suggestion from a definite cross size. Replaced content
+                    // sizes are measured from the cross size, so the transferred size clamps them.
+                    if let Some(cdef) = cross_def {
+                        let h_bound = cdef
                             .min(cross_max.unwrap_or(f32::INFINITY))
                             .max(cross_min);
-                        let transferred = (h_bound * ratio).max(0.0);
-                        content_size = content_size.min(transferred);
+                        content_size = content_size.min((h_bound * ratio).max(0.0));
                     }
                 }
                 let specified_size = resolve_content_width(&style, &edges, content_w)
@@ -1144,6 +1204,7 @@ fn build_flex_item(
 
         FlexItem {
             kind: FlexItemKind::Node(child),
+            text_run: Vec::new(),
             style,
             edges,
             flex,
@@ -1179,7 +1240,7 @@ fn build_flex_item(
             .max(0.0);
 
         let min_main = if style.min_height.is_auto() {
-            if style.overflow_y() == Overflow::Visible {
+            if flex_item_overflow_is_visible(&style) {
                 let mut content_size = compute_flex_item_content_min_h(
                     ctx,
                     child,
@@ -1189,26 +1250,24 @@ fn build_flex_item(
                     definite_h,
                 );
                 if let Some(ratio) = replaced_intrinsic_ratio(ctx, child) {
-                    let cross_def = resolve_content_width(&style, &edges, content_w);
-                    let cross_max = style.max_width.resolve(content_w).map(|v| match style.box_sizing {
+                    let to_cw = |v: f32| match style.box_sizing {
                         BoxSizing::ContentBox => v.max(0.0),
                         BoxSizing::BorderBox => (v - edges.horizontal_pb()).max(0.0),
-                    });
-                    if cross_def.is_some() || cross_max.is_some() {
-                        let cross_min = style
-                            .min_width
-                            .resolve(content_w)
-                            .map(|v| match style.box_sizing {
-                                BoxSizing::ContentBox => v.max(0.0),
-                                BoxSizing::BorderBox => (v - edges.horizontal_pb()).max(0.0),
-                            })
-                            .unwrap_or(0.0);
-                        let w_bound = cross_def
-                            .unwrap_or(f32::INFINITY)
+                    };
+                    let cross_def = resolve_content_width(&style, &edges, content_w);
+                    let cross_max = style.max_width.resolve(content_w).map(to_cw);
+                    let cross_min = style.min_width.resolve(content_w).map(to_cw).unwrap_or(0.0);
+                    // Content size suggestion is clamped by the min/max cross size via the ratio.
+                    content_size = content_size.max(cross_min / ratio);
+                    if let Some(cmax) = cross_max {
+                        content_size = content_size.min(cmax / ratio);
+                    }
+                    // Transferred size suggestion from a definite cross size (clamps the content size).
+                    if let Some(cdef) = cross_def {
+                        let w_bound = cdef
                             .min(cross_max.unwrap_or(f32::INFINITY))
                             .max(cross_min);
-                        let transferred = (w_bound / ratio).max(0.0);
-                        content_size = content_size.min(transferred);
+                        content_size = content_size.min((w_bound / ratio).max(0.0));
                     }
                 }
                 let specified_size = resolve_height_length(style.height, definite_h).map(|h| {
@@ -1256,6 +1315,7 @@ fn build_flex_item(
 
         FlexItem {
             kind: FlexItemKind::Node(child),
+            text_run: Vec::new(),
             style,
             edges,
             flex,
@@ -1331,6 +1391,7 @@ fn build_pseudo_flex_item(
         let base_main = raw_base.clamp(min_main, max_main);
         FlexItem {
             kind: FlexItemKind::Pseudo { owner, is_before },
+            text_run: Vec::new(),
             style,
             edges,
             flex,
@@ -1380,6 +1441,7 @@ fn build_pseudo_flex_item(
         let base_main = raw_base.clamp(min_main, max_main);
         FlexItem {
             kind: FlexItemKind::Pseudo { owner, is_before },
+            text_run: Vec::new(),
             style,
             edges,
             flex,
@@ -1576,30 +1638,43 @@ fn resolve_flexible_lengths(line: &mut [FlexItem], main_limit: f32, main_gap: f3
     }
 }
 
-/// Computes `(initial_offset, extra_between_items)` for `justify-content`.
+/// Computes `(initial_offset, extra_between_items)` for `justify-content` (CSS Flexbox §9.5).
+///
+/// `free` is the leftover main-axis space and may be negative when the items overflow the
+/// line. `flex-end` and `center` keep the negative value (unsafe overflow toward the start
+/// edge). `space-between`, `space-around` and `space-evenly` fall back to `flex-start` when
+/// the free space is negative. A single item under `space-between` packs to `flex-start`.
 #[inline]
-fn justify_offsets(justify: JustifyContent, remaining: f32, count: usize) -> (f32, f32) {
-    if remaining <= 0.0 || count == 0 {
+fn justify_offsets(justify: JustifyContent, free: f32, count: usize) -> (f32, f32) {
+    if count == 0 {
         return (0.0, 0.0);
     }
     match justify {
         JustifyContent::FlexStart => (0.0, 0.0),
-        JustifyContent::FlexEnd => (remaining, 0.0),
-        JustifyContent::Center => (remaining * 0.5, 0.0),
+        JustifyContent::FlexEnd => (free, 0.0),
+        JustifyContent::Center => (free * 0.5, 0.0),
         JustifyContent::SpaceBetween => {
-            if count > 1 {
-                (0.0, remaining / (count - 1) as f32)
-            } else {
+            if free <= 0.0 || count < 2 {
                 (0.0, 0.0)
+            } else {
+                (0.0, free / (count - 1) as f32)
             }
         }
         JustifyContent::SpaceAround => {
-            let slot = remaining / count as f32;
-            (slot * 0.5, slot)
+            if free <= 0.0 {
+                (0.0, 0.0)
+            } else {
+                let slot = free / count as f32;
+                (slot * 0.5, slot)
+            }
         }
         JustifyContent::SpaceEvenly => {
-            let slot = remaining / (count + 1) as f32;
-            (slot, slot)
+            if free <= 0.0 {
+                (0.0, 0.0)
+            } else {
+                let slot = free / (count + 1) as f32;
+                (slot, slot)
+            }
         }
     }
 }
@@ -1648,6 +1723,7 @@ fn layout_row_flex(
 ) -> f32 {
     let lines = build_flex_lines(items, container_flex.wrap, content_w, main_gap);
     let single_line = lines.len() == 1;
+    let cross_reversed = container_flex.wrap == FlexWrap::WrapReverse;
     let is_reverse = container_flex.direction == FlexDirection::RowReverse;
     let mut cur_y = content_y;
     let mut line_spans: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(lines.len());
@@ -1665,14 +1741,16 @@ fn layout_row_flex(
         let count = line_slice.len();
         let total_gaps = main_gap * count.saturating_sub(1) as f32;
         let total_items: f32 = line_slice.iter().map(FlexItem::outer_final_main).sum();
-        let mut remaining = (content_w - total_items - total_gaps).max(0.0);
+        // Leftover space may be negative (overflow); `justify_offsets` decides what that means.
+        let remaining = content_w - total_items - total_gaps;
 
-        // Distribute remaining free space to `margin: auto` on the main axis first.
+        // Positive free space goes to `margin: auto` on the main axis first; justify-content
+        // does not apply in that case (CSS Flexbox §9.5 step 12).
         let auto_margins: usize = line_slice
             .iter()
             .map(|it| usize::from(it.m_main_start_auto) + usize::from(it.m_main_end_auto))
             .sum();
-        if auto_margins > 0 && remaining > 0.0 {
+        let justify_free = if auto_margins > 0 && remaining > 0.0 {
             let per_auto = remaining / auto_margins as f32;
             for it in line_slice.iter_mut() {
                 if it.m_main_start_auto {
@@ -1682,11 +1760,16 @@ fn layout_row_flex(
                     it.m_main_end = per_auto;
                 }
             }
-            remaining = 0.0;
-        }
+            0.0
+        } else {
+            remaining
+        };
 
-        let (initial_off, extra_between) =
-            justify_offsets(container_flex.justify_content, remaining, count);
+        let (initial_off, extra_between) = justify_offsets(
+            container_flex.justify_content,
+            justify_free,
+            count,
+        );
 
         let mut order: Vec<usize> = (0..count).collect();
         if is_reverse {
@@ -1729,7 +1812,7 @@ fn layout_row_flex(
                     let item_x = cur_x + item.m_main_start;
                     let h = InlineFC::layout_run(
                         ctx,
-                        &[text_node],
+                        &item.text_run,
                         item_x,
                         item_y,
                         item.final_main.max(1.0),
@@ -1949,6 +2032,8 @@ fn layout_row_flex(
             }
         }
 
+        // Height of the line's contents before a definite single-line height is applied.
+        let group_h = line_cross_h;
         let align_cross_h = if single_line
             && let Some(dh) = definite_h
         {
@@ -1963,6 +2048,14 @@ fn layout_row_flex(
         }
 
         // Second pass on this line: apply cross-axis auto margins and `align-self` / `align-items`.
+        // Under `wrap-reverse` the cross-start edge is the line's bottom (§5.1), so `flex-start`
+        // and `flex-end` swap sides, the cross-start auto margin moves to the bottom, and a
+        // baseline group sits flush with the bottom of the line.
+        let group_offset = if cross_reversed {
+            (align_cross_h - group_h).max(0.0)
+        } else {
+            0.0
+        };
         for (pi, p) in placed.iter().enumerate() {
             let outer_h = p.m_top + p.border_h + p.m_bottom;
             let extra = align_cross_h - outer_h;
@@ -1977,58 +2070,41 @@ fn layout_row_flex(
                     );
                 }
                 continue;
-            } else if p.m_cross_start_auto {
-                if extra.abs() > 0.01 {
+            } else if p.m_cross_start_auto || p.m_cross_end_auto {
+                // The auto margin on the cross-start side absorbs the free space.
+                let auto_on_cross_start_side = p.m_cross_start_auto != cross_reversed;
+                let dy = if auto_on_cross_start_side { extra } else { 0.0 };
+                if dy.abs() > 0.01 {
                     crate::fc::translate_subrange(
                         &mut ctx.arena,
                         p.rect_start..p.rect_end,
                         p.cmd_start..p.cmd_end,
                         0.0,
-                        extra,
+                        dy,
                     );
                 }
-                continue;
-            } else if p.m_cross_end_auto {
                 continue;
             }
 
             let eff_align = p.align_self.resolve(container_flex.align_items);
-            match eff_align {
-                AlignItems::FlexStart => {}
-                AlignItems::Baseline => {
-                    if let Some(b) = baseline_offsets[pi] {
-                        let dy = max_baseline - b;
-                        if dy.abs() > 0.01 {
-                            crate::fc::translate_subrange(
-                                &mut ctx.arena,
-                                p.rect_start..p.rect_end,
-                                p.cmd_start..p.cmd_end,
-                                0.0,
-                                dy,
-                            );
-                        }
+            let dy = match eff_align {
+                AlignItems::FlexStart => {
+                    if cross_reversed {
+                        extra
+                    } else {
+                        0.0
                     }
                 }
-                AlignItems::Center => {
-                    if extra.abs() > 0.01 {
-                        crate::fc::translate_subrange(
-                            &mut ctx.arena,
-                            p.rect_start..p.rect_end,
-                            p.cmd_start..p.cmd_end,
-                            0.0,
-                            extra * 0.5,
-                        );
-                    }
-                }
+                AlignItems::Baseline => match baseline_offsets[pi] {
+                    Some(b) => max_baseline - b + group_offset,
+                    None => 0.0,
+                },
+                AlignItems::Center => extra * 0.5,
                 AlignItems::FlexEnd => {
-                    if extra.abs() > 0.01 {
-                        crate::fc::translate_subrange(
-                            &mut ctx.arena,
-                            p.rect_start..p.rect_end,
-                            p.cmd_start..p.cmd_end,
-                            0.0,
-                            extra,
-                        );
+                    if cross_reversed {
+                        0.0
+                    } else {
+                        extra
                     }
                 }
                 AlignItems::Stretch => {
@@ -2084,7 +2160,17 @@ fn layout_row_flex(
                             }
                         }
                     }
+                    0.0
                 }
+            };
+            if dy.abs() > 0.01 {
+                crate::fc::translate_subrange(
+                    &mut ctx.arena,
+                    p.rect_start..p.rect_end,
+                    p.cmd_start..p.cmd_end,
+                    0.0,
+                    dy,
+                );
             }
         }
 
@@ -2103,6 +2189,17 @@ fn layout_row_flex(
     {
         let remaining_cross = (dh - total_used).max(0.0);
         if remaining_cross > 0.01 {
+            // Under `wrap-reverse` the lines stack from the bottom, so an explicit start / end
+            // packing flips. `normal` / `stretch` keep the first line at the top (no shift).
+            let align_content = if cross_reversed {
+                match align_content {
+                    AlignContent::FlexStart => AlignContent::FlexEnd,
+                    AlignContent::FlexEnd => AlignContent::FlexStart,
+                    other => other,
+                }
+            } else {
+                align_content
+            };
             let (init_y, between_y) =
                 align_content_offsets(align_content, remaining_cross, line_spans.len());
             for (li, &(rs, re, cs, ce)) in line_spans.iter().enumerate() {
@@ -2187,7 +2284,7 @@ fn layout_column_flex(
             cross_avail.max(min_w)
         } else {
             match item.kind {
-                FlexItemKind::Text(text_node) => InlineFC::measure_run_intrinsic(ctx, &[text_node])
+                FlexItemKind::Text(_) => InlineFC::measure_run_intrinsic(ctx, &item.text_run)
                     .max_content
                     .clamp(min_w, cross_avail.max(min_w)),
                 FlexItemKind::Pseudo { owner, is_before } => {
@@ -2241,7 +2338,7 @@ fn layout_column_flex(
         let used_h = match item.kind {
             FlexItemKind::Text(text_node) => InlineFC::layout_run(
                 ctx,
-                &[text_node],
+                &item.text_run,
                 item_x + item.m_cross_start,
                 item_y,
                 item_border_w.max(1.0),
@@ -2320,12 +2417,15 @@ fn layout_column_flex(
 
     // Apply `justify-content` vertically when container has a definite height.
     if let Some(dh) = definite_h {
-        let remaining = (dh - total_used).max(0.0);
-        if remaining > 0.01 {
-            let (initial_off, extra_between) =
-                justify_offsets(container_flex.justify_content, remaining, count);
-            if extra_between <= 0.01 {
-                if initial_off > 0.01 {
+        let free = dh - total_used;
+        if free.abs() > 0.01 {
+            let (initial_off, extra_between) = justify_offsets(
+                container_flex.justify_content,
+                free,
+                count,
+            );
+            if extra_between.abs() <= 0.01 {
+                if initial_off.abs() > 0.01 {
                     translate_layout_range(
                         &mut ctx.arena,
                         block_rect_start,
@@ -2337,7 +2437,7 @@ fn layout_column_flex(
             } else {
                 for (i, &(r_start, c_start, _)) in item_spans.iter().enumerate() {
                     let dy = initial_off + extra_between * i as f32;
-                    if dy > 0.01 {
+                    if dy.abs() > 0.01 {
                         let r_end = item_spans
                             .get(i + 1)
                             .map(|s| s.0)
