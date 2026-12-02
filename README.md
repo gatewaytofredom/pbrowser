@@ -26,9 +26,9 @@ An honest look at how `pbrowser` renders live websites today:
 Clean sidebar, icons, typography, code spans, and callout box.
 ![The Rust Book rendered in pbrowser](docs/screenshots/rust_book.png)
 
-### Average: Wikipedia (`Rust (programming language)`)
-Readable three-column layout, SVG logo, and infobox table, with minor rough edges in the search bar and narrow-cell word wrapping.
-![Wikipedia Rust article rendered in pbrowser](docs/screenshots/rust_wiki.png)
+### Average: GitHub (`rust-lang/rust`)
+Header, tabs, buttons, file tree, and sidebar render cleanly, while the file-table commit columns remain gray skeleton placeholders where JS hydration didn't complete.
+![GitHub rust-lang/rust rendered in pbrowser](docs/screenshots/github_rust.png)
 
 ### Poor but Functional: Wikipedia Portal (`wikipedia.org`)
 Core content and links are usable, but missing CJK/RTL glyph shaping, overlapping footer icons, and an oversized overlay banner show where layout and text-shaping gaps remain.
