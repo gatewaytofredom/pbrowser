@@ -1065,7 +1065,7 @@ FAIL css-flexbox/flexbox-min-height-auto-002a.html
 FAIL css-flexbox/flexbox-min-height-auto-002b.html
 FAIL css-flexbox/flexbox-min-height-auto-002c.html
 FAIL css-flexbox/flexbox-min-width-auto-001.html
-FAIL css-flexbox/flexbox-min-width-auto-002a.html
+PASS css-flexbox/flexbox-min-width-auto-002a.html
 FAIL css-flexbox/flexbox-min-width-auto-002b.html
 FAIL css-flexbox/flexbox-min-width-auto-002c.html
 PASS css-flexbox/flexbox-min-width-auto-003.html
@@ -1133,7 +1133,7 @@ PASS css-flexbox/flexbox_align-content-spacearound.html
 PASS css-flexbox/flexbox_align-content-spacebetween.html
 FAIL css-flexbox/flexbox_align-content-stretch-2.html
 FAIL css-flexbox/flexbox_align-content-stretch.html
-FAIL css-flexbox/flexbox_align-items-baseline.html
+PASS css-flexbox/flexbox_align-items-baseline.html
 PASS css-flexbox/flexbox_align-items-center-2.html
 PASS css-flexbox/flexbox_align-items-center.html
 PASS css-flexbox/flexbox_align-items-flexend-2.html

@@ -2718,7 +2718,7 @@ PASS wpt-import/css/css-multicol/baseline-000.html
 PASS wpt-import/css/css-multicol/baseline-001.html
 PASS wpt-import/css/css-multicol/baseline-002.html
 PASS wpt-import/css/css-multicol/baseline-003.html
-FAIL wpt-import/css/css-multicol/baseline-004.html
+PASS wpt-import/css/css-multicol/baseline-004.html
 PASS wpt-import/css/css-multicol/baseline-005.html
 FAIL wpt-import/css/css-multicol/baseline-006.html
 FAIL wpt-import/css/css-multicol/baseline-007.html

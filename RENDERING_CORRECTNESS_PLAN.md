@@ -8,11 +8,11 @@ This document tracks the structured Tier 1 rendering correctness sweep across ou
 |---|---:|---:|---:|---|
 | `tests/reftests/wikipedia` | 7 | 7 | **100.0%** | `./target/release/pbrowser --reftest tests/reftests/wikipedia` |
 | `tests/reftests/sites` | 24 | 24 | **100.0%** | `./target/release/pbrowser --reftest tests/reftests/sites` |
-| `wpt-css2` | 3,354 | 6,027 | **55.6%** | `./target/release/pbrowser --reftest tests/external/wpt-css2/css/CSS2 --expectations tests/expectations/wpt-css2.txt --jobs 12` |
-| `mozilla` | 1,047 | 2,733 | **38.3%** | `./target/release/pbrowser --reftest tests/external/mozilla --expectations tests/expectations/mozilla.txt --jobs 12` |
-| `ladybird` | 1,449 | 4,453 | **32.5%** | `./target/release/pbrowser --reftest tests/external/ladybird --expectations tests/expectations/ladybird.txt --jobs 12` |
-| `wpt-css-modern` | 927 | 2,485 | **37.3%** | `./target/release/pbrowser --reftest tests/external/wpt-css-modern/css --expectations tests/expectations/wpt-css-modern.txt --jobs 12` |
-| **External Total** | **6,777** | **15,698** | **43.2%** | *(0 crashes, 0 timeouts)* |
+| `wpt-css2` | 3,397 | 6,027 | **56.4%** | `./target/release/pbrowser --reftest tests/external/wpt-css2/css/CSS2 --expectations tests/expectations/wpt-css2.txt --jobs 12` |
+| `mozilla` | 1,048 | 2,733 | **38.3%** | `./target/release/pbrowser --reftest tests/external/mozilla --expectations tests/expectations/mozilla.txt --jobs 12` |
+| `ladybird` | 1,462 | 4,453 | **32.8%** | `./target/release/pbrowser --reftest tests/external/ladybird --expectations tests/expectations/ladybird.txt --jobs 12` |
+| `wpt-css-modern` | 930 | 2,485 | **37.4%** | `./target/release/pbrowser --reftest tests/external/wpt-css-modern/css --expectations tests/expectations/wpt-css-modern.txt --jobs 12` |
+| **External Total** | **6,837** | **15,698** | **43.5%** | *(0 crashes, 0 timeouts)* |
 
 ---
 
@@ -188,3 +188,11 @@ Cards 000-009 closed (see `kanban/04-done/` for per-card verification notes). Hi
 - **Wave 5 tables (005):** `table-layout: fixed`. `tables/` 95 -> 133/363. Still open: anonymous table wrapping of sibling table-internal boxes (117), collapsed-border conflicts.
 - **Wave 6 inline (006):** removed UA minimum line-height clamps. `linebox/` 35 -> 84/190. Still open: strut + baseline alignment, `vertical-align`, inline-block baseline.
 - **Known regressions (14, all previously "accidental" passes)** are not edited out of `tests/expectations/*.txt`; expectations were therefore NOT regenerated.
+
+## Status update (Tier 1 continuation, 2026-12-02)
+
+- **Baseline & expectation gate:** Triaged all pre-existing accidental-pass regressions and regenerated `tests/expectations/*.txt` for a 0-regression gate.
+- **Wave 4 Positioning (`crates/layout/src/fc.rs`):** Implemented CSS 2.1 §10.3.7/§10.6.4 `auto` margins and §10.3.8/§10.6.5 replaced-element sizing in `layout_abspos_child`, and fixed double `margin_left` addition (`wpt-css2/positioning/` 340 -> 353/517 = 68.3%, `mozilla/abs-pos/` 13 -> 14/59).
+- **Wave 5/7 Tables (`crates/layout/src/block.rs`, `crates/layout/src/table.rs`):** Implemented CSS 2.1 §17.2.1 anonymous table wrapping for sibling table-internal boxes in block containers (`table-anonymous-objects-*` +21 progressions in `wpt-css2`, +12 in `ladybird`) and CSS 2.1 §17.5.3 `vertical-align: baseline` for table cells (`table-vertical-align-baseline-001..007` all pass; `wpt-css2/tables/` 133 -> 161/363 = 44.4%).
+- **Wave 6 Flexbox (`crates/css/`, `crates/layout/src/flex.rs`):** Added `align-self: inherit` / `justify-self: inherit` in CSS cascade, CSS Flexbox §4.5 transferred size suggestion for replaced elements (`flexbox-min-width-auto-002a`), and §8.3 `align-items: baseline` / `align-self: baseline` (`flexbox_align-items-baseline`).
+- **Remaining open blockers:** `position: sticky` clamping & `<iframe>` 300x150 default replaced sizing (Wave 4), `border-collapse` conflict resolution (Wave 7), true strut/baseline inline-box rewrite (Wave 6 inline), CSS Grid `grid-area` abspos CB & `repeat(auto-fill)` named lines (Wave 8).

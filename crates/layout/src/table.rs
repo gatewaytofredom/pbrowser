@@ -111,6 +111,7 @@ struct LaidCell {
     cell_x: f32,
     cell_w: f32,
     natural_h: f32,
+    baseline_dy: f32,
     valign: VerticalAlign,
     establishes_cb: bool,
     has_transform: bool,
@@ -241,10 +242,12 @@ fn finalize_table_cell(
     let dy = match lc.valign {
         VerticalAlign::Top => 0.0,
         VerticalAlign::Bottom => extra_v,
-        VerticalAlign::Middle | VerticalAlign::Baseline => extra_v * 0.5,
+        VerticalAlign::Middle => extra_v * 0.5,
+        VerticalAlign::Baseline => lc.baseline_dy.min(extra_v),
         _ => 0.0,
     };
-    if dy > 0.5 {
+    let shifted = (lc.valign == VerticalAlign::Baseline && dy > 0.01) || dy > 0.5;
+    if shifted {
         translate_subrange(
             &mut ctx.arena,
             lc.content_box_start..lc.content_box_end,
@@ -257,7 +260,7 @@ fn finalize_table_cell(
         }
     }
 
-    let static_dy = if dy > 0.5 { dy } else { 0.0 };
+    let static_dy = if shifted { dy } else { 0.0 };
     let cell_cb = [
         lc.cell_x + lc.border[BoxStyle::LEFT],
         cell_y + lc.border[BoxStyle::TOP],
@@ -1630,6 +1633,7 @@ fn layout_parsed_table(
                         cell_x,
                         cell_w,
                         natural_h,
+                        baseline_dy: 0.0,
                         valign: c_style.vertical_align,
                         establishes_cb: is_explicit_cell
                             && (c_style.establishes_containing_block() || c_style.has_transform()),
@@ -1646,6 +1650,32 @@ fn layout_parsed_table(
                     },
                     end_row,
                 ));
+            }
+
+            // CSS 2.1 §17.5.3: align `vertical-align: baseline` cells in this row to a shared baseline.
+            let mut row_baseline = 0.0f32;
+            let mut cell_baselines: Vec<Option<f32>> = vec![None; laid_cells.len()];
+            for (ci, (lc, _)) in laid_cells.iter().enumerate() {
+                if lc.valign == VerticalAlign::Baseline {
+                    let b = ctx.arena.display_list[lc.content_cmd_start..lc.content_cmd_end]
+                        .iter()
+                        .find_map(|cmd| match cmd {
+                            DrawCmd::DrawText { baseline, .. } => Some((*baseline - row_y).max(0.0)),
+                            _ => None,
+                        })
+                        .unwrap_or(lc.natural_h);
+                    cell_baselines[ci] = Some(b);
+                    row_baseline = row_baseline.max(b);
+                }
+            }
+            for (ci, (lc, end_r)) in laid_cells.iter_mut().enumerate() {
+                if let Some(b) = cell_baselines[ci] {
+                    let bdy = (row_baseline - b).max(0.0);
+                    lc.baseline_dy = bdy;
+                    if *end_r == row_idx {
+                        row_h = row_h.max(bdy + lc.natural_h);
+                    }
+                }
             }
 
             // Expand the final spanned row `row_idx` to absorb any `rowspan > 1` deficit.

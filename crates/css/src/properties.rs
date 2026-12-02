@@ -344,6 +344,8 @@ pub enum PropertyValue {
     MixBlendMode(crate::style::MixBlendMode),
     BackdropFilter(crate::style::BackdropFilter),
     AlignSelf(AlignSelf),
+    AlignSelfInherit,
+    JustifySelfInherit,
     JustifySelf(JustifySelf),
     JustifyItems(JustifyItems),
     AlignContent(AlignContent),
@@ -455,8 +457,8 @@ impl PropertyValue {
             PropertyValue::Isolation(_) => 80,
             PropertyValue::MixBlendMode(_) => 81,
             PropertyValue::BackdropFilter(_) => 82,
-            PropertyValue::AlignSelf(_) => 83,
-            PropertyValue::JustifySelf(_) => 84,
+            PropertyValue::AlignSelf(_) | PropertyValue::AlignSelfInherit => 83,
+            PropertyValue::JustifySelf(_) | PropertyValue::JustifySelfInherit => 84,
             PropertyValue::JustifyItems(_) => 85,
             PropertyValue::AlignContent(_) => 86,
             PropertyValue::OverflowWrap(_) => 87,
@@ -994,12 +996,16 @@ pub fn expand_declaration(name: &str, value: &str, out: &mut Vec<PropertyValue>)
             }
         }
         "align-self" => {
-            if let Some(v) = parse_align_self(val, false) {
+            if val.trim().eq_ignore_ascii_case("inherit") {
+                out.push(PropertyValue::AlignSelfInherit);
+            } else if let Some(v) = parse_align_self(val, false) {
                 out.push(PropertyValue::AlignSelf(v));
             }
         }
         "justify-self" => {
-            if let Some(v) = parse_align_self(val, true) {
+            if val.trim().eq_ignore_ascii_case("inherit") {
+                out.push(PropertyValue::JustifySelfInherit);
+            } else if let Some(v) = parse_align_self(val, true) {
                 out.push(PropertyValue::JustifySelf(v));
             }
         }

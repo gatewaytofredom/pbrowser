@@ -916,6 +916,28 @@ impl FormattingContext for FlexFC {
     }
 }
 
+fn replaced_intrinsic_ratio(ctx: &LayoutContext<'_>, node: NodeId) -> Option<f32> {
+    if ctx.dom.kind(node) != NodeKind::Element {
+        return None;
+    }
+    let tag = ctx.dom.tag(node);
+    if tag == TagId::Img || tag == TagId::Object {
+        let src = if tag == TagId::Object {
+            ctx.dom.attr(node, "data").unwrap_or("")
+        } else {
+            ctx.images
+                .selected_src(node)
+                .or_else(|| ctx.dom.attr_src(node))
+                .unwrap_or("")
+        };
+        let (iw, ih) = ctx.images.get(src)?;
+        if iw > 0 && ih > 0 {
+            return Some(iw as f32 / ih as f32);
+        }
+    }
+    None
+}
+
 fn compute_flex_item_content_min_w(ctx: &LayoutContext<'_>, child: NodeId) -> f32 {
     if ctx.dom.kind(child) == NodeKind::Element
         && (matches!(
@@ -1056,7 +1078,7 @@ fn build_flex_item(
         let min_main = if is_auto_min {
             if style.overflow_x() == Overflow::Visible {
                 let child_min_w = compute_flex_item_content_min_w(ctx, child);
-                let content_size = if ctx.dom.kind(child) == NodeKind::Element
+                let mut content_size = if ctx.dom.kind(child) == NodeKind::Element
                     && (matches!(
                         ctx.dom.tag(child),
                         TagId::Img | TagId::Svg | TagId::Input | TagId::Textarea | TagId::Select
@@ -1066,6 +1088,25 @@ fn build_flex_item(
                 } else {
                     (child_min_w + edges.horizontal_pb()).max(0.0)
                 };
+                if let Some(ratio) = replaced_intrinsic_ratio(ctx, child) {
+                    let to_ch = |l: css::CompactLength| {
+                        resolve_height_length(l, definite_h).map(|v| match style.box_sizing {
+                            BoxSizing::ContentBox => v.max(0.0),
+                            BoxSizing::BorderBox => (v - edges.vertical_pb()).max(0.0),
+                        })
+                    };
+                    let cross_def = to_ch(style.height);
+                    let cross_max = to_ch(style.max_height);
+                    if cross_def.is_some() || cross_max.is_some() {
+                        let cross_min = to_ch(style.min_height).unwrap_or(0.0);
+                        let h_bound = cross_def
+                            .unwrap_or(f32::INFINITY)
+                            .min(cross_max.unwrap_or(f32::INFINITY))
+                            .max(cross_min);
+                        let transferred = (h_bound * ratio).max(0.0);
+                        content_size = content_size.min(transferred);
+                    }
+                }
                 let specified_size = resolve_content_width(&style, &edges, content_w)
                     .map(|cw| cw + edges.horizontal_pb());
                 let auto_min = match specified_size {
@@ -1139,7 +1180,7 @@ fn build_flex_item(
 
         let min_main = if style.min_height.is_auto() {
             if style.overflow_y() == Overflow::Visible {
-                let content_size = compute_flex_item_content_min_h(
+                let mut content_size = compute_flex_item_content_min_h(
                     ctx,
                     child,
                     &style,
@@ -1147,6 +1188,29 @@ fn build_flex_item(
                     content_w,
                     definite_h,
                 );
+                if let Some(ratio) = replaced_intrinsic_ratio(ctx, child) {
+                    let cross_def = resolve_content_width(&style, &edges, content_w);
+                    let cross_max = style.max_width.resolve(content_w).map(|v| match style.box_sizing {
+                        BoxSizing::ContentBox => v.max(0.0),
+                        BoxSizing::BorderBox => (v - edges.horizontal_pb()).max(0.0),
+                    });
+                    if cross_def.is_some() || cross_max.is_some() {
+                        let cross_min = style
+                            .min_width
+                            .resolve(content_w)
+                            .map(|v| match style.box_sizing {
+                                BoxSizing::ContentBox => v.max(0.0),
+                                BoxSizing::BorderBox => (v - edges.horizontal_pb()).max(0.0),
+                            })
+                            .unwrap_or(0.0);
+                        let w_bound = cross_def
+                            .unwrap_or(f32::INFINITY)
+                            .min(cross_max.unwrap_or(f32::INFINITY))
+                            .max(cross_min);
+                        let transferred = (w_bound / ratio).max(0.0);
+                        content_size = content_size.min(transferred);
+                    }
+                }
                 let specified_size = resolve_height_length(style.height, definite_h).map(|h| {
                     match style.box_sizing {
                         BoxSizing::ContentBox => h + edges.vertical_pb(),
@@ -1850,6 +1914,41 @@ fn layout_row_flex(
             cur_x += item.outer_final_main();
         }
 
+        // Compute baseline offsets for `align-items: baseline` / `align-self: baseline` items.
+        let mut baseline_offsets: Vec<Option<f32>> = vec![None; placed.len()];
+        let mut max_baseline = 0.0f32;
+        let mut has_baseline = false;
+        for (pi, p) in placed.iter().enumerate() {
+            if p.m_cross_start_auto || p.m_cross_end_auto {
+                continue;
+            }
+            if p.align_self.resolve(container_flex.align_items) == AlignItems::Baseline {
+                let margin_top_y = p.border_box[1] - p.m_top;
+                let base_y = ctx.arena.display_list[p.cmd_start..p.cmd_end]
+                    .iter()
+                    .find_map(|cmd| match cmd {
+                        DrawCmd::DrawText { baseline, .. } => Some(*baseline),
+                        _ => None,
+                    });
+                let b = match base_y {
+                    Some(by) => (by - margin_top_y).max(0.0),
+                    None => p.m_top + p.border_h + p.m_bottom,
+                };
+                baseline_offsets[pi] = Some(b);
+                max_baseline = max_baseline.max(b);
+                has_baseline = true;
+            }
+        }
+        if has_baseline {
+            for (pi, p) in placed.iter().enumerate() {
+                if let Some(b) = baseline_offsets[pi] {
+                    let shift = (max_baseline - b).max(0.0);
+                    let outer_h = p.m_top + p.border_h + p.m_bottom;
+                    line_cross_h = line_cross_h.max(shift + outer_h);
+                }
+            }
+        }
+
         let align_cross_h = if single_line
             && let Some(dh) = definite_h
         {
@@ -1864,7 +1963,7 @@ fn layout_row_flex(
         }
 
         // Second pass on this line: apply cross-axis auto margins and `align-self` / `align-items`.
-        for p in &placed {
+        for (pi, p) in placed.iter().enumerate() {
             let outer_h = p.m_top + p.border_h + p.m_bottom;
             let extra = align_cross_h - outer_h;
             if p.m_cross_start_auto && p.m_cross_end_auto {
@@ -1895,7 +1994,21 @@ fn layout_row_flex(
 
             let eff_align = p.align_self.resolve(container_flex.align_items);
             match eff_align {
-                AlignItems::FlexStart | AlignItems::Baseline => {}
+                AlignItems::FlexStart => {}
+                AlignItems::Baseline => {
+                    if let Some(b) = baseline_offsets[pi] {
+                        let dy = max_baseline - b;
+                        if dy.abs() > 0.01 {
+                            crate::fc::translate_subrange(
+                                &mut ctx.arena,
+                                p.rect_start..p.rect_end,
+                                p.cmd_start..p.cmd_end,
+                                0.0,
+                                dy,
+                            );
+                        }
+                    }
+                }
                 AlignItems::Center => {
                     if extra.abs() > 0.01 {
                         crate::fc::translate_subrange(

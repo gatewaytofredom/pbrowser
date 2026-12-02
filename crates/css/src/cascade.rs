@@ -1002,12 +1002,14 @@ pub fn compute_styles_compiled(
                     }
                 }
 
+                let parent_ba = parent_node.and_then(|p| box_alignments.get(&p)).copied();
                 let resolved = resolve_node_style(
                     &scratch.slots,
                     parent_inh,
                     parent_tw,
                     parent_cursor,
                     parent_color_scheme,
+                    parent_ba,
                     root_font_size,
                     viewport,
                 );
@@ -1225,6 +1227,7 @@ fn resolve_pseudo_element(
         TextWrapStyle::default(),
         "auto",
         "normal",
+        None,
         root_font_size,
         viewport,
     );
@@ -2778,6 +2781,7 @@ fn resolve_node_style(
     parent_tw: TextWrapStyle,
     parent_cursor: &'static str,
     parent_color_scheme: &'static str,
+    parent_ba: Option<BoxAlignmentStyle>,
     root_font_size: f32,
     vp: Viewport,
 ) -> ResolvedNodeStyle {
@@ -3208,10 +3212,20 @@ fn resolve_node_style(
                     .get_or_insert_with(BoxAlignmentStyle::default)
                     .align_self = v;
             }
+            &PropertyValue::AlignSelfInherit => {
+                box_alignment
+                    .get_or_insert_with(BoxAlignmentStyle::default)
+                    .align_self = parent_ba.map_or(AlignSelf::Auto, |p| p.align_self);
+            }
             &PropertyValue::JustifySelf(v) => {
                 box_alignment
                     .get_or_insert_with(BoxAlignmentStyle::default)
                     .justify_self = v;
+            }
+            &PropertyValue::JustifySelfInherit => {
+                box_alignment
+                    .get_or_insert_with(BoxAlignmentStyle::default)
+                    .justify_self = parent_ba.map_or(AlignSelf::Auto, |p| p.justify_self);
             }
             &PropertyValue::JustifyItems(v) => {
                 box_alignment
