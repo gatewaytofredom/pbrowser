@@ -30,9 +30,9 @@ Clean sidebar, icons, typography, code spans, and callout box.
 Readable three-column layout, SVG logo, and infobox table, with minor rough edges in the search bar and narrow-cell word wrapping.
 ![Wikipedia Rust article rendered in pbrowser](docs/screenshots/rust_wiki.png)
 
-### Poor but Functional: MDN Web Docs (`CSS`)
-Navigation and article text are usable, but left-sidebar clipping and overlapping `(external)` link markers show where inline and layout edge cases still need work.
-![MDN CSS docs rendered in pbrowser](docs/screenshots/mdn_css.png)
+### Poor but Functional: Wikipedia Portal (`wikipedia.org`)
+Core content and links are usable, but missing CJK/RTL glyph shaping, overlapping footer icons, and an oversized overlay banner show where layout and text-shaping gaps remain.
+![Wikipedia portal rendered in pbrowser](docs/screenshots/wiki_portal.png)
 
 ## Building and Running
 
