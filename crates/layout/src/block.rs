@@ -906,8 +906,12 @@ impl FormattingContext for BlockFC {
 
         let mut inline_buf: Vec<FlattenedItem> = Vec::new();
         let mut used_inline_before = false;
+        let mut skip_until = 0usize;
 
-        for item in flat_items {
+        for (idx, &item) in flat_items.iter().enumerate() {
+            if idx < skip_until {
+                continue;
+            }
             match item {
                 FlattenedItem::PseudoBefore(owner) => {
                     if let Some(bp) = ctx.styles.before(owner)
@@ -982,6 +986,32 @@ impl FormattingContext for BlockFC {
                     if ctx.dom.kind(child) == NodeKind::Element
                         && ctx.styles.box_style(child).is_out_of_flow_positioned()
                     {
+                        continue;
+                    }
+                    if is_table_internal_node(ctx, child) {
+                        if !inline_buf.is_empty() {
+                            let b_owner = if !used_inline_before {
+                                used_inline_before = true;
+                                inline_before
+                            } else {
+                                None
+                            };
+                            let intr = InlineFC::measure_flattened_run_intrinsic_with_pseudo_owners(
+                                ctx,
+                                b_owner,
+                                None,
+                                &inline_buf,
+                            );
+                            min_w = min_w.max(intr.min_content);
+                            max_w = max_w.max(intr.max_content);
+                            inline_buf.clear();
+                        }
+                        let (run, next_idx) = collect_anon_table_run(ctx, &flat_items, idx);
+                        skip_until = next_idx;
+                        let inh = ctx.styles.inherited(node);
+                        let intr = crate::table::measure_anonymous_table_intrinsic(ctx, inh, run);
+                        min_w = min_w.max(intr.min_content);
+                        max_w = max_w.max(intr.max_content);
                         continue;
                     }
                     if ctx.is_block_level(child) {
@@ -1332,6 +1362,75 @@ pub(crate) fn layout_block_children_with_abs_and_slices(
     h
 }
 
+#[inline]
+fn is_table_internal_node(ctx: &LayoutContext<'_>, node: NodeId) -> bool {
+    if ctx.dom.kind(node) != NodeKind::Element {
+        return false;
+    }
+    if matches!(
+        ctx.dom.tag(node),
+        TagId::Img
+            | TagId::Svg
+            | TagId::Input
+            | TagId::Button
+            | TagId::Textarea
+            | TagId::Select
+            | TagId::Iframe
+    ) {
+        return false;
+    }
+    let s = ctx.styles.box_style(node);
+    if s.is_out_of_flow_positioned() || s.float != Float::None {
+        return false;
+    }
+    if matches!(
+        s.display,
+        Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup
+    ) {
+        return ctx
+            .dom
+            .children(node)
+            .any(|c| ctx.dom.kind(c) == NodeKind::Element && !ctx.is_not_rendered(c));
+    }
+    matches!(
+        s.display,
+        Display::TableRow | Display::TableCell
+    ) || s.is_table_caption()
+}
+
+fn collect_anon_table_run(
+    ctx: &LayoutContext<'_>,
+    items: &[FlattenedItem],
+    start: usize,
+) -> (Vec<FlattenedItem>, usize) {
+    let mut run = Vec::new();
+    let mut i = start;
+    let mut end = start;
+    while i < items.len() {
+        match items[i] {
+            FlattenedItem::Node(n) => {
+                if ctx.is_not_rendered(n) {
+                    i += 1;
+                    continue;
+                }
+                if ctx.dom.kind(n) == NodeKind::Text && ctx.dom.text(n).trim().is_empty() {
+                    i += 1;
+                    continue;
+                }
+                if is_table_internal_node(ctx, n) {
+                    run.push(FlattenedItem::Node(n));
+                    i += 1;
+                    end = i;
+                    continue;
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    (run, end)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn layout_block_items_stacked_raw(
     ctx: &mut LayoutContext<'_>,
@@ -1420,7 +1519,11 @@ fn layout_block_items_stacked_raw(
         inline_run.clear();
     };
 
-    for &item in items.iter() {
+    let mut skip_until = 0usize;
+    for (idx, &item) in items.iter().enumerate() {
+        if idx < skip_until {
+            continue;
+        }
         let order = ctx.alloc_stack_order();
         match item {
             FlattenedItem::PseudoBefore(owner) | FlattenedItem::PseudoAfter(owner) => {
@@ -1855,6 +1958,49 @@ fn layout_block_items_stacked_raw(
                         top: out.border_box[1] - c_edges.margin_top,
                         bottom: out.border_box[1] + out.border_box[3] + out.margin_bottom,
                     });
+                    continue;
+                }
+
+                if is_elem && child_float == Float::None && is_table_internal_node(ctx, child) {
+                    flush_inline(
+                        ctx,
+                        &mut inline_run,
+                        pending_inline_before.take(),
+                        None,
+                        &mut cur_y,
+                        &mut prev_margin_bottom,
+                        paint_slices,
+                        abs_entries,
+                        inline_first_order,
+                    );
+                    let (run, next_idx) = collect_anon_table_run(ctx, items, idx);
+                    skip_until = next_idx;
+                    if let Some(mb) = prev_margin_bottom.take() {
+                        cur_y += mb;
+                    }
+                    let parent_inh = ctx
+                        .dom
+                        .parent(child)
+                        .map(|p| *ctx.styles.inherited(p))
+                        .unwrap_or_default();
+                    let c_cmd_start = ctx.arena.display_list.len();
+                    let out = crate::table::layout_anonymous_table(
+                        ctx,
+                        parent_inh,
+                        run,
+                        LayoutConstraints {
+                            x: content_x,
+                            y: cur_y,
+                            available_width: content_w,
+                            available_height: avail_h,
+                        },
+                    );
+                    let c_cmd_end = ctx.arena.display_list.len();
+                    if c_cmd_end > c_cmd_start {
+                        paint_slices.push((c_cmd_start, c_cmd_end, 0, 0, order));
+                    }
+                    cur_y = out.border_box[1] + out.border_box[3];
+                    prev_margin_bottom = Some(0.0);
                     continue;
                 }
 

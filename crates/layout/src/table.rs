@@ -7,7 +7,8 @@
 
 use core_arena::{NodeId, NodeKind, TagId};
 use css::{
-    BorderCollapse, BoxSizing, BoxStyle, Display, Overflow, Position, VerticalAlign, Visibility,
+    BorderCollapse, BorderStyle, BoxSizing, BoxStyle, Color, Display, Overflow, Position,
+    VerticalAlign, Visibility,
 };
 
 use crate::block::layout_block_children_with_abs_and_slices;
@@ -782,6 +783,45 @@ fn finalize_table_cell(
     }
 }
 
+fn anonymous_table_box_style() -> BoxStyle {
+    let mut s = BoxStyle::default();
+    s.display = Display::Table;
+    s.background_color = Color::TRANSPARENT;
+    s.border_style = [BorderStyle::None; 4];
+    s
+}
+
+pub(crate) fn layout_anonymous_table(
+    ctx: &mut LayoutContext<'_>,
+    parent_inh: css::InheritedStyle,
+    items: Vec<FlattenedItem>,
+    constraints: LayoutConstraints,
+) -> LayoutOutput {
+    let style = anonymous_table_box_style();
+    let edges = BoxEdges::resolve(&style, constraints.available_width);
+    let parsed = collect_table_structure_from_items(ctx, items);
+    layout_parsed_table(ctx, None, style, parent_inh, edges, parsed, None, constraints)
+}
+
+pub(crate) fn measure_anonymous_table_intrinsic(
+    ctx: &LayoutContext<'_>,
+    parent_inh: &css::InheritedStyle,
+    items: Vec<FlattenedItem>,
+) -> IntrinsicSizes {
+    let spacing = if parent_inh.border_collapse == BorderCollapse::Collapse {
+        0.0
+    } else {
+        parent_inh.border_spacing_px()
+    };
+    let parsed = collect_table_structure_from_items(ctx, items);
+    let (col_min, col_max, _) = compute_column_metrics(ctx, &parsed);
+    let h_sp = spacing * (parsed.num_cols as f32 + 1.0);
+    IntrinsicSizes {
+        min_content: (col_min.iter().sum::<f32>() + h_sp).max(0.0),
+        max_content: (col_max.iter().sum::<f32>() + h_sp).max(0.0),
+    }
+}
+
 impl FormattingContext for TableFC {
     fn layout(
         &self,
@@ -806,14 +846,69 @@ impl FormattingContext for TableFC {
             };
         }
 
+        let parsed = collect_table_structure(ctx, node);
+        layout_parsed_table(ctx, Some(node), style, inh, edges, parsed, forced_w, constraints)
+    }
+
+    fn measure_intrinsic(&self, ctx: &LayoutContext<'_>, node: NodeId) -> IntrinsicSizes {
+        if ctx.is_visually_hidden_sr_only(node) {
+            return IntrinsicSizes::default();
+        }
+        let style = ctx.styles.box_style(node);
+        let inh = ctx.styles.inherited(node);
+        let edges = BoxEdges::resolve(style, 0.0);
+        if let Some(px_w) = style.width.to_px_raw() {
+            let cw = match style.box_sizing {
+                BoxSizing::ContentBox => px_w,
+                BoxSizing::BorderBox => (px_w - edges.horizontal_pb()).max(0.0),
+            };
+            let clamped = clamp_intrinsic_sizes(cw, cw, style, &edges);
+            let m = edges.horizontal_pb() + edges.margin_left + edges.margin_right;
+            return IntrinsicSizes {
+                min_content: (clamped.min_content + m).max(0.0),
+                max_content: (clamped.max_content + m).max(0.0),
+            };
+        }
+
         let spacing = if inh.border_collapse == BorderCollapse::Collapse {
             0.0
         } else {
             inh.border_spacing_px()
         };
-
         let parsed = collect_table_structure(ctx, node);
-        if parsed.num_cols == 0 && parsed.captions.is_empty() {
+        let (col_min, col_max, _) = compute_column_metrics(ctx, &parsed);
+        let h_sp = spacing * (parsed.num_cols as f32 + 1.0);
+        let clamped = clamp_intrinsic_sizes(
+            col_min.iter().sum::<f32>() + h_sp,
+            col_max.iter().sum::<f32>() + h_sp,
+            style,
+            &edges,
+        );
+        let extra = edges.horizontal_pb() + edges.margin_left + edges.margin_right;
+
+        IntrinsicSizes {
+            min_content: (clamped.min_content + extra).max(0.0),
+            max_content: (clamped.max_content + extra).max(0.0),
+        }
+    }
+}
+
+fn layout_parsed_table(
+    ctx: &mut LayoutContext<'_>,
+    node_opt: Option<NodeId>,
+    style: BoxStyle,
+    inh: css::InheritedStyle,
+    edges: BoxEdges,
+    parsed: ParsedTable,
+    forced_w: Option<f32>,
+    constraints: LayoutConstraints,
+) -> LayoutOutput {
+    let spacing = if inh.border_collapse == BorderCollapse::Collapse {
+        0.0
+    } else {
+        inh.border_spacing_px()
+    };
+    if parsed.num_cols == 0 && parsed.captions.is_empty() {
             return LayoutOutput {
                 border_box: [constraints.x, constraints.y, 0.0, 0.0],
                 margin_top: edges.margin_top,
@@ -856,7 +951,7 @@ impl FormattingContext for TableFC {
                 BoxSizing::BorderBox => (raw - edges.horizontal_pb()).max(0.0),
             })
             .map(|v| v.max(0.0));
-        let should_clip_table = ctx.should_clip(node);
+        let should_clip_table = node_opt.is_some_and(|n| ctx.should_clip(n));
         let clip_x_hidden = matches!(style.overflow, Overflow::Hidden)
             || matches!(style.overflow_x(), Overflow::Hidden);
 
@@ -907,11 +1002,13 @@ impl FormattingContext for TableFC {
         let remaining = (constraints.available_width - border_w).max(0.0);
         let margins_unset_zero = style.margin_left().is_zero() && style.margin_right().is_zero();
         let centered_by_align_attr = margins_unset_zero
-            && ctx
-                .dom
-                .attr_align(node)
-                .is_some_and(|a| a.trim().eq_ignore_ascii_case("center"));
-        let centered_by_ancestor = margins_unset_zero && has_centering_ancestor(ctx, node);
+            && node_opt.is_some_and(|n| {
+                ctx.dom
+                    .attr_align(n)
+                    .is_some_and(|a| a.trim().eq_ignore_ascii_case("center"))
+            });
+        let centered_by_ancestor =
+            margins_unset_zero && node_opt.is_some_and(|n| has_centering_ancestor(ctx, n));
         let border_x = if (edges.margin_left_auto && edges.margin_right_auto)
             || centered_by_align_attr
             || centered_by_ancestor
@@ -925,7 +1022,7 @@ impl FormattingContext for TableFC {
 
         let rect_start = ctx.arena.rects.len();
         let cmd_start = ctx.arena.display_list.len();
-        let creates_sc = ctx.enter_stacking_scope(node, &style);
+        let creates_sc = node_opt.is_some_and(|n| ctx.enter_stacking_scope(n, &style));
         let df_start = ctx.deferred_fixed_len();
         let mut cur_y = constraints.y;
 
@@ -1013,15 +1110,17 @@ impl FormattingContext for TableFC {
         };
 
         let child_rect_start = ctx.arena.rects.len();
-        let clip_state = begin_container_clip(
-            ctx,
-            node,
-            &style,
-            &edges,
-            [border_x, table_top_y, border_w, 0.0],
-            None,
-            child_rect_start,
-        );
+        let clip_state = node_opt.and_then(|n| {
+            begin_container_clip(
+                ctx,
+                n,
+                &style,
+                &edges,
+                [border_x, table_top_y, border_w, 0.0],
+                None,
+                child_rect_start,
+            )
+        });
         let children_cmd_start = ctx.arena.display_list.len();
         let mut table_paint_slices: Vec<(usize, usize, i8, i32, usize)> = Vec::new();
 
@@ -1724,44 +1823,46 @@ impl FormattingContext for TableFC {
         let mut final_border_box = total_border_box;
         let mut rel_dx = 0.0f32;
         let mut rel_dy = 0.0f32;
-        if style.position == Position::Relative {
-            let inset = ctx.styles.inset_style(node);
-            if !inset.is_all_auto() {
-                let dx = inset
-                    .left()
-                    .resolve(constraints.available_width)
-                    .or_else(|| {
-                        inset
-                            .right()
-                            .resolve(constraints.available_width)
-                            .map(|r| -r)
-                    })
-                    .unwrap_or(0.0);
-                let dy = inset
-                    .top()
-                    .resolve(constraints.available_height.unwrap_or(0.0))
-                    .or_else(|| {
-                        inset
-                            .bottom()
-                            .resolve(constraints.available_height.unwrap_or(0.0))
-                            .map(|b| -b)
-                    })
-                    .unwrap_or(0.0);
-                if dx != 0.0 || dy != 0.0 {
-                    translate_layout_range(&mut ctx.arena, rect_start, cmd_start, dx, dy);
-                    ctx.shift_deferred_fixed_static_pos(df_start, dx, dy);
-                    final_border_box[0] += dx;
-                    final_border_box[1] += dy;
-                    rel_dx = dx;
-                    rel_dy = dy;
+        if let Some(node) = node_opt {
+            if style.position == Position::Relative {
+                let inset = ctx.styles.inset_style(node);
+                if !inset.is_all_auto() {
+                    let dx = inset
+                        .left()
+                        .resolve(constraints.available_width)
+                        .or_else(|| {
+                            inset
+                                .right()
+                                .resolve(constraints.available_width)
+                                .map(|r| -r)
+                        })
+                        .unwrap_or(0.0);
+                    let dy = inset
+                        .top()
+                        .resolve(constraints.available_height.unwrap_or(0.0))
+                        .or_else(|| {
+                            inset
+                                .bottom()
+                                .resolve(constraints.available_height.unwrap_or(0.0))
+                                .map(|b| -b)
+                        })
+                        .unwrap_or(0.0);
+                    if dx != 0.0 || dy != 0.0 {
+                        translate_layout_range(&mut ctx.arena, rect_start, cmd_start, dx, dy);
+                        ctx.shift_deferred_fixed_static_pos(df_start, dx, dy);
+                        final_border_box[0] += dx;
+                        final_border_box[1] += dy;
+                        rel_dx = dx;
+                        rel_dy = dy;
+                    }
                 }
+            } else if style.position == Position::Sticky {
+                let (dx, dy) =
+                    apply_sticky_offset(ctx, node, rect_start, cmd_start, &mut final_border_box);
+                ctx.shift_deferred_fixed_static_pos(df_start, dx, dy);
+                rel_dx = dx;
+                rel_dy = dy;
             }
-        } else if style.position == Position::Sticky {
-            let (dx, dy) =
-                apply_sticky_offset(ctx, node, rect_start, cmd_start, &mut final_border_box);
-            ctx.shift_deferred_fixed_static_pos(df_start, dx, dy);
-            rel_dx = dx;
-            rel_dy = dy;
         }
 
         let mut local_escaping_abs = Vec::new();
@@ -1877,10 +1978,12 @@ impl FormattingContext for TableFC {
         ctx.fixed_cb = prev_fixed_cb;
         if style.opacity == 0 {
             ctx.arena.display_list.truncate(cmd_start);
-        } else {
+        } else if let Some(node) = node_opt {
             ctx.emit_outline(node, final_border_box);
         }
-        ctx.arena.record_node_rect(node, final_border_box);
+        if let Some(node) = node_opt {
+            ctx.arena.record_node_rect(node, final_border_box);
+        }
         ctx.update_content_width(final_border_box[0] + final_border_box[2]);
 
         ctx.active_floats = saved_floats;
@@ -1890,49 +1993,6 @@ impl FormattingContext for TableFC {
             margin_top: edges.margin_top,
             margin_bottom: edges.margin_bottom,
         }
-    }
-
-    fn measure_intrinsic(&self, ctx: &LayoutContext<'_>, node: NodeId) -> IntrinsicSizes {
-        if ctx.is_visually_hidden_sr_only(node) {
-            return IntrinsicSizes::default();
-        }
-        let style = ctx.styles.box_style(node);
-        let inh = ctx.styles.inherited(node);
-        let edges = BoxEdges::resolve(style, 0.0);
-        if let Some(px_w) = style.width.to_px_raw() {
-            let cw = match style.box_sizing {
-                BoxSizing::ContentBox => px_w,
-                BoxSizing::BorderBox => (px_w - edges.horizontal_pb()).max(0.0),
-            };
-            let clamped = clamp_intrinsic_sizes(cw, cw, style, &edges);
-            let m = edges.horizontal_pb() + edges.margin_left + edges.margin_right;
-            return IntrinsicSizes {
-                min_content: (clamped.min_content + m).max(0.0),
-                max_content: (clamped.max_content + m).max(0.0),
-            };
-        }
-
-        let spacing = if inh.border_collapse == BorderCollapse::Collapse {
-            0.0
-        } else {
-            inh.border_spacing_px()
-        };
-        let parsed = collect_table_structure(ctx, node);
-        let (col_min, col_max, _) = compute_column_metrics(ctx, &parsed);
-        let h_sp = spacing * (parsed.num_cols as f32 + 1.0);
-        let clamped = clamp_intrinsic_sizes(
-            col_min.iter().sum::<f32>() + h_sp,
-            col_max.iter().sum::<f32>() + h_sp,
-            style,
-            &edges,
-        );
-        let extra = edges.horizontal_pb() + edges.margin_left + edges.margin_right;
-
-        IntrinsicSizes {
-            min_content: (clamped.min_content + extra).max(0.0),
-            max_content: (clamped.max_content + extra).max(0.0),
-        }
-    }
 }
 
 fn has_centering_ancestor(ctx: &LayoutContext<'_>, node: NodeId) -> bool {
@@ -2016,6 +2076,19 @@ fn collect_table_level_items(
 }
 
 fn collect_table_structure(ctx: &LayoutContext<'_>, table: NodeId) -> ParsedTable {
+    // Support an orphan `display: table-row` dispatched directly to `TableFC`.
+    if ctx.styles.box_style(table).display == Display::TableRow || ctx.dom.tag(table) == TagId::Tr {
+        return collect_table_structure_from_items(ctx, vec![FlattenedItem::Node(table)]);
+    }
+    let mut table_items = Vec::new();
+    collect_table_level_items(ctx, table, &mut table_items, 0);
+    collect_table_structure_from_items(ctx, table_items)
+}
+
+fn collect_table_structure_from_items(
+    ctx: &LayoutContext<'_>,
+    table_items: Vec<FlattenedItem>,
+) -> ParsedTable {
     let mut captions = Vec::new();
     let mut colgroups = Vec::new();
     let mut col_specs: Vec<(usize, usize, css::CompactLength)> = Vec::new();
@@ -2023,10 +2096,7 @@ fn collect_table_structure(ctx: &LayoutContext<'_>, table: NodeId) -> ParsedTabl
     let mut body_rows: Vec<RawTableRow> = Vec::new();
     let mut foot_rows: Vec<RawTableRow> = Vec::new();
 
-    // Support an orphan `display: table-row` dispatched directly to `TableFC`.
-    if ctx.styles.box_style(table).display == Display::TableRow || ctx.dom.tag(table) == TagId::Tr {
-        body_rows.push(RawTableRow::Explicit(table));
-    } else {
+    {
         let mut col_cursor = 0usize;
         let mut anon_cells: Vec<TableCellContent> = Vec::new();
         let flush_anon = |anon: &mut Vec<TableCellContent>, out: &mut Vec<RawTableRow>| {
@@ -2035,8 +2105,6 @@ fn collect_table_structure(ctx: &LayoutContext<'_>, table: NodeId) -> ParsedTabl
             }
         };
 
-        let mut table_items = Vec::new();
-        collect_table_level_items(ctx, table, &mut table_items, 0);
         for item in table_items {
             let child = match item {
                 FlattenedItem::PseudoBefore(owner) => {

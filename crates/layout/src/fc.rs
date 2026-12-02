@@ -1430,8 +1430,31 @@ pub(crate) fn layout_abspos_child(
     let top = inset.top().resolve(cb[3]);
     let bottom = inset.bottom().resolve(cb[3]);
 
+    let is_replaced = ctx.dom.kind(child) == NodeKind::Element
+        && (matches!(
+            ctx.dom.tag(child),
+            TagId::Img | TagId::Svg | TagId::Input | TagId::Textarea | TagId::Select
+        ) || crate::controls::is_renderable_image_object(ctx, child));
+
     let explicit_border_w =
         resolve_content_width(&style, &edges, cb[2]).map(|cw| cw + edges.horizontal_pb());
+    let explicit_border_h =
+        resolve_definite_content_height(&style, &edges, Some(cb[3])).map(|ch| ch + edges.vertical_pb());
+
+    let (replaced_w, replaced_h) = if is_replaced {
+        let tag = ctx.dom.tag(child);
+        let (iw, ih) = if tag == TagId::Img || tag == TagId::Object {
+            measure_image(ctx, child, cb[2])
+        } else if tag == TagId::Svg {
+            measure_svg(ctx, child, cb[2])
+        } else {
+            measure_form_control_with_height(ctx, child, cb[2], Some(cb[3]))
+        };
+        (Some(explicit_border_w.unwrap_or(iw)), Some(explicit_border_h.unwrap_or(ih)))
+    } else {
+        (explicit_border_w, explicit_border_h)
+    };
+
     let shrink_w = |ctx: &LayoutContext<'_>, max_avail: f32| -> f32 {
         let intr = dispatch_measure_intrinsic(ctx, child);
         let max_b = (max_avail - edges.margin_left - edges.margin_right).max(0.0);
@@ -1440,20 +1463,32 @@ pub(crate) fn layout_abspos_child(
         raw.min(max_b).max(min_b.min(max_b))
     };
 
-    let (abs_x, abs_w) = match (left, right, explicit_border_w) {
+    let (border_x, abs_w) = match (left, right, replaced_w) {
+        (Some(l), Some(r), Some(w)) => {
+            // CSS 2.1 §10.3.7 / §10.3.8: solve auto horizontal margins when left, right, width are non-auto.
+            let rem = cb[2] - l - r - w;
+            let ml = if edges.margin_left_auto && edges.margin_right_auto {
+                if rem >= 0.0 { rem * 0.5 } else { 0.0 }
+            } else if edges.margin_left_auto {
+                rem - edges.margin_right
+            } else {
+                edges.margin_left
+            };
+            (cb[0] + l + ml, w)
+        }
         (Some(l), Some(r), None) => {
             let w = (cb[2] - l - r - edges.margin_left - edges.margin_right).max(0.0);
             (cb[0] + l + edges.margin_left, w)
         }
-        (Some(l), _, Some(w)) => (cb[0] + l + edges.margin_left, w),
+        (Some(l), None, Some(w)) => (cb[0] + l + edges.margin_left, w),
         (Some(l), None, None) => {
             let w = shrink_w(ctx, (cb[2] - l).max(0.0));
             (cb[0] + l + edges.margin_left, w)
         }
-        (None, Some(r), Some(w)) => (cb[0] + cb[2] - r - edges.margin_right - w - edges.margin_left, w),
+        (None, Some(r), Some(w)) => (cb[0] + cb[2] - r - edges.margin_right - w, w),
         (None, Some(r), None) => {
             let w = shrink_w(ctx, (cb[2] - r).max(0.0));
-            (cb[0] + cb[2] - r - edges.margin_right - w - edges.margin_left, w)
+            (cb[0] + cb[2] - r - edges.margin_right - w, w)
         }
         (None, None, Some(w)) => (static_pos.0 + edges.margin_left, w),
         (None, None, None) => {
@@ -1461,16 +1496,29 @@ pub(crate) fn layout_abspos_child(
             (static_pos.0 + edges.margin_left, w)
         }
     };
+    let abs_x = border_x - edges.margin_left;
 
-    let explicit_border_h =
-        resolve_definite_content_height(&style, &edges, Some(cb[3])).map(|ch| ch + edges.vertical_pb());
+    let mt_auto = style.margin_top().is_auto();
+    let mb_auto = style.margin_bottom().is_auto();
 
-    let (abs_y, forced_h, align_bottom) = match (top, bottom, explicit_border_h) {
+    let (abs_y, forced_h, align_bottom) = match (top, bottom, replaced_h) {
+        (Some(t), Some(b), Some(h)) => {
+            // CSS 2.1 §10.6.4 / §10.6.5: solve auto vertical margins when top, bottom, height are non-auto.
+            let rem = cb[3] - t - b - h;
+            let mt = if mt_auto && mb_auto {
+                rem * 0.5
+            } else if mt_auto {
+                rem - edges.margin_bottom
+            } else {
+                edges.margin_top
+            };
+            (cb[1] + t + mt, Some(h), None)
+        }
         (Some(t), Some(b), None) => {
             let h = (cb[3] - t - b - edges.margin_top - edges.margin_bottom).max(0.0);
             (cb[1] + t + edges.margin_top, Some(h), None)
         }
-        (Some(t), _, h_opt) => (cb[1] + t + edges.margin_top, h_opt, None),
+        (Some(t), None, h_opt) => (cb[1] + t + edges.margin_top, h_opt, None),
         (None, Some(b), Some(h)) => (
             cb[1] + cb[3] - b - edges.margin_bottom - h,
             Some(h),

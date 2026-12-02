@@ -233,7 +233,7 @@ FAIL css-backgrounds/background-repeat-space-7.html
 FAIL css-backgrounds/background-repeat-space-8.html
 FAIL css-backgrounds/background-repeat-space-9.html
 PASS css-backgrounds/background-repeat/background-repeat-no-repeat.xht
-FAIL css-backgrounds/background-repeat/background-repeat-repeat-x.xht
+PASS css-backgrounds/background-repeat/background-repeat-repeat-x.xht
 PASS css-backgrounds/background-repeat/background-repeat-repeat-y.xht
 FAIL css-backgrounds/background-repeat/background-repeat-round-roundup.xht
 FAIL css-backgrounds/background-repeat/background-repeat-round.xht
@@ -752,7 +752,7 @@ PASS css-flexbox/abspos/flex-abspos-staticpos-align-self-safe-002.html
 PASS css-flexbox/abspos/flex-abspos-staticpos-align-self-safe-003.html
 FAIL css-flexbox/abspos/flex-abspos-staticpos-fallback-justify-content-001.html
 PASS css-flexbox/abspos/flex-abspos-staticpos-justify-self-001.html
-FAIL css-flexbox/abspos/flex-abspos-staticpos-margin-001.html
+PASS css-flexbox/abspos/flex-abspos-staticpos-margin-001.html
 FAIL css-flexbox/abspos/flex-abspos-staticpos-margin-002.html
 FAIL css-flexbox/abspos/flex-abspos-staticpos-margin-003.html
 PASS css-flexbox/abspos/flexbox-abspos-child-001a.html
@@ -2315,8 +2315,8 @@ FAIL css-sizing/div-min-content-orthogonal-block-size.tentative.html
 FAIL css-sizing/div-orthogonal-left-and-non-auto-margin.tentative.html
 FAIL css-sizing/div-top-and-non-auto-margin.tentative.html
 PASS css-sizing/dynamic-change-inline-size-003.html
-PASS css-sizing/fit-content-block-size-abspos.html
-PASS css-sizing/fit-content-block-size-fixedpos.html
+FAIL css-sizing/fit-content-block-size-abspos.html
+FAIL css-sizing/fit-content-block-size-fixedpos.html
 FAIL css-sizing/fit-content-negative-margin-inline.html
 PASS css-sizing/grid-item-image-percentage-min-height-computes-as-0.html
 FAIL css-sizing/hori-block-size-small-or-larger-than-container-with-min-or-max-content-1.html
@@ -2460,7 +2460,7 @@ FAIL css-tables/subpixel-table-width-001.html
 FAIL css-tables/table-cell-child-overflow-measure.html
 PASS css-tables/table-cell-inline-size-box-sizing-quirks.html
 FAIL css-tables/table-cell-overflow-auto-scrolled.html
-FAIL css-tables/table-cell-overflow-auto.html
+PASS css-tables/table-cell-overflow-auto.html
 PASS css-tables/table-cell-overflow-explicit-height-001.html
 PASS css-tables/table-cell-overflow-explicit-height-002.html
 FAIL css-tables/table-cell-percent-height-row-groups-print.html

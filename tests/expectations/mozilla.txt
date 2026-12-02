@@ -1,6 +1,6 @@
 # pbrowser reftest expectations: `<STATUS> <test path relative to the suite root>`.
 # Regenerate with `pbrowser --reftest <dir> --expectations <this file> --update-expectations`.
-FAIL abs-pos/abs-pos-auto-margin-1.pbtest.html
+PASS abs-pos/abs-pos-auto-margin-1.pbtest.html
 PASS abs-pos/auto-offset-inline-block-1.pbtest.html
 FAIL abs-pos/button-1.pbtest.html
 FAIL abs-pos/button-2.pbtest.html
