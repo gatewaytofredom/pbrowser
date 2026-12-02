@@ -3,6 +3,7 @@ Cargo.lock
 AGENTS.md
 CLAUDE.md
 *.png
+!docs/screenshots/*.png
 *.ppm
 *.bmp
 .DS_Store
