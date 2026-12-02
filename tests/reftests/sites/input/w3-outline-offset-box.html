@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="match" href="../expected/w3-outline-offset-box-ref.html">
+<style>
+  html, body { margin: 0; padding: 0; background-color: #ffffff; }
+  .stage {
+    overflow: hidden;
+    width: 200px;
+    height: 150px;
+    background-color: #ffffff;
+  }
+  .outlined {
+    width: 100px;
+    height: 60px;
+    margin: 20px;
+    background-color: #3b82f6;
+    outline: 4px solid #1e293b;
+    outline-offset: 6px;
+  }
+  .sibling {
+    width: 100px;
+    height: 30px;
+    margin: 20px;
+    background-color: #10b981;
+  }
+</style>
+</head>
+<body>
+  <div class="stage">
+    <div class="outlined"></div>
+    <div class="sibling"></div>
+  </div>
+</body>
+</html>

@@ -1,0 +1,32 @@
+ID: 004
+TITLE: Wave 4 - Positioning, containing blocks, and stacking contexts
+PRIORITY: P1
+AREA: layout
+STATUS: blocked
+CLAIMED_BY: lead-agent
+DEPENDS_ON: 001
+CREATED: 2026-12-02
+UPDATED: 2026-12-02
+
+GOAL:
+Execute Wave 4 of RENDERING_CORRECTNESS_PLAN.md:
+- CSS 2.1 §10.1 / §10.3.7 / §10.6.4 absolute/fixed containing block & inset resolution
+- Inline relative-positioned ancestors as containing blocks for abspos descendants
+- Stacking context creation and z-index sorting (transform, opacity, filter, flex/grid items)
+
+CONTEXT / FILES:
+- RENDERING_CORRECTNESS_PLAN.md
+- crates/layout/src/fc.rs
+- crates/layout/src/block.rs
+- crates/layout/src/display_list.rs
+
+ACCEPTANCE CRITERIA:
+- [x] Measurable progression on wpt-css2/position-*, abspos-*, and mozilla/abs-pos/
+- [ ] 0 unintended regressions across all 4 external suites + sites
+- [x] cargo test --workspace --quiet passes
+
+NOTES:
+- Coordinate with card 001 on mozilla/abs-pos/table-cell-4.pbtest.html.
+- [2026-12-02 04:31] Claimed by lead-agent
+- [2026-12-02 04:49] Root cause found for the whole *-applies-to-* family (~56 tests): parent/first-child top-margin collapse (CSS 2.1 8.3.1) was not implemented - body 8px + p 100px added instead of collapsing. Implemented in layout/block.rs (collapsing_first_child, effective_top_margin, first_chain_ends_empty; root margin in lib.rs); excludes BFC roots (body overflow is viewport-propagated so not excluded), fieldset, flex/grid items, contain/stacking triggers, multicol (new css MultiCol flag for column-count/width/columns), BFC child after floats (clearance-like), empty self-collapsing chains. Verified: wpt-css2/positioning 305/517 (59.0%) -> 328/517 (63.4%) = target >=60% MET; mozilla abs-pos 13/59 (22%) unchanged = target 55% NOT MET; css-position 35/166 (21%) unchanged = target 50% NOT MET (sticky, absolute-replaced sizing untouched). Suites vs expectations: progressions wpt-css2 768, css-modern 122, mozilla 69, ladybird 76. Regressions 12 = 10 known + 2 new (ladybird zoom/column-width: unsupported css zoom, diff only in zoomed bottom groups; grid-lanes-quirks-fill-viewport: unsupported display:grid-lanes now correctly collapses as block) - both previously passed accidentally. cargo test --workspace 290 passed 0 failed (new layout test parent_and_first_child_top_margins_collapse); release build ok; sites 24/24; wikipedia 7/7. Expectations NOT updated (regressions != 0).
+- [2026-12-02 05:01] Reopened as blocked: positioning/ target met (63.4%) but mozilla/abs-pos 13/59 and css-position 35/166 unchanged vs 55%/50% targets. Needs position:sticky clamping and absolute-replaced sizing, plus css zoom and display:grid-lanes support to clear 2 collateral regressions (ladybird zoom/column-width, grid-lanes-quirks-fill-viewport).

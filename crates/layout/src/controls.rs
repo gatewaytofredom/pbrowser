@@ -41,7 +41,10 @@ pub fn measure_image(ctx: &LayoutContext<'_>, node: NodeId, max_width: f32) -> (
     let src = if ctx.dom.tag(node) == TagId::Object {
         ctx.dom.attr(node, "data").unwrap_or("")
     } else {
-        ctx.dom.attr_src(node).unwrap_or("")
+        ctx.images
+            .selected_src(node)
+            .or_else(|| ctx.dom.attr_src(node))
+            .unwrap_or("")
     };
     let intrinsic = ctx.images.get(src).map(|(w, h)| (w as f32, h as f32));
 
@@ -124,8 +127,12 @@ pub fn measure_svg(ctx: &LayoutContext<'_>, node: NodeId, max_width: f32) -> (f3
 
     let (mut w, mut h) = match (spec_w, spec_h, vb) {
         (Some(w), Some(h), _) => (w, h),
-        (Some(w), None, Some((vw, vh))) if vw > 0.0 => (w, w * (vh / vw)),
-        (None, Some(h), Some((vw, vh))) if vh > 0.0 => (h * (vw / vh), h),
+        (Some(w), None, Some((vw, vh))) if vw > 0.0 => {
+            (w, (w as f64 * vh as f64 / vw as f64) as f32)
+        }
+        (None, Some(h), Some((vw, vh))) if vh > 0.0 => {
+            ((h as f64 * vw as f64 / vh as f64) as f32, h)
+        }
         (Some(w), None, _) => (w, w),
         (None, Some(h), _) => (h, h),
         (None, None, Some((vw, vh))) => (vw, vh),
@@ -141,11 +148,48 @@ pub fn measure_svg(ctx: &LayoutContext<'_>, node: NodeId, max_width: f32) -> (f3
         && w > max_w
         && w > 0.0
     {
-        let ratio = max_w / w;
-        w = max_w;
         if spec_h.is_none() {
-            h *= ratio;
+            h = (h as f64 * max_w as f64 / w as f64) as f32;
         }
+        w = max_w;
+    }
+    if max_width > 0.0 && w > max_width && spec_w.is_none() && w > 0.0 {
+        if spec_h.is_none() {
+            h = (h as f64 * max_width as f64 / w as f64) as f32;
+        }
+        w = max_width;
+    }
+    let min_w_resolved = if max_width > 0.0 {
+        style.min_width.resolve(max_width)
+    } else {
+        style.min_width.to_px_raw()
+    };
+    if let Some(min_w) = min_w_resolved
+        && !style.min_width.is_zero()
+        && w < min_w
+    {
+        if spec_h.is_none() && w > 0.0 {
+            h = (h as f64 * min_w as f64 / w as f64) as f32;
+        }
+        w = min_w;
+    }
+    if let Some(max_h) = style.max_height.to_px_raw()
+        && h > max_h
+        && h > 0.0
+    {
+        if spec_w.is_none() {
+            w = (w as f64 * max_h as f64 / h as f64) as f32;
+        }
+        h = max_h;
+    }
+    if let Some(min_h) = style.min_height.to_px_raw()
+        && !style.min_height.is_zero()
+        && h < min_h
+    {
+        if spec_w.is_none() && h > 0.0 {
+            w = (w as f64 * min_h as f64 / h as f64) as f32;
+        }
+        h = min_h;
     }
     (w.max(0.0), h.max(0.0))
 }
@@ -244,6 +288,7 @@ pub fn paint_svg(ctx: &mut LayoutContext<'_>, node: NodeId, rect: [f32; 4]) {
         xml,
         current_color: apply_opacity(inh.color, style.opacity),
     });
+    ctx.emit_outline(node, rect);
 }
 
 /// Emits display list commands for an `<img>` at `rect = [x, y, w, h]`.
@@ -259,7 +304,11 @@ pub fn paint_image(ctx: &mut LayoutContext<'_>, node: NodeId, rect: [f32; 4]) {
     let src = if ctx.dom.tag(node) == TagId::Object {
         ctx.dom.attr(node, "data").unwrap_or("").to_string()
     } else {
-        ctx.dom.attr_src(node).unwrap_or("").to_string()
+        ctx.images
+            .selected_src(node)
+            .or_else(|| ctx.dom.attr_src(node))
+            .unwrap_or("")
+            .to_string()
     };
     let alt = ctx.dom.attr_alt(node).unwrap_or("").to_string();
     ctx.arena.display_list.push(DrawCmd::DrawImage {
@@ -268,15 +317,27 @@ pub fn paint_image(ctx: &mut LayoutContext<'_>, node: NodeId, rect: [f32; 4]) {
         alt,
         node_id: node,
     });
+    ctx.emit_outline(node, rect);
 }
 
 /// Measures a form control (`<input>`, `<button>`, `<textarea>`, `<select>`) -> `(width, height)`.
 pub fn measure_form_control(ctx: &LayoutContext<'_>, node: NodeId, max_width: f32) -> (f32, f32) {
+    measure_form_control_with_height(ctx, node, max_width, None)
+}
+
+/// Measures a form control with an optional containing block height for percentage heights.
+pub fn measure_form_control_with_height(
+    ctx: &LayoutContext<'_>,
+    node: NodeId,
+    max_width: f32,
+    avail_height: Option<f32>,
+) -> (f32, f32) {
     let tag = ctx.dom.tag(node);
     let style = ctx.styles.box_style(node);
     let inh = ctx.styles.inherited(node);
     let font_size = inh.font_size.clamp(10.0, 28.0);
     let fid = FontId::from_inherited(inh);
+    let edges = crate::fc::BoxEdges::resolve(style, max_width.max(0.0));
 
     let (default_w, default_h) = match tag {
         TagId::Input => {
@@ -289,16 +350,24 @@ pub fn measure_form_control(ctx: &LayoutContext<'_>, node: NodeId, max_width: f3
                 || ty.eq_ignore_ascii_case("button")
                 || ty.eq_ignore_ascii_case("reset")
             {
-                let label = ctx
-                    .form_value(node)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(if ty.eq_ignore_ascii_case("reset") {
-                        "Reset"
-                    } else {
-                        "Submit"
-                    });
+                let label = match ctx.form_value(node) {
+                    Some(v) => v,
+                    None if ty.eq_ignore_ascii_case("reset") => "Reset",
+                    None if ty.eq_ignore_ascii_case("button") => "",
+                    None => "Submit",
+                };
                 let tw = ctx.fonts.measure_text(fid, label, font_size);
-                ((tw + 20.0).max(56.0), (font_size + 12.0).max(26.0))
+                if label.is_empty() {
+                    (
+                        26.0f32.max(edges.horizontal_pb()),
+                        (font_size + edges.vertical_pb().max(12.0)).max(26.0),
+                    )
+                } else {
+                    (
+                        (tw + edges.horizontal_pb().max(20.0)).max(56.0),
+                        (font_size + edges.vertical_pb().max(12.0)).max(26.0),
+                    )
+                }
             } else {
                 // Text/search/email/url/password input.
                 let size_chars = ctx
@@ -308,13 +377,12 @@ pub fn measure_form_control(ctx: &LayoutContext<'_>, node: NodeId, max_width: f3
                     .unwrap_or(20.0)
                     .clamp(4.0, 80.0);
                 let char_w = ctx.fonts.char_advance(fid, '0', font_size).max(7.0);
-                let w = (size_chars * char_w + 14.0).clamp(80.0, 480.0);
-                (w, (font_size + 12.0).max(26.0))
+                let w = (size_chars * char_w + edges.horizontal_pb().max(14.0)).clamp(80.0, 480.0);
+                (w, (font_size + edges.vertical_pb().max(12.0)).max(26.0))
             }
         }
         TagId::Button => {
             let label = collect_text_content(ctx.dom, node);
-            let edges = crate::fc::BoxEdges::resolve(style, max_width);
             let h_pb = edges.horizontal_pb();
             let v_pb = edges.vertical_pb();
             if label.is_empty() {
@@ -339,41 +407,83 @@ pub fn measure_form_control(ctx: &LayoutContext<'_>, node: NodeId, max_width: f3
                 .clamp(2.0, 30.0);
             let char_w = ctx.fonts.char_advance(FontId::MonoRegular, '0', font_size).max(7.0);
             (
-                (cols * char_w + 12.0).clamp(120.0, 560.0),
-                (rows * (font_size * 1.3) + 10.0).max(48.0),
+                (cols * char_w + edges.horizontal_pb().max(12.0)).clamp(120.0, 560.0),
+                (rows * (font_size * 1.3) + edges.vertical_pb().max(10.0)).max(48.0),
             )
         }
         TagId::Select => {
             let label = first_option_text(ctx.dom, node);
             let tw = ctx.fonts.measure_text(fid, &label, font_size);
-            ((tw + 30.0).max(90.0), (font_size + 12.0).max(26.0))
+            (
+                (tw + edges.horizontal_pb().max(30.0)).max(90.0),
+                (font_size + edges.vertical_pb().max(12.0)).max(26.0),
+            )
         }
         _ => (0.0, 0.0),
     };
 
-    let mut w = if max_width > 0.0 {
+    let spec_w = if max_width > 0.0 {
         style.width.resolve(max_width)
     } else {
         style.width.to_px_raw()
-    }
-    .unwrap_or(default_w);
-    let h = style.height.to_px_raw().unwrap_or(default_h);
+    };
+    let mut w = match spec_w {
+        Some(raw) => match style.box_sizing {
+            css::BoxSizing::ContentBox => raw + edges.horizontal_pb(),
+            css::BoxSizing::BorderBox => raw,
+        },
+        None => default_w,
+    };
 
-    if max_width > 0.0 {
-        if let Some(max_w) = style.max_width.resolve(max_width) {
-            w = w.min(max_w);
-        }
-        if let Some(min_w) = style.min_width.resolve(max_width) {
-            w = w.max(min_w);
-        }
+    let h_spec = crate::fc::resolve_height_length(style.height, avail_height);
+    let mut h = match h_spec {
+        Some(raw) => match style.box_sizing {
+            css::BoxSizing::ContentBox => raw + edges.vertical_pb(),
+            css::BoxSizing::BorderBox => raw,
+        },
+        None => default_h,
+    };
+
+    let resolve_w_bound = |len: css::CompactLength| -> Option<f32> {
+        let raw = if max_width > 0.0 {
+            len.resolve(max_width)
+        } else {
+            len.to_px_raw()
+        }?;
+        Some(match style.box_sizing {
+            css::BoxSizing::ContentBox => raw + edges.horizontal_pb(),
+            css::BoxSizing::BorderBox => raw,
+        })
+    };
+    if let Some(max_w) = resolve_w_bound(style.max_width) {
+        w = w.min(max_w.max(0.0));
+    }
+    if !style.min_width.is_zero()
+        && let Some(min_w) = resolve_w_bound(style.min_width)
+    {
+        w = w.max(min_w.max(0.0));
+    }
+    if max_width > 0.0 && style.width.is_percent() {
         w = w.min(max_width);
-    } else {
-        if let Some(max_w) = style.max_width.to_px_raw() {
-            w = w.min(max_w);
-        }
-        if let Some(min_w) = style.min_width.to_px_raw() {
-            w = w.max(min_w);
-        }
+    } else if max_width > 0.0 && spec_w.is_none() {
+        w = w.min(max_width);
+    }
+
+    if let Some(max_h) = crate::fc::resolve_height_length(style.max_height, avail_height) {
+        let mh = match style.box_sizing {
+            css::BoxSizing::ContentBox => max_h + edges.vertical_pb(),
+            css::BoxSizing::BorderBox => max_h,
+        };
+        h = h.min(mh.max(0.0));
+    }
+    if !style.min_height.is_zero()
+        && let Some(min_h) = crate::fc::resolve_height_length(style.min_height, avail_height)
+    {
+        let mh = match style.box_sizing {
+            css::BoxSizing::ContentBox => min_h + edges.vertical_pb(),
+            css::BoxSizing::BorderBox => min_h,
+        };
+        h = h.max(mh.max(0.0));
     }
 
     (w.max(0.0), h.max(0.0))
@@ -405,9 +515,9 @@ pub fn paint_form_control(ctx: &mut LayoutContext<'_>, node: NodeId, rect: [f32;
             }
             if ty.eq_ignore_ascii_case("checkbox") || ty.eq_ignore_ascii_case("radio") {
                 let radius = if ty.eq_ignore_ascii_case("radio") {
-                    (rect[2].min(rect[3]) * 0.5) as u8
+                    [(rect[2].min(rect[3]) * 0.5) as u8; 4]
                 } else {
-                    2
+                    [2; 4]
                 };
                 ctx.arena.display_list.push(DrawCmd::FillRect {
                     rect,
@@ -434,6 +544,7 @@ pub fn paint_form_control(ctx: &mut LayoutContext<'_>, node: NodeId, rect: [f32;
                         border_radius: radius,
                     });
                 }
+                ctx.emit_outline(node, rect);
                 return;
             }
 
@@ -442,18 +553,15 @@ pub fn paint_form_control(ctx: &mut LayoutContext<'_>, node: NodeId, rect: [f32;
                 || ty.eq_ignore_ascii_case("reset")
             {
                 let bg = apply_opacity(style.background_color, style.opacity);
-                let label = ctx
-                    .form_value(node)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(if ty.eq_ignore_ascii_case("reset") {
-                        "Reset"
-                    } else if ty.eq_ignore_ascii_case("button") {
-                        ""
-                    } else {
-                        "Submit"
-                    })
-                    .to_string();
+                let label = match ctx.form_value(node) {
+                    Some(v) => v,
+                    None if ty.eq_ignore_ascii_case("reset") => "Reset",
+                    None if ty.eq_ignore_ascii_case("button") => "",
+                    None => "Submit",
+                }
+                .to_string();
                 paint_button_box(ctx, node, rect, bg, &style, &label, fid, font_size, text_base_color);
+                ctx.emit_outline(node, rect);
                 return;
             }
 
@@ -464,6 +572,13 @@ pub fn paint_form_control(ctx: &mut LayoutContext<'_>, node: NodeId, rect: [f32;
                     rect,
                     color: bg,
                     border_radius: style.border_radius,
+                });
+            }
+            if let Some(bg_img) = ctx.styles.background(node) {
+                ctx.arena.display_list.push(DrawCmd::BackgroundImage {
+                    rect,
+                    bg: Box::new(bg_img.clone()),
+                border_radius: style.border_radius,
                 });
             }
             if style.has_visible_border() && !style.border_color.is_transparent() {
@@ -495,18 +610,31 @@ pub fn paint_form_control(ctx: &mut LayoutContext<'_>, node: NodeId, rect: [f32;
             };
 
             if !display_text.is_empty() {
+                let left_pad =
+                    (style.border_left_px() + style.padding_left().resolve_or_zero(rect[2])).max(6.0);
+                let right_pad =
+                    (style.border_right_px() + style.padding_right().resolve_or_zero(rect[2])).max(4.0);
+                let top_pad = style.border_top_px().max(1.0);
+                let bot_pad = style.border_bottom_px().max(1.0);
                 ctx.arena.display_list.push(DrawCmd::PushClip {
-                    rect: [rect[0] + 2.0, rect[1] + 1.0, (rect[2] - 4.0).max(0.0), (rect[3] - 2.0).max(0.0)],
+                    rect: [
+                        rect[0] + left_pad - 2.0,
+                        rect[1] + top_pad,
+                        (rect[2] - (left_pad - 2.0) - right_pad).max(0.0),
+                        (rect[3] - top_pad - bot_pad).max(0.0),
+                    ],
                 });
                 let baseline = rect[1] + ctx.fonts.baseline_offset(fid, font_size, rect[3]);
                 ctx.arena.display_list.push(DrawCmd::DrawText {
-                    x: rect[0] + 6.0,
+                    x: rect[0] + left_pad,
                     y: rect[1],
                     baseline,
                     text: display_text,
                     font_id: fid,
                     font_size,
                     color: text_color,
+                                    width: f32::INFINITY,
+                    letter_spacing: 0.0,
                 });
                 ctx.arena.display_list.push(DrawCmd::PopClip);
             }
@@ -525,14 +653,14 @@ pub fn paint_form_control(ctx: &mut LayoutContext<'_>, node: NodeId, rect: [f32;
             ctx.arena.display_list.push(DrawCmd::FillRect {
                 rect,
                 color: bg,
-                border_radius: style.border_radius.max(2),
+                border_radius: style.border_radius.map(|r| r.max(2)),
             });
             ctx.arena.display_list.push(DrawCmd::BorderRect {
                 rect,
                 widths: [1.0; 4],
                 styles: [css::BorderStyle::Solid; 4],
                 color: CONTROL_BORDER_COLOR,
-                border_radius: style.border_radius.max(2),
+                border_radius: style.border_radius.map(|r| r.max(2)),
             });
 
             let text = ctx
@@ -548,21 +676,33 @@ pub fn paint_form_control(ctx: &mut LayoutContext<'_>, node: NodeId, rect: [f32;
             };
 
             if !display_text.is_empty() {
+                let left_pad =
+                    (style.border_left_px() + style.padding_left().resolve_or_zero(rect[2])).max(6.0);
+                let right_pad =
+                    (style.border_right_px() + style.padding_right().resolve_or_zero(rect[2])).max(4.0);
+                let top_pad = (style.border_top_px() + style.padding_top().resolve_or_zero(rect[2])).max(4.0);
                 ctx.arena.display_list.push(DrawCmd::PushClip {
-                    rect: [rect[0] + 2.0, rect[1] + 2.0, (rect[2] - 4.0).max(0.0), (rect[3] - 4.0).max(0.0)],
+                    rect: [
+                        rect[0] + (left_pad - 4.0).max(2.0),
+                        rect[1] + 2.0,
+                        (rect[2] - (left_pad - 4.0).max(2.0) - right_pad).max(0.0),
+                        (rect[3] - 4.0).max(0.0),
+                    ],
                 });
                 let lh = (font_size * 1.3).max(16.0);
-                let mut cur_y = rect[1] + 4.0;
+                let mut cur_y = rect[1] + top_pad;
                 for line in display_text.split('\n') {
                     let baseline = cur_y + ctx.fonts.baseline_offset(FontId::MonoRegular, font_size, lh);
                     ctx.arena.display_list.push(DrawCmd::DrawText {
-                        x: rect[0] + 6.0,
+                        x: rect[0] + left_pad,
                         y: cur_y,
                         baseline,
                         text: line.to_string(),
                         font_id: FontId::MonoRegular,
                         font_size,
                         color,
+                                            width: f32::INFINITY,
+                        letter_spacing: 0.0,
                     });
                     cur_y += lh;
                 }
@@ -578,29 +718,38 @@ pub fn paint_form_control(ctx: &mut LayoutContext<'_>, node: NodeId, rect: [f32;
             ctx.arena.display_list.push(DrawCmd::FillRect {
                 rect,
                 color: bg,
-                border_radius: style.border_radius.max(2),
+                border_radius: style.border_radius.map(|r| r.max(2)),
             });
             ctx.arena.display_list.push(DrawCmd::BorderRect {
                 rect,
                 widths: [1.0; 4],
                 styles: [css::BorderStyle::Solid; 4],
                 color: CONTROL_BORDER_COLOR,
-                border_radius: style.border_radius.max(2),
+                border_radius: style.border_radius.map(|r| r.max(2)),
             });
             let label = first_option_text(ctx.dom, node);
             let baseline = rect[1] + ctx.fonts.baseline_offset(fid, font_size, rect[3]);
+            let left_pad =
+                (style.border_left_px() + style.padding_left().resolve_or_zero(rect[2])).max(6.0);
             ctx.arena.display_list.push(DrawCmd::PushClip {
-                rect: [rect[0] + 2.0, rect[1] + 1.0, (rect[2] - 4.0).max(0.0), (rect[3] - 2.0).max(0.0)],
+                rect: [
+                    rect[0] + (left_pad - 4.0).max(2.0),
+                    rect[1] + 1.0,
+                    (rect[2] - (left_pad - 4.0).max(2.0) - 2.0).max(0.0),
+                    (rect[3] - 2.0).max(0.0),
+                ],
             });
             if !label.is_empty() {
                 ctx.arena.display_list.push(DrawCmd::DrawText {
-                    x: rect[0] + 6.0,
+                    x: rect[0] + left_pad,
                     y: rect[1],
                     baseline,
                     text: label,
                     font_id: fid,
                     font_size,
                     color: inh.color,
+                                    width: f32::INFINITY,
+                    letter_spacing: 0.0,
                 });
             }
             ctx.arena.display_list.push(DrawCmd::DrawText {
@@ -611,11 +760,14 @@ pub fn paint_form_control(ctx: &mut LayoutContext<'_>, node: NodeId, rect: [f32;
                 font_id: fid,
                 font_size: (font_size * 0.85).max(10.0),
                 color: Color::DARK_GRAY,
+                            width: f32::INFINITY,
+                letter_spacing: 0.0,
             });
             ctx.arena.display_list.push(DrawCmd::PopClip);
         }
         _ => {}
     }
+    ctx.emit_outline(node, rect);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -635,6 +787,13 @@ fn paint_button_box(
             rect,
             color: bg,
             border_radius: style.border_radius,
+        });
+    }
+    if let Some(bg_img) = ctx.styles.background(node) {
+        ctx.arena.display_list.push(DrawCmd::BackgroundImage {
+            rect,
+            bg: Box::new(bg_img.clone()),
+                border_radius: style.border_radius,
         });
     }
     if style.has_visible_border() && !style.border_color.is_transparent() {
@@ -664,6 +823,8 @@ fn paint_button_box(
             font_id: fid,
             font_size,
             color: text_color,
+                    width: tw,
+            letter_spacing: 0.0,
         });
         ctx.arena.display_list.push(DrawCmd::PopClip);
     }
@@ -684,6 +845,8 @@ fn paint_button_box(
             font_id: a_fid,
             font_size: a_size,
             color: after.inherited.color,
+                    width: a_tw,
+            letter_spacing: 0.0,
         });
     }
 }

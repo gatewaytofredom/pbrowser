@@ -19,6 +19,39 @@ pub enum Token {
 }
 
 pub fn tokenize(input: &str) -> Vec<Token> {
+    tokenize_mode(input, false)
+}
+
+/// Removes XML CDATA section markers (`<![CDATA[`, `]]>`) from raw element text, as an XML
+/// parser would before handing `<style>`/`<script>` content to CSS/JS. Borrow-free fast path
+/// when the text has no CDATA section.
+fn strip_cdata_markers(raw: &str) -> String {
+    if !raw.contains("<![CDATA[") {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("<![CDATA[") {
+        out.push_str(&rest[..start]);
+        let body = &rest[start + 9..];
+        match body.find("]]>") {
+            Some(end) => {
+                out.push_str(&body[..end]);
+                rest = &body[end + 3..];
+            }
+            None => {
+                out.push_str(body);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Tokenizes `input`; `xml` enables the XHTML (`application/xhtml+xml`) differences the
+/// tree builder cannot see: CDATA sections inside raw-text elements are unwrapped.
+pub fn tokenize_mode(input: &str, xml: bool) -> Vec<Token> {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -153,6 +186,7 @@ pub fn tokenize(input: &str) -> Vec<Token> {
                 if !raw_text.is_empty() {
                     let text = match tag_id {
                         TagId::Title | TagId::Textarea => decode_entities(raw_text, false),
+                        _ if xml => strip_cdata_markers(raw_text),
                         _ => raw_text.to_string(),
                     };
                     tokens.push(Token::Text(text));

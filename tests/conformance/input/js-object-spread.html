@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="match" href="../expected/pass-green-ref.html">
+<style>
+  html, body { margin: 0; padding: 0; background-color: #ffffff; }
+  #status { width: 100px; height: 100px; background-color: #cc0000; }
+</style>
+</head>
+<body>
+<div id="status"></div>
+<script>
+try {
+  var ok = true;
+  var srcA = { a: 1, b: 2 };
+  var srcB = { c: 4 };
+  var merged = { ...srcA, b: 3, ...srcB };
+  if (merged.a !== 1 || merged.b !== 3 || merged.c !== 4) ok = false;
+
+  var safe = { ...null, ...undefined, ok: true };
+  if (safe.ok !== true) ok = false;
+
+  var orig = { x: 10, y: { z: 20 } };
+  var clone = { ...orig };
+  clone.x = 99;
+  if (orig.x !== 10 || clone.y !== orig.y) ok = false;
+
+  var fromArr = { ...["x", "y"] };
+  if (fromArr[0] !== "x" || fromArr[1] !== "y") ok = false;
+
+  var nested = { outer: { ...{ k: "v" }, m: 2 } };
+  if (nested.outer.k !== "v" || nested.outer.m !== 2) ok = false;
+
+  if (ok) {
+    document.getElementById("status").style.backgroundColor = "#008000";
+  }
+} catch (e) {}
+</script>
+</body>
+</html>

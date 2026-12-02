@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="match" href="../expected/pass-green-ref.html">
+<style>
+  html, body { margin: 0; padding: 0; background-color: #ffffff; }
+  #status { width: 100px; height: 100px; background-color: #cc0000; }
+</style>
+</head>
+<body>
+<div id="status"></div>
+<script>
+try {
+  var ok = true;
+  if (!"hello world".includes("world")) ok = false;
+  if ("hello".includes("Hello")) ok = false;
+  if (!"hello".includes("he", 0)) ok = false;
+  if ("hello".includes("he", 1)) ok = false;
+  if (!"hello".includes("lo", -5)) ok = false;
+  if (!"hello".includes("", 100)) ok = false;
+  if (!String.prototype.includes.call(12345, "23", 1)) ok = false;
+  if (String.prototype.includes.call(12345, "23", 2)) ok = false;
+
+  if (ok) {
+    document.getElementById("status").style.backgroundColor = "#008000";
+  }
+} catch (e) {}
+</script>
+</body>
+</html>

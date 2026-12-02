@@ -12,15 +12,17 @@ use crate::parser::{
     Stylesheet, parse_inline_declarations, parse_selector_list, parse_stylesheet,
 };
 use crate::properties::{
-    BackgroundImageSpec, BackgroundSizeSpec, ColorSpec, ContentSpec, FontSizeSpec, FontWeightSpec,
-    GridLineSpec, GridMinMaxBound, GridTrackSpec, LengthSpec, LineHeightSpec, NUM_PROPERTIES,
-    PropertyValue, TransformSpec, expand_declaration, parse_text_align, parse_vertical_align,
+    BackgroundImageSpec, BackgroundSizeSpec, ColorSchemeSpec, ColorSpec, ContentSpec, CursorSpec,
+    FontSizeSpec, FontWeightSpec, GridLineSpec, GridMinMaxBound, GridTrackSpec, LengthSpec,
+    LineHeightSpec, NUM_PROPERTIES, OverflowWrapSpec, PropertyValue, TextOverflowSpec,
+    TransformSpec, WordBreakSpec, expand_declaration, parse_text_align, parse_vertical_align,
 };
 use crate::style::{
-    BackgroundImage, BackgroundPosition, BackgroundSize, BackgroundStyle, BorderStyle, BoxStyle,
-    Color, CompactLength, FlexStyle, GradientStop, GridStyle, GridTrack, InheritedStyle,
-    InsetStyle, LinearGradient, PseudoElementStyle, RadialGradient, StyleStats, StyleTable,
-    Transform2D, Viewport,
+    AlignContent, AlignSelf, BackgroundImage, BackgroundOrigin, BackgroundPosition, BackgroundSize,
+    BackgroundStyle, BorderStyle, BoxAlignmentStyle, BoxStyle, Color, CompactLength, FlexStyle,
+    GradientStop, GridStyle, GridTrack, InheritedStyle, InsetStyle, JustifyItems, LinearGradient,
+    OutlineStyleData, OverflowWrap, PseudoElementStyle, RadialGradient, StyleStats, StyleTable,
+    TextOverflow, TextWrapStyle, Transform2D, Viewport, WordBreak,
 };
 use crate::ua::UA_STYLESHEET;
 use crate::vars::{
@@ -743,6 +745,11 @@ pub fn compute_styles_compiled(
     let mut backgrounds: HashMap<NodeId, BackgroundStyle> = HashMap::new();
     let mut before_styles: HashMap<NodeId, PseudoElementStyle> = HashMap::new();
     let mut after_styles: HashMap<NodeId, PseudoElementStyle> = HashMap::new();
+    let mut box_alignments: HashMap<NodeId, BoxAlignmentStyle> = HashMap::new();
+    let mut text_wraps: HashMap<NodeId, TextWrapStyle> = HashMap::new();
+    let mut outlines: HashMap<NodeId, OutlineStyleData> = HashMap::new();
+    let mut cursors: HashMap<NodeId, &'static str> = HashMap::new();
+    let mut color_schemes: HashMap<NodeId, &'static str> = HashMap::new();
     let mut stats = StyleStats {
         bloom_checks: 0,
         bloom_rejects: 0,
@@ -761,6 +768,27 @@ pub fn compute_styles_compiled(
         let parent_inh = parent_node
             .map(|p| inherited[p.index()])
             .unwrap_or_default();
+        let parent_tw = if text_wraps.is_empty() {
+            TextWrapStyle::default()
+        } else {
+            parent_node
+                .and_then(|p| text_wraps.get(&p).copied())
+                .unwrap_or_default()
+        };
+        let parent_cursor = if cursors.is_empty() {
+            "auto"
+        } else {
+            parent_node
+                .and_then(|p| cursors.get(&p).copied())
+                .unwrap_or("auto")
+        };
+        let parent_color_scheme = if color_schemes.is_empty() {
+            "normal"
+        } else {
+            parent_node
+                .and_then(|p| color_schemes.get(&p).copied())
+                .unwrap_or("normal")
+        };
 
         match dom.kind(node) {
             NodeKind::Document | NodeKind::Comment => {
@@ -772,6 +800,14 @@ pub fn compute_styles_compiled(
                 custom_props.inherit_only(node, parent_node);
                 inherited[i] = parent_inh;
                 box_style[i] = BoxStyle::default();
+                let inherited_tw = TextWrapStyle {
+                    overflow_wrap: parent_tw.overflow_wrap,
+                    word_break: parent_tw.word_break,
+                    text_overflow: TextOverflow::Clip,
+                };
+                if inherited_tw != TextWrapStyle::default() {
+                    text_wraps.insert(node, inherited_tw);
+                }
             }
             NodeKind::Element => {
                 stats.elements_styled += 1;
@@ -966,38 +1002,67 @@ pub fn compute_styles_compiled(
                     }
                 }
 
-                let (
-                    node_inh,
-                    node_box,
-                    node_flex,
-                    node_grid,
-                    node_inset,
-                    node_transform,
-                    node_z,
-                    node_bg,
-                ) = resolve_node_style(&scratch.slots, parent_inh, root_font_size, viewport);
+                let resolved = resolve_node_style(
+                    &scratch.slots,
+                    parent_inh,
+                    parent_tw,
+                    parent_cursor,
+                    parent_color_scheme,
+                    root_font_size,
+                    viewport,
+                );
                 if dom.tag(node) == TagId::Html {
-                    root_font_size = node_inh.font_size;
+                    root_font_size = resolved.inherited.font_size;
                 }
-                inherited[i] = node_inh;
-                box_style[i] = node_box;
-                if let Some(fl) = node_flex {
+                inherited[i] = resolved.inherited;
+                box_style[i] = resolved.box_style;
+                if let Some(fl) = resolved.flex {
                     flex_styles.insert(node, fl);
                 }
-                if let Some(gr) = node_grid {
+                if let Some(gr) = resolved.grid {
                     grid_styles.insert(node, gr);
                 }
-                if let Some(ins) = node_inset {
+                if let Some(ins) = resolved.inset {
                     insets.insert(node, ins);
                 }
-                if let Some(tr) = node_transform {
+                if let Some(tr) = resolved.transform {
                     transforms.insert(node, tr);
                 }
-                if let Some(z) = node_z {
+                if let Some(z) = resolved.z_index {
                     z_indices.insert(node, z);
                 }
-                if let Some(bg) = node_bg {
+                if let Some(mut bg) = resolved.background {
+                    // Positioning-area inset from the border box, per `background-origin`.
+                    // Percentage padding needs the containing block, so it is taken as zero here.
+                    let bs = &resolved.box_style;
+                    for (side, inset) in bg.origin_inset.iter_mut().enumerate() {
+                        let border = bs.border_width_px(side);
+                        let padding = match bg.origin {
+                            BackgroundOrigin::BorderBox => 0.0,
+                            BackgroundOrigin::PaddingBox => 0.0,
+                            BackgroundOrigin::ContentBox => bs.padding[side].resolve_or_zero(0.0),
+                        };
+                        *inset = match bg.origin {
+                            BackgroundOrigin::BorderBox => 0.0,
+                            _ => border + padding,
+                        };
+                    }
                     backgrounds.insert(node, bg);
+                }
+                if let Some(ba) = resolved.box_alignment {
+                    box_alignments.insert(node, ba);
+                }
+                if let Some(tw) = resolved.text_wrap {
+                    text_wraps.insert(node, tw);
+                }
+                if let Some(outl) = resolved.outline {
+                    outlines.insert(node, outl);
+                }
+                if let Some(cur) = resolved.cursor {
+                    cursors.insert(node, cur);
+                }
+                if let Some(cs) = resolved.color_scheme {
+                    color_schemes.insert(node, cs);
                 }
 
                 // 6. Resolve `::before` and `::after` pseudo-elements if any rules matched.
@@ -1007,7 +1072,7 @@ pub fn compute_styles_compiled(
                         compiled,
                         &custom_props,
                         node,
-                        node_inh,
+                        resolved.inherited,
                         root_font_size,
                         viewport,
                         &mut scratch,
@@ -1022,7 +1087,7 @@ pub fn compute_styles_compiled(
                         compiled,
                         &custom_props,
                         node,
-                        node_inh,
+                        resolved.inherited,
                         root_font_size,
                         viewport,
                         &mut scratch,
@@ -1044,6 +1109,11 @@ pub fn compute_styles_compiled(
     table.backgrounds = backgrounds;
     table.before_styles = before_styles;
     table.after_styles = after_styles;
+    table.box_alignments = box_alignments;
+    table.text_wraps = text_wraps;
+    table.outlines = outlines;
+    table.cursors = cursors;
+    table.color_schemes = color_schemes;
     table
 }
 
@@ -1149,18 +1219,30 @@ fn resolve_pseudo_element(
         }
     }
 
-    let (p_inh, p_box, _, _, _, _, _, _) =
-        resolve_node_style(&scratch.slots, originating_inh, root_font_size, viewport);
-    if p_box.display == crate::style::Display::None || p_box.opacity == 0 {
-        return None;
-    }
-    if content_text.is_empty() {
+    let resolved = resolve_node_style(
+        &scratch.slots,
+        originating_inh,
+        TextWrapStyle::default(),
+        "auto",
+        "normal",
+        root_font_size,
+        viewport,
+    );
+    if resolved.box_style.display == crate::style::Display::None || resolved.box_style.opacity == 0
+    {
         return None;
     }
     Some(PseudoElementStyle {
         content: content_text,
-        inherited: p_inh,
-        box_style: p_box,
+        inherited: resolved.inherited,
+        box_style: resolved.box_style,
+        text_wrap: resolved.text_wrap.unwrap_or_default(),
+        insets: resolved.inset,
+        background: resolved.background,
+        z_index: resolved.z_index,
+        flex: resolved.flex,
+        box_alignment: resolved.box_alignment,
+        transform: resolved.transform,
     })
 }
 
@@ -1312,19 +1394,76 @@ fn insert_unset_for_property(
     name: &str,
     key: CascadeKey,
 ) {
-    let pv = match name.to_ascii_lowercase().as_str() {
-        "color" => PropertyValue::Color(ColorSpec::Inherit),
-        "background-color" => PropertyValue::BackgroundColor(ColorSpec::Color(Color::TRANSPARENT)),
-        "border-color" => PropertyValue::BorderColor(ColorSpec::CurrentColor),
-        "font-size" => PropertyValue::FontSize(FontSizeSpec::Inherit),
-        "font-weight" => PropertyValue::FontWeight(FontWeightSpec::Inherit),
-        "display" => PropertyValue::Display(crate::style::Display::Inline),
-        "opacity" => PropertyValue::Opacity(255),
-        "width" => PropertyValue::Width(LengthSpec::Auto),
-        "height" => PropertyValue::Height(LengthSpec::Auto),
-        _ => return,
-    };
-    insert_slot(slots, pv, key);
+    match name.to_ascii_lowercase().as_str() {
+        "place-self" => {
+            insert_slot(slots, PropertyValue::AlignSelf(AlignSelf::Auto), key);
+            insert_slot(slots, PropertyValue::JustifySelf(AlignSelf::Auto), key);
+        }
+        "place-items" => {
+            insert_slot(
+                slots,
+                PropertyValue::AlignItems(crate::style::AlignItems::Stretch),
+                key,
+            );
+            insert_slot(slots, PropertyValue::JustifyItems(JustifyItems::Normal), key);
+        }
+        "place-content" => {
+            insert_slot(slots, PropertyValue::AlignContent(AlignContent::Normal), key);
+            insert_slot(
+                slots,
+                PropertyValue::JustifyContent(crate::style::JustifyContent::FlexStart),
+                key,
+            );
+        }
+        "outline" => {
+            insert_slot(slots, PropertyValue::OutlineWidth(LengthSpec::Px(3.0)), key);
+            insert_slot(slots, PropertyValue::OutlineStyle(BorderStyle::None), key);
+            insert_slot(
+                slots,
+                PropertyValue::OutlineColor(ColorSpec::CurrentColor),
+                key,
+            );
+        }
+        other => {
+            let pv = match other {
+                "color" => PropertyValue::Color(ColorSpec::Inherit),
+                "background-color" => {
+                    PropertyValue::BackgroundColor(ColorSpec::Color(Color::TRANSPARENT))
+                }
+                "border-color" => PropertyValue::BorderColor(ColorSpec::CurrentColor),
+                "font-size" => PropertyValue::FontSize(FontSizeSpec::Inherit),
+                "font-weight" => PropertyValue::FontWeight(FontWeightSpec::Inherit),
+                "display" => PropertyValue::Display(crate::style::Display::Inline),
+                "opacity" => PropertyValue::Opacity(255),
+                "width" => PropertyValue::Width(LengthSpec::Auto),
+                "min-width" | "min-inline-size" => PropertyValue::MinWidth(LengthSpec::Auto),
+                "height" => PropertyValue::Height(LengthSpec::Auto),
+                "min-height" | "min-block-size" => PropertyValue::MinHeight(LengthSpec::Auto),
+                "content" => PropertyValue::Content(ContentSpec::Normal),
+                "align-self" => PropertyValue::AlignSelf(AlignSelf::Auto),
+                "justify-self" => PropertyValue::JustifySelf(AlignSelf::Auto),
+                "justify-items" => PropertyValue::JustifyItems(JustifyItems::Normal),
+                "align-content" => PropertyValue::AlignContent(AlignContent::Normal),
+                "align-items" => PropertyValue::AlignItems(crate::style::AlignItems::Stretch),
+                "justify-content" => {
+                    PropertyValue::JustifyContent(crate::style::JustifyContent::FlexStart)
+                }
+                "overflow-wrap" | "word-wrap" => {
+                    PropertyValue::OverflowWrap(OverflowWrapSpec::Inherit)
+                }
+                "word-break" => PropertyValue::WordBreak(WordBreakSpec::Inherit),
+                "text-overflow" => PropertyValue::TextOverflow(TextOverflowSpec::Unset),
+                "outline-width" => PropertyValue::OutlineWidth(LengthSpec::Px(3.0)),
+                "outline-style" => PropertyValue::OutlineStyle(BorderStyle::None),
+                "outline-color" => PropertyValue::OutlineColor(ColorSpec::CurrentColor),
+                "outline-offset" => PropertyValue::OutlineOffset(LengthSpec::Px(0.0)),
+                "cursor" => PropertyValue::Cursor(CursorSpec::Inherit),
+                "color-scheme" => PropertyValue::ColorScheme(ColorSchemeSpec::Inherit),
+                _ => return,
+            };
+            insert_slot(slots, pv, key);
+        }
+    }
 }
 
 fn contains_attr_function(value: &str) -> bool {
@@ -1350,7 +1489,7 @@ fn contains_attr_function(value: &str) -> bool {
             continue;
         }
         if i + 5 <= bytes.len()
-            && value[i..i + 5].eq_ignore_ascii_case("attr(")
+            && bytes[i..i + 5].eq_ignore_ascii_case(b"attr(")
             && (i == 0
                 || (!bytes[i - 1].is_ascii_alphanumeric()
                     && bytes[i - 1] != b'-'
@@ -1388,7 +1527,7 @@ fn resolve_attr_functions(dom: &DomArena, node: NodeId, value: &str) -> Option<S
             continue;
         }
         if i + 5 <= bytes.len()
-            && value[i..i + 5].eq_ignore_ascii_case("attr(")
+            && bytes[i..i + 5].eq_ignore_ascii_case(b"attr(")
             && (i == 0
                 || (!bytes[i - 1].is_ascii_alphanumeric()
                     && bytes[i - 1] != b'-'
@@ -2140,6 +2279,14 @@ fn is_disabled_element(dom: &DomArena, node: NodeId) -> bool {
     if dom.has_attr_by_atom(node, dom.common.disabled) {
         return true;
     }
+    // `<option>` inside a disabled `<optgroup>` is disabled per HTML5 §4.10.10.
+    if dom.tag(node) == TagId::Option
+        && let Some(parent) = dom.parent(node)
+        && dom.tag(parent) == TagId::Optgroup
+        && dom.has_attr_by_atom(parent, dom.common.disabled)
+    {
+        return true;
+    }
     // Elements inside a disabled `<fieldset>` (except its first `<legend>` child) are disabled.
     if matches!(
         dom.tag(node),
@@ -2311,7 +2458,7 @@ fn matches_attr_op(val: &str, op: &AttrOp, ci: bool) -> bool {
             }
         }
         AttrOp::Includes(expected) => {
-            if expected.is_empty() {
+            if expected.is_empty() || expected.bytes().any(|b| b.is_ascii_whitespace()) {
                 return false;
             }
             val.split_ascii_whitespace().any(|tok| {
@@ -2324,10 +2471,11 @@ fn matches_attr_op(val: &str, op: &AttrOp, ci: bool) -> bool {
         }
         AttrOp::DashMatch(expected) => {
             if ci {
+                let nb = expected.as_bytes();
                 val.eq_ignore_ascii_case(expected)
-                    || (val.len() > expected.len()
-                        && val.as_bytes().get(expected.len()) == Some(&b'-')
-                        && val[..expected.len()].eq_ignore_ascii_case(expected))
+                    || (val.len() > nb.len()
+                        && val.as_bytes()[nb.len()] == b'-'
+                        && val.as_bytes()[..nb.len()].eq_ignore_ascii_case(nb))
             } else {
                 val == expected
                     || (val.starts_with(expected.as_str())
@@ -2339,8 +2487,8 @@ fn matches_attr_op(val: &str, op: &AttrOp, ci: bool) -> bool {
                 return false;
             }
             if ci {
-                val.len() >= expected.len()
-                    && val[..expected.len()].eq_ignore_ascii_case(expected)
+                let nb = expected.as_bytes();
+                val.len() >= nb.len() && val.as_bytes()[..nb.len()].eq_ignore_ascii_case(nb)
             } else {
                 val.starts_with(expected.as_str())
             }
@@ -2350,8 +2498,9 @@ fn matches_attr_op(val: &str, op: &AttrOp, ci: bool) -> bool {
                 return false;
             }
             if ci {
-                val.len() >= expected.len()
-                    && val[val.len() - expected.len()..].eq_ignore_ascii_case(expected)
+                let nb = expected.as_bytes();
+                val.len() >= nb.len()
+                    && val.as_bytes()[val.len() - nb.len()..].eq_ignore_ascii_case(nb)
             } else {
                 val.ends_with(expected.as_str())
             }
@@ -2361,7 +2510,10 @@ fn matches_attr_op(val: &str, op: &AttrOp, ci: bool) -> bool {
                 return false;
             }
             if ci {
-                val.to_ascii_lowercase().contains(&expected.to_ascii_lowercase())
+                let nb = expected.as_bytes();
+                val.as_bytes()
+                    .windows(nb.len())
+                    .any(|w| w.eq_ignore_ascii_case(nb))
             } else {
                 val.contains(expected.as_str())
             }
@@ -2387,6 +2539,14 @@ fn apply_presentational_hints(dom: &DomArena, node: NodeId, scratch: &mut Cascad
             PropertyValue::BackgroundColor(ColorSpec::Color(color)),
             hint_key,
         );
+    }
+
+    // `bordercolor` on `<table>` maps to `border-color` (HTML rendering section, tables).
+    if tag == TagId::Table
+        && let Some(c) = dom.attr(node, "bordercolor")
+        && let Some(color) = parse_legacy_html_color(c)
+    {
+        scratch.insert(PropertyValue::BorderColor(ColorSpec::Color(color)), hint_key);
     }
 
     // `color` on `<font>`
@@ -2436,37 +2596,15 @@ fn apply_presentational_hints(dom: &DomArena, node: NodeId, scratch: &mut Cascad
             | TagId::Object
             | TagId::Embed
     ) {
-        let mut has_w = false;
-        let mut has_h = false;
         if let Some(w) = dom.attr_width(node)
             && let Some(len) = parse_html_dimension(w)
         {
             scratch.insert(PropertyValue::Width(len), hint_key);
-            has_w = true;
         }
         if let Some(h) = dom.attr_height(node)
             && let Some(len) = parse_html_dimension(h)
         {
             scratch.insert(PropertyValue::Height(len), hint_key);
-            has_h = true;
-        }
-        if tag == TagId::Svg
-            && (!has_w || !has_h)
-            && let Some(vb) = dom.attr(node, "viewbox")
-        {
-            let nums: Vec<f32> = vb
-                .split(|c: char| c.is_ascii_whitespace() || c == ',')
-                .filter(|s| !s.is_empty())
-                .filter_map(|s| s.parse::<f32>().ok())
-                .collect();
-            if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
-                if !has_w {
-                    scratch.insert(PropertyValue::Width(LengthSpec::Px(nums[2].min(64.0))), hint_key);
-                }
-                if !has_h {
-                    scratch.insert(PropertyValue::Height(LengthSpec::Px(nums[3].min(64.0))), hint_key);
-                }
-            }
         }
     }
 
@@ -2617,24 +2755,32 @@ fn parse_table_border_attr(s: &str) -> f32 {
         .unwrap_or(0.0)
 }
 
-/// Converts winning cascaded property slots into
-/// `(InheritedStyle, BoxStyle, Option<FlexStyle>, Option<GridStyle>, Option<InsetStyle>, Option<Transform2D>, Option<i32>)`.
-#[allow(clippy::type_complexity)]
+struct ResolvedNodeStyle {
+    inherited: InheritedStyle,
+    box_style: BoxStyle,
+    flex: Option<FlexStyle>,
+    grid: Option<GridStyle>,
+    inset: Option<InsetStyle>,
+    transform: Option<Transform2D>,
+    z_index: Option<i32>,
+    background: Option<BackgroundStyle>,
+    box_alignment: Option<BoxAlignmentStyle>,
+    text_wrap: Option<TextWrapStyle>,
+    outline: Option<OutlineStyleData>,
+    cursor: Option<&'static str>,
+    color_scheme: Option<&'static str>,
+}
+
+/// Converts winning cascaded property slots into `ResolvedNodeStyle`.
 fn resolve_node_style(
     slots: &[Option<WinningProp>; NUM_PROPERTIES],
     parent: InheritedStyle,
+    parent_tw: TextWrapStyle,
+    parent_cursor: &'static str,
+    parent_color_scheme: &'static str,
     root_font_size: f32,
     vp: Viewport,
-) -> (
-    InheritedStyle,
-    BoxStyle,
-    Option<FlexStyle>,
-    Option<GridStyle>,
-    Option<InsetStyle>,
-    Option<Transform2D>,
-    Option<i32>,
-    Option<BackgroundStyle>,
-) {
+) -> ResolvedNodeStyle {
     let mut inh = parent;
     let mut bx = BoxStyle::default();
     let mut flex: Option<FlexStyle> = None;
@@ -2643,6 +2789,16 @@ fn resolve_node_style(
     let mut transform: Option<Transform2D> = None;
     let mut z_index: Option<i32> = None;
     let mut background: Option<BackgroundStyle> = None;
+    let mut box_alignment: Option<BoxAlignmentStyle> = None;
+    let mut tw = TextWrapStyle {
+        overflow_wrap: parent_tw.overflow_wrap,
+        word_break: parent_tw.word_break,
+        text_overflow: TextOverflow::Clip,
+    };
+    let mut outline: Option<OutlineStyleData> = None;
+    let mut outline_color_set = false;
+    let mut cursor = parent_cursor;
+    let mut color_scheme = parent_color_scheme;
     let mut grid_col_start = GridLineSpec::Auto;
     let mut grid_col_end = GridLineSpec::Auto;
     let mut grid_row_start = GridLineSpec::Auto;
@@ -2685,15 +2841,15 @@ fn resolve_node_style(
         inh.line_height = match spec {
             LineHeightSpec::Normal => em * 1.2,
             LineHeightSpec::Inherit => parent.line_height,
-            LineHeightSpec::Number(n) => (n * em).max(em * 0.8),
+            LineHeightSpec::Number(n) => (n * em).max(0.0),
             LineHeightSpec::Length(l) => l
                 .to_px(em, root_font_size, vp, em)
                 .unwrap_or(em * 1.2)
-                .max(1.0),
+                .max(0.0),
         };
     } else if font_size_changed {
         let ratio = if parent.font_size > 0.0 {
-            (parent.line_height / parent.font_size).clamp(1.1, 2.0)
+            (parent.line_height / parent.font_size).clamp(0.0, 4.0)
         } else {
             1.2
         };
@@ -2771,9 +2927,11 @@ fn resolve_node_style(
                     ColorSpec::CurrentColor | ColorSpec::Inherit => inh.color,
                 };
             }
-            &PropertyValue::BorderRadius(l) => {
-                if let Some(px) = l.to_px(em, root_font_size, vp, 0.0) {
-                    bx.border_radius = px.clamp(0.0, 255.0).round() as u8;
+            PropertyValue::BorderRadius(corners) => {
+                for (i, l) in corners.iter().enumerate() {
+                    if let Some(px) = l.to_px(em, root_font_size, vp, 0.0) {
+                        bx.border_radius[i] = px.clamp(0.0, 255.0).round() as u8;
+                    }
                 }
             }
             &PropertyValue::BackgroundColor(c) => {
@@ -2796,6 +2954,26 @@ fn resolve_node_style(
             &PropertyValue::TextAlign(ta) => inh.text_align = ta,
             &PropertyValue::TextDecoration(td) => inh.text_decoration = td,
             &PropertyValue::WhiteSpace(ws) => inh.white_space = ws,
+            &PropertyValue::TextTransform(tt) => inh.text_transform = tt,
+            &PropertyValue::TextIndent(l) => {
+                // em/rem/vw resolve now; percentages stay relative to the containing block width.
+                inh.text_indent = l.to_compact(em, root_font_size, vp);
+            }
+            &PropertyValue::BackgroundOrigin(o) => {
+                background.get_or_insert_with(BackgroundStyle::default).origin = o;
+            }
+            &PropertyValue::BackgroundClipText(t) => {
+                if t {
+                    background.get_or_insert_with(BackgroundStyle::default).clip_text = true;
+                } else if let Some(bg) = background.as_mut() {
+                    bg.clip_text = false;
+                }
+            }
+            &PropertyValue::LetterSpacing(l) => {
+                inh.letter_spacing = l
+                    .and_then(|l| l.to_px(em, root_font_size, vp, 0.0))
+                    .unwrap_or(0.0);
+            }
             &PropertyValue::VerticalAlign(va) => bx.vertical_align = va,
             &PropertyValue::ListStyleType(ls) => inh.list_style_type = ls,
             &PropertyValue::BorderCollapse(bc) => inh.border_collapse = bc,
@@ -2811,9 +2989,38 @@ fn resolve_node_style(
             &PropertyValue::OverflowY(ov) => bx.set_overflow_y(ov),
             PropertyValue::Quotes(_)
             | PropertyValue::TextUnderlineOffset(_)
-            | PropertyValue::Isolation(_)
-            | PropertyValue::MixBlendMode(_)
-            | PropertyValue::BackdropFilter(_) => {}
+            => {}
+            &PropertyValue::BackdropFilter(ref bf) => {
+                if *bf != crate::style::BackdropFilter::default() {
+                    bx.set_stack_flag(BoxStyle::STACK_BLEND, true);
+                }
+            }
+            &PropertyValue::FilterSc(on) => bx.set_stack_flag(BoxStyle::STACK_FILTER, on),
+            &PropertyValue::FlowRoot(on) => bx.set_table_flag(BoxStyle::DISPLAY_FLOW_ROOT, on),
+            &PropertyValue::TableCaption(on) => bx.set_table_flag(BoxStyle::TABLE_CAPTION, on),
+            &PropertyValue::CaptionSideBottom(on) => {
+                bx.set_table_flag(BoxStyle::TABLE_CAPTION_BOTTOM, on)
+            }
+            &PropertyValue::Preserve3dSc(on) => bx.set_stack_flag(BoxStyle::STACK_PRESERVE_3D, on),
+            &PropertyValue::AnimationSc(on) => bx.set_stack_flag(BoxStyle::STACK_ANIMATION, on),
+            &PropertyValue::WillChangeSc(on) => bx.set_stack_flag(BoxStyle::STACK_WILL_CHANGE, on),
+            &PropertyValue::Isolation(iso) => {
+                if iso == crate::style::Isolation::Isolate {
+                    bx.set_stack_flag(BoxStyle::STACK_BLEND, true);
+                }
+            }
+            &PropertyValue::MixBlendMode(m) => {
+                if m != crate::style::MixBlendMode::Normal {
+                    bx.set_stack_flag(BoxStyle::STACK_BLEND, true);
+                }
+            }
+            &PropertyValue::PerspectiveSc(on) => bx.set_stack_flag(BoxStyle::STACK_PERSPECTIVE, on),
+            &PropertyValue::ContainSc(on) => bx.set_stack_flag(BoxStyle::STACK_CONTAIN, on),
+            &PropertyValue::MultiCol(on) => bx.set_stack_flag(BoxStyle::MULTICOL, on),
+            &PropertyValue::TableLayoutFixed(on) => {
+                bx.set_table_flag(BoxStyle::TABLE_LAYOUT_FIXED, on)
+            }
+            &PropertyValue::ClipPathSc(on) => bx.set_stack_flag(BoxStyle::STACK_CLIP_PATH, on),
             &PropertyValue::Visibility(vis) => inh.visibility = vis,
             &PropertyValue::Float(fl) => bx.float = fl,
             &PropertyValue::Clear(cl) => bx.set_clear(cl),
@@ -2893,17 +3100,21 @@ fn resolve_node_style(
                     }
                 }
             }
-            PropertyValue::GridTemplateColumns(specs) => {
-                grid.get_or_insert_with(GridStyle::default).template_columns = specs
+            PropertyValue::GridTemplateColumns(specs, names) => {
+                let g = grid.get_or_insert_with(GridStyle::default);
+                g.template_columns = specs
                     .iter()
                     .map(|&s| resolve_grid_track(s, em, root_font_size, vp))
                     .collect();
+                g.col_line_names = names.to_vec();
             }
-            PropertyValue::GridTemplateRows(specs) => {
-                grid.get_or_insert_with(GridStyle::default).template_rows = specs
+            PropertyValue::GridTemplateRows(specs, names) => {
+                let g = grid.get_or_insert_with(GridStyle::default);
+                g.template_rows = specs
                     .iter()
                     .map(|&s| resolve_grid_track(s, em, root_font_size, vp))
                     .collect();
+                g.row_line_names = names.to_vec();
             }
             PropertyValue::GridTemplateAreas(areas) => {
                 grid.get_or_insert_with(GridStyle::default).template_areas = areas.to_vec();
@@ -2912,10 +3123,10 @@ fn resolve_node_style(
                 grid.get_or_insert_with(GridStyle::default).area =
                     area.as_ref().map(|a| a.to_string());
             }
-            &PropertyValue::GridColumnStart(spec) => grid_col_start = spec,
-            &PropertyValue::GridColumnEnd(spec) => grid_col_end = spec,
-            &PropertyValue::GridRowStart(spec) => grid_row_start = spec,
-            &PropertyValue::GridRowEnd(spec) => grid_row_end = spec,
+            PropertyValue::GridColumnStart(spec) => grid_col_start = spec.clone(),
+            PropertyValue::GridColumnEnd(spec) => grid_col_end = spec.clone(),
+            PropertyValue::GridRowStart(spec) => grid_row_start = spec.clone(),
+            PropertyValue::GridRowEnd(spec) => grid_row_end = spec.clone(),
             &PropertyValue::ZIndex(z) => z_index = z,
             PropertyValue::BackgroundImage(spec) => {
                 let bg = background.get_or_insert_with(BackgroundStyle::default);
@@ -2992,6 +3203,84 @@ fn resolve_node_style(
             &PropertyValue::BackgroundRepeat(rep) => {
                 background.get_or_insert_with(BackgroundStyle::default).repeat = rep;
             }
+            &PropertyValue::AlignSelf(v) => {
+                box_alignment
+                    .get_or_insert_with(BoxAlignmentStyle::default)
+                    .align_self = v;
+            }
+            &PropertyValue::JustifySelf(v) => {
+                box_alignment
+                    .get_or_insert_with(BoxAlignmentStyle::default)
+                    .justify_self = v;
+            }
+            &PropertyValue::JustifyItems(v) => {
+                box_alignment
+                    .get_or_insert_with(BoxAlignmentStyle::default)
+                    .justify_items = v;
+            }
+            &PropertyValue::AlignContent(v) => {
+                box_alignment
+                    .get_or_insert_with(BoxAlignmentStyle::default)
+                    .align_content = v;
+            }
+            &PropertyValue::OverflowWrap(spec) => {
+                tw.overflow_wrap = match spec {
+                    OverflowWrapSpec::Value(v) => v,
+                    OverflowWrapSpec::Inherit | OverflowWrapSpec::Unset => parent_tw.overflow_wrap,
+                    OverflowWrapSpec::Initial => OverflowWrap::Normal,
+                };
+            }
+            &PropertyValue::WordBreak(spec) => {
+                tw.word_break = match spec {
+                    WordBreakSpec::Value(v) => v,
+                    WordBreakSpec::Inherit | WordBreakSpec::Unset => parent_tw.word_break,
+                    WordBreakSpec::Initial => WordBreak::Normal,
+                };
+                // css-text-3 §5.2: the deprecated `word-break: break-word` is defined as
+                // `word-break: normal` plus `overflow-wrap: anywhere`.
+                if matches!(spec, WordBreakSpec::Value(WordBreak::BreakWord)) {
+                    tw.overflow_wrap = OverflowWrap::Anywhere;
+                }
+            }
+            &PropertyValue::TextOverflow(spec) => {
+                tw.text_overflow = match spec {
+                    TextOverflowSpec::Value(v) => v,
+                    TextOverflowSpec::Inherit => parent_tw.text_overflow,
+                    TextOverflowSpec::Initial | TextOverflowSpec::Unset => TextOverflow::Clip,
+                };
+            }
+            &PropertyValue::OutlineWidth(l) => {
+                let px = l.to_px(em, root_font_size, vp, 0.0).unwrap_or(3.0).max(0.0);
+                outline.get_or_insert_with(OutlineStyleData::default).width = px;
+            }
+            &PropertyValue::OutlineStyle(s) => {
+                outline.get_or_insert_with(OutlineStyleData::default).style = s;
+            }
+            &PropertyValue::OutlineColor(c) => {
+                outline_color_set = true;
+                outline.get_or_insert_with(OutlineStyleData::default).color = match c {
+                    ColorSpec::Color(col) => col,
+                    ColorSpec::CurrentColor | ColorSpec::Inherit => inh.color,
+                };
+            }
+            &PropertyValue::OutlineOffset(l) => {
+                let px = l.to_px(em, root_font_size, vp, 0.0).unwrap_or(0.0);
+                outline.get_or_insert_with(OutlineStyleData::default).offset = px;
+            }
+            &PropertyValue::Cursor(spec) => {
+                cursor = match spec {
+                    CursorSpec::Value(s) => s,
+                    CursorSpec::Inherit | CursorSpec::Unset => parent_cursor,
+                    CursorSpec::Initial => "auto",
+                };
+            }
+            &PropertyValue::ColorScheme(spec) => {
+                color_scheme = match spec {
+                    ColorSchemeSpec::Value(s) => s,
+                    ColorSchemeSpec::Inherit | ColorSchemeSpec::Unset => parent_color_scheme,
+                    ColorSchemeSpec::Initial => "normal",
+                };
+            }
             // Already handled above (or resolved separately for pseudo-elements)
             PropertyValue::FontSize(_)
             | PropertyValue::LineHeight(_)
@@ -3001,14 +3290,58 @@ fn resolve_node_style(
     }
 
     // Resolve grid item placement lines (`grid-column` / `grid-row`)
-    let (cs, ce) = resolve_grid_line_pair(grid_col_start, grid_col_end);
-    let (rs, re) = resolve_grid_line_pair(grid_row_start, grid_row_end);
-    if cs.is_some() || ce.is_some() || rs.is_some() || re.is_some() {
+    let (cs, ce) = resolve_grid_line_pair(&grid_col_start, &grid_col_end);
+    let (rs, re) = resolve_grid_line_pair(&grid_row_start, &grid_row_end);
+    let has_line_spec = grid_col_start != GridLineSpec::Auto
+        || grid_col_end != GridLineSpec::Auto
+        || grid_row_start != GridLineSpec::Auto
+        || grid_row_end != GridLineSpec::Auto;
+    if cs.is_some() || ce.is_some() || rs.is_some() || re.is_some() || has_line_spec {
         let g = grid.get_or_insert_with(GridStyle::default);
         g.column_start = cs;
         g.column_end = ce;
         g.row_start = rs;
         g.row_end = re;
+        g.column_start_spec = grid_col_start;
+        g.column_end_spec = grid_col_end;
+        g.row_start_spec = grid_row_start;
+        g.row_end_spec = grid_row_end;
+    }
+
+    // CSS 2.1 §9.7: floated and absolutely positioned boxes compute to a block-level display.
+    // Out-of-flow `inline` / `inline-block` boxes keep their inline display here because layout
+    // uses it to find their static position inside the line; only table-internal displays,
+    // which have no such role, are blockified for them.
+    {
+        use crate::style::{Display, Float, Position};
+        let floated = bx.float != Float::None;
+        let abs = matches!(bx.position, Position::Absolute | Position::Fixed);
+        bx.display = match bx.display {
+            Display::TableRow
+            | Display::TableCell
+            | Display::TableRowGroup
+            | Display::TableHeaderGroup
+            | Display::TableFooterGroup
+                if floated || abs =>
+            {
+                Display::Block
+            }
+            Display::Inline | Display::InlineBlock if floated => Display::Block,
+            Display::InlineFlex if floated => Display::Flex,
+            Display::InlineGrid if floated => Display::Grid,
+            other => other,
+        };
+        // `clear` applies only to block-level elements (CSS 2.1 §9.5.2).
+        if matches!(
+            bx.display,
+            Display::TableRow
+                | Display::TableCell
+                | Display::TableRowGroup
+                | Display::TableHeaderGroup
+                | Display::TableFooterGroup
+        ) {
+            bx.set_clear(crate::style::Clear::None);
+        }
     }
 
     // Populate grid gaps when this node is a grid container or already has grid properties.
@@ -3026,7 +3359,14 @@ fn resolve_node_style(
     // Without SVG mask compositing, elements using `mask-image: url(...)` + `background-color`
     // (such as Wikipedia Vector 2022 `.vector-icon`) would paint solid opaque rectangles.
     if has_mask_image {
+        bx.set_stack_flag(BoxStyle::STACK_MASK, true);
         bx.background_color = Color::TRANSPARENT;
+    }
+
+    if let Some(ref mut o) = outline
+        && !outline_color_set
+    {
+        o.color = inh.color;
     }
 
     let flex = flex.filter(|f| *f != FlexStyle::default());
@@ -3034,7 +3374,26 @@ fn resolve_node_style(
     let inset = inset.filter(|i| !i.is_all_auto());
     let transform = transform.filter(|t| !t.is_identity());
     let background = background.filter(|b| b.image != BackgroundImage::None);
-    (inh, bx, flex, grid, inset, transform, z_index, background)
+    let box_alignment = box_alignment.filter(|a| *a != BoxAlignmentStyle::default());
+    let text_wrap = Some(tw).filter(|t| *t != TextWrapStyle::default());
+    let outline = outline.filter(|o| *o != OutlineStyleData::default());
+    let cursor = (cursor != "auto").then_some(cursor);
+    let color_scheme = (color_scheme != "normal").then_some(color_scheme);
+    ResolvedNodeStyle {
+        inherited: inh,
+        box_style: bx,
+        flex,
+        grid,
+        inset,
+        transform,
+        z_index,
+        background,
+        box_alignment,
+        text_wrap,
+        outline,
+        cursor,
+        color_scheme,
+    }
 }
 
 fn resolve_grid_track(spec: GridTrackSpec, em: f32, rem: f32, vp: Viewport) -> GridTrack {
@@ -3073,21 +3432,21 @@ fn resolve_grid_track(spec: GridTrackSpec, em: f32, rem: f32, vp: Viewport) -> G
     }
 }
 
-fn resolve_grid_line_pair(start: GridLineSpec, end: GridLineSpec) -> (Option<i16>, Option<i16>) {
+fn resolve_grid_line_pair(start: &GridLineSpec, end: &GridLineSpec) -> (Option<i16>, Option<i16>) {
     match (start, end) {
-        (GridLineSpec::Line(s), GridLineSpec::Line(e)) => (Some(s), Some(e)),
-        (GridLineSpec::Line(s), GridLineSpec::Span(n)) => {
+        (&GridLineSpec::Line(s), &GridLineSpec::Line(e)) => (Some(s), Some(e)),
+        (&GridLineSpec::Line(s), &GridLineSpec::Span(n)) => {
             (Some(s), Some(s.saturating_add(n as i16)))
         }
-        (GridLineSpec::Line(s), GridLineSpec::Auto) => (Some(s), None),
-        (GridLineSpec::Span(n), GridLineSpec::Line(e)) => {
+        (&GridLineSpec::Line(s), GridLineSpec::Auto) => (Some(s), None),
+        (&GridLineSpec::Span(n), &GridLineSpec::Line(e)) => {
             (Some(e.saturating_sub(n as i16)), Some(e))
         }
-        (GridLineSpec::Span(n), GridLineSpec::Auto) => (None, Some(n as i16)),
-        (GridLineSpec::Auto, GridLineSpec::Line(e)) => (None, Some(e)),
-        (GridLineSpec::Auto, GridLineSpec::Span(n)) => (None, Some(n as i16)),
-        (GridLineSpec::Span(n), GridLineSpec::Span(_)) => (None, Some(n as i16)),
-        (GridLineSpec::Auto, GridLineSpec::Auto) => (None, None),
+        (&GridLineSpec::Span(n), GridLineSpec::Auto) => (None, Some(n as i16)),
+        (GridLineSpec::Auto, &GridLineSpec::Line(e)) => (None, Some(e)),
+        (GridLineSpec::Auto, &GridLineSpec::Span(n)) => (None, Some(n as i16)),
+        (&GridLineSpec::Span(n), &GridLineSpec::Span(_)) => (None, Some(n as i16)),
+        _ => (None, None),
     }
 }
 
@@ -3322,9 +3681,10 @@ mod tests {
         // Closed `<details>` hides non-summary children
         assert_ne!(table.box_style(summary).display, Display::None);
         assert_eq!(table.box_style(detail_body).display, Display::None);
-        // `<svg viewBox="0 0 24 24">` sized to 24x24, `<path>` hidden
-        assert_eq!(table.box_style(svg).width.to_px_raw(), Some(24.0));
-        assert_eq!(table.box_style(svg).height.to_px_raw(), Some(24.0));
+        // `<svg viewBox="0 0 24 24">` without width/height attrs leaves CSS width/height `auto`
+        // (sized intrinsically from `viewBox` in layout `measure_svg`), while `<path>` is hidden.
+        assert!(table.box_style(svg).width.is_auto());
+        assert!(table.box_style(svg).height.is_auto());
         assert_eq!(table.box_style(path).display, Display::None);
     }
 
@@ -3644,5 +4004,393 @@ mod tests {
         assert!(element_matches(&dom, li1, "li.completed"));
         assert!(!element_matches(&dom, li2, "li.completed"));
         assert!(!element_matches(&dom, doc, "body"));
+    }
+
+    #[test]
+    fn box_alignment_text_wrap_outline_cursor_and_color_scheme_cascade() {
+        let mut dom = DomArena::new();
+        let doc = dom.push_document();
+        let html = dom.push_element(doc, "html", &[]);
+        let body = dom.push_element(html, "body", &[]);
+        let grid = dom.push_element(body, "div", &[("class", "grid")]);
+        let item = dom.push_element(grid, "div", &[("class", "item")]);
+        let item_txt = dom.push_text(item, "hello");
+        let ov_box = dom.push_element(item, "span", &[("class", "ov")]);
+        let ov_txt = dom.push_text(ov_box, "world");
+        let contents_el = dom.push_element(body, "div", &[("class", "contents-box")]);
+        let out_el = dom.push_element(body, "button", &[("class", "focused")]);
+        dom.finalize_tree();
+
+        let css = r#"
+            body { cursor: url(a.cur) 2 2, pointer; color-scheme: light dark; }
+            .grid {
+                display: grid;
+                place-items: first baseline safe center;
+                place-content: space-evenly end;
+                overflow-wrap: anywhere;
+                word-break: break-all;
+                text-overflow: ellipsis;
+            }
+            .item {
+                place-self: center left;
+                cursor: grab;
+            }
+            .item::before {
+                content: "";
+                display: block;
+                width: 12px;
+                height: 12px;
+                background-color: #ff0000;
+                align-self: flex-end;
+                justify-self: stretch;
+            }
+            .ov {
+                overflow-wrap: initial;
+                text-overflow: inherit;
+                color-scheme: only dark;
+            }
+            @supports (display: contents) {
+                .contents-box { display: contents; }
+            }
+            .focused {
+                color: #112233;
+                outline: 2px dashed;
+                outline-offset: -3px;
+            }
+        "#;
+
+        let table = compute_styles_from_css(&dom, &[css], Viewport::default(), InteractionState::default());
+
+        // Box alignment & PseudoElementStyle.box_alignment
+        let ga = table.box_alignment(grid);
+        assert_eq!(ga.justify_items, JustifyItems::Center);
+        assert_eq!(ga.align_content, AlignContent::SpaceEvenly);
+        assert_eq!(table.flex_style(grid).align_items, crate::style::AlignItems::Baseline);
+        assert_eq!(
+            table.flex_style(grid).justify_content,
+            crate::style::JustifyContent::FlexEnd
+        );
+        let ia = table.box_alignment(item);
+        assert_eq!(ia.align_self, AlignSelf::Center);
+        assert_eq!(ia.justify_self, AlignSelf::FlexStart);
+        assert_eq!(table.get_computed_prop(item, "align-self"), "center");
+        assert_eq!(table.get_computed_prop(item, "justify-self"), "flex-start");
+
+        // Empty content visual-box ::before preserved with box_alignment
+        let before = table.before(item).expect("visual-box ::before must not be dropped");
+        assert_eq!(before.content, "");
+        assert_eq!(before.box_style.display, crate::style::Display::Block);
+        let ba = before.box_alignment.expect("pseudo box_alignment must be populated");
+        assert_eq!(ba.align_self, AlignSelf::FlexEnd);
+        assert_eq!(ba.justify_self, AlignSelf::Stretch);
+
+        // TextWrapStyle inheritance (overflow-wrap & word-break inherit to elements and Text nodes; text-overflow does not)
+        let gtw = table.text_wrap(grid);
+        assert_eq!(gtw.overflow_wrap, OverflowWrap::Anywhere);
+        assert_eq!(gtw.word_break, WordBreak::BreakAll);
+        assert_eq!(gtw.text_overflow, TextOverflow::Ellipsis);
+
+        let itw = table.text_wrap(item);
+        assert_eq!(itw.overflow_wrap, OverflowWrap::Anywhere);
+        assert_eq!(itw.word_break, WordBreak::BreakAll);
+        assert_eq!(itw.text_overflow, TextOverflow::Clip);
+
+        let ttw = table.text_wrap(item_txt);
+        assert_eq!(ttw.overflow_wrap, OverflowWrap::Anywhere);
+        assert_eq!(ttw.word_break, WordBreak::BreakAll);
+        assert_eq!(ttw.text_overflow, TextOverflow::Clip);
+
+        // `overflow-wrap: initial` resets to Normal; `text-overflow: inherit` inherits parent (`Clip` here)
+        let otw = table.text_wrap(ov_box);
+        assert_eq!(otw.overflow_wrap, OverflowWrap::Normal);
+        assert_eq!(otw.word_break, WordBreak::BreakAll);
+        assert_eq!(otw.text_overflow, TextOverflow::Clip);
+        assert_eq!(table.text_wrap(ov_txt).overflow_wrap, OverflowWrap::Normal);
+
+        // display: contents + @supports (display: contents)
+        assert!(table.box_style(contents_el).is_contents());
+        assert_eq!(table.get_computed_prop(contents_el, "display"), "contents");
+
+        // outline* + currentColor + negative offset
+        let out = table.outline(out_el);
+        assert!(out.is_visible());
+        assert_eq!(out.width, 2.0);
+        assert_eq!(out.style, BorderStyle::Dashed);
+        assert_eq!(out.color, Color::rgb(0x11, 0x22, 0x33));
+        assert_eq!(out.offset, -3.0);
+        assert_eq!(table.get_computed_prop(out_el, "outline-offset"), "-3px");
+
+        // cursor & color-scheme inheritance + get_computed_prop
+        assert_eq!(table.get_computed_prop(grid, "cursor"), "pointer");
+        assert_eq!(table.get_computed_prop(item, "cursor"), "grab");
+        assert_eq!(table.get_computed_prop(ov_box, "cursor"), "grab");
+        assert_eq!(table.get_computed_prop(item, "color-scheme"), "light dark");
+        assert_eq!(table.get_computed_prop(ov_box, "color-scheme"), "only dark");
+    }
+
+    #[test]
+    fn pseudo_empty_content_and_ua_dialog_disabled_optgroup_and_utf8_attr_regression() {
+        let mut dom = DomArena::new();
+        let doc = dom.push_document();
+        let html = dom.push_element(doc, "html", &[]);
+        let body = dom.push_element(html, "body", &[]);
+        let none_pseudo = dom.push_element(body, "div", &[("class", "none-pseudo")]);
+        let normal_pseudo = dom.push_element(body, "div", &[("class", "normal-pseudo")]);
+        let empty_pos = dom.push_element(body, "div", &[("class", "empty-pos")]);
+        let dlg_closed = dom.push_element(body, "dialog", &[]);
+        let dlg_open = dom.push_element(body, "dialog", &[("open", "")]);
+        let cb = dom.push_element(body, "input", &[("type", "checkbox"), ("checked", "")]);
+        let sel = dom.push_element(body, "select", &[]);
+        let og = dom.push_element(sel, "optgroup", &[("disabled", "")]);
+        let opt_in_og = dom.push_element(og, "option", &[]);
+        let opt_enabled = dom.push_element(sel, "option", &[]);
+        let utf8_el = dom.push_element(body, "div", &[("data-utf8", "éa🦀bc"), ("data-cls", "a b")]);
+        dom.finalize_tree();
+
+        let css = r#"
+            .none-pseudo::before { content: none; display: block; width: 10px; height: 10px; }
+            .normal-pseudo::before { content: normal; display: block; width: 10px; height: 10px; }
+            .empty-pos::after { content: ""; position: absolute; top: 4px; border: 1px solid #000; }
+            option:disabled { color: #999999; }
+            option:enabled { color: #008000; }
+            input:checked { outline: 2px solid #0000ff; }
+        "#;
+
+        let table = compute_styles_from_css(&dom, &[css], Viewport::default(), InteractionState::default());
+
+        assert!(table.before(none_pseudo).is_none());
+        assert!(table.before(normal_pseudo).is_none());
+        let after = table.after(empty_pos).expect("empty positioned ::after must exist");
+        assert_eq!(after.box_style.position, crate::style::Position::Absolute);
+        assert_eq!(after.insets.unwrap().top().to_px_raw(), Some(4.0));
+
+        // UA dialog:not([open]) hides closed dialog, keeps dialog[open] block
+        assert_eq!(table.box_style(dlg_closed).display, crate::style::Display::None);
+        assert_eq!(table.box_style(dlg_open).display, crate::style::Display::Block);
+
+        // UA checkbox padding/border/bg reset + :checked
+        assert_eq!(table.box_style(cb).background_color, Color::TRANSPARENT);
+        assert_eq!(table.box_style(cb).padding_left().to_px_raw(), Some(0.0));
+        assert!(table.outline(cb).is_visible());
+
+        // <optgroup disabled><option> inherits :disabled
+        assert_eq!(table.inherited(opt_in_og).color, Color::rgb(0x99, 0x99, 0x99));
+        assert_eq!(table.inherited(opt_enabled).color, Color::rgb(0x00, 0x80, 0x00));
+
+        // Multi-byte UTF-8 case-insensitive [attr^=] / [attr$=] / [attr*=] must NOT panic
+        assert!(!element_matches(&dom, utf8_el, r#"[data-utf8^="ab" i]"#));
+        assert!(!element_matches(&dom, utf8_el, r#"[data-utf8$="ab" i]"#));
+        assert!(element_matches(&dom, utf8_el, r#"[data-utf8*="🦀B" i]"#));
+        assert!(!element_matches(&dom, utf8_el, r#"[data-utf8^="ÉA" i]"#)); // UTF-8 non-ASCII case folding stays safe
+        assert!(!element_matches(&dom, utf8_el, r#"[data-cls~="a b"]"#));
+        assert!(!element_matches(&dom, utf8_el, r#"[data-utf8^=""]"#));
+    }
+
+    #[test]
+    fn shorthand_var_invalidation_unset_outline_color_and_escaped_attr_cascade() {
+        let mut dom = DomArena::new();
+        let doc = dom.push_document();
+        let html = dom.push_element(doc, "html", &[]);
+        let body = dom.push_element(html, "body", &[]);
+        let var_self = dom.push_element(body, "div", &[("id", "var-self")]);
+        let var_items = dom.push_element(body, "div", &[("id", "var-items")]);
+        let var_content = dom.push_element(body, "div", &[("id", "var-content")]);
+        let var_outline = dom.push_element(body, "div", &[("id", "var-outline")]);
+        let plain_red = dom.push_element(body, "div", &[("id", "plain-red")]);
+        let attr_comma = dom.push_element(body, "div", &[("attr", "a],b")]);
+        let attr_brace = dom.push_element(body, "div", &[("attr", "a]{b")]);
+        let after = dom.push_element(body, "div", &[("class", "after")]);
+        dom.finalize_tree();
+
+        let css = r#"
+            #var-self { place-self: center end; place-self: var(--missing); }
+            #var-items { place-items: center end; place-items: var(--missing); }
+            #var-content { place-content: space-between center; place-content: var(--missing); }
+            #var-outline { color: #00ff00; outline: 2px solid #ff0000; outline: var(--missing); }
+            #plain-red { color: rgb(255, 0, 0); }
+            [attr=a\],b], .other { color: #ff0000; }
+            [attr=a\]\{b] { color: #123456; }
+            .after { color: #654321; }
+        "#;
+
+        let table =
+            compute_styles_from_css(&dom, &[css], Viewport::default(), InteractionState::default());
+
+        // Shorthand var(--missing) must reset all constituent longhands to initial/unset
+        let ba_self = table.box_alignment(var_self);
+        assert_eq!(ba_self.align_self, AlignSelf::Auto);
+        assert_eq!(ba_self.justify_self, AlignSelf::Auto);
+
+        assert_eq!(
+            table.flex_style(var_items).align_items,
+            crate::style::AlignItems::Stretch
+        );
+        assert_eq!(
+            table.box_alignment(var_items).justify_items,
+            JustifyItems::Normal
+        );
+
+        assert_eq!(
+            table.box_alignment(var_content).align_content,
+            AlignContent::Normal
+        );
+        assert_eq!(
+            table.flex_style(var_content).justify_content,
+            crate::style::JustifyContent::FlexStart
+        );
+
+        assert!(!table.outline(var_outline).is_visible());
+        assert_eq!(table.get_computed_prop(var_outline, "outline-style"), "none");
+        assert_eq!(table.get_computed_prop(var_outline, "outline-width"), "0px");
+        assert_eq!(
+            table.get_computed_prop(var_outline, "outline-color"),
+            "rgb(0, 255, 0)"
+        );
+
+        // Unset outline-color falls back to currentColor (inherited color)
+        assert_eq!(
+            table.get_computed_prop(plain_red, "outline-color"),
+            "rgb(255, 0, 0)"
+        );
+
+        // Unquoted escaped attribute selectors in stylesheet cascade properly without swallowing rules
+        assert_eq!(table.inherited(attr_comma).color, Color::rgb(255, 0, 0));
+        assert_eq!(table.inherited(attr_brace).color, Color::rgb(0x12, 0x34, 0x56));
+        assert_eq!(table.inherited(after).color, Color::rgb(0x65, 0x43, 0x21));
+    }
+
+    #[test]
+    fn out_of_flow_blockification_clear_and_border_spacing_defaults() {
+        use crate::style::{Clear, Display};
+        let mut dom = DomArena::new();
+        let doc = dom.push_document();
+        let html = dom.push_element(doc, "html", &[]);
+        let body = dom.push_element(html, "body", &[]);
+        let fl_group = dom.push_element(body, "div", &[("class", "fl-group")]);
+        let fl_inline = dom.push_element(body, "span", &[("class", "fl-inline")]);
+        let abs_inline = dom.push_element(body, "span", &[("class", "abs-inline")]);
+        let abs_cell = dom.push_element(body, "div", &[("class", "abs-cell")]);
+        let group_clear = dom.push_element(body, "div", &[("class", "group-clear")]);
+        let fl_group_clear = dom.push_element(body, "div", &[("class", "fl-group-clear")]);
+        let div_table = dom.push_element(body, "div", &[("class", "div-table")]);
+        let html_table = dom.push_element(body, "table", &[]);
+        dom.finalize_tree();
+        let css = r#"
+            .fl-group { float: right; display: table-row-group; }
+            .fl-inline { float: left; }
+            .abs-inline { position: absolute; display: inline; }
+            .abs-cell { position: absolute; display: table-cell; }
+            .group-clear { display: table-row-group; clear: both; }
+            .fl-group-clear { float: left; display: table-row-group; clear: both; }
+            .div-table { display: table; }
+        "#;
+        let t = compute_styles_from_css(&dom, &[css], Viewport::default(), InteractionState::default());
+        // CSS 2.1 §9.7: floats are blockified; abspos table-internals too.
+        assert_eq!(t.box_style(fl_group).display, Display::Block);
+        assert_eq!(t.box_style(fl_inline).display, Display::Block);
+        assert_eq!(t.box_style(abs_cell).display, Display::Block);
+        // Out-of-flow inline boxes keep `inline` so layout can find their static position.
+        assert_eq!(t.box_style(abs_inline).display, Display::Inline);
+        // `clear` applies only to block-level boxes.
+        assert_eq!(t.box_style(group_clear).clear(), Clear::None);
+        assert_eq!(t.box_style(fl_group_clear).clear(), Clear::Both);
+        // `border-spacing` is 0 unless the UA sheet's `table` rule applies.
+        assert_eq!(t.inherited(div_table).border_spacing_px(), 0.0);
+        assert_eq!(t.inherited(html_table).border_spacing_px(), 2.0);
+    }
+
+    #[test]
+    fn min_width_min_height_default_auto_and_initial_unset() {
+        let mut dom = DomArena::new();
+        let doc = dom.push_document();
+        let html = dom.push_element(doc, "html", &[]);
+        let body = dom.push_element(html, "body", &[]);
+        let def_el = dom.push_element(body, "div", &[("id", "def")]);
+        let init_el = dom.push_element(body, "div", &[("id", "init")]);
+        let unset_el = dom.push_element(body, "div", &[("id", "unset")]);
+        let var_fail_el = dom.push_element(body, "div", &[("id", "var-fail")]);
+        dom.finalize_tree();
+
+        let css = r#"
+            #init { min-width: 50px; min-height: 40px; min-width: initial; min-height: initial; }
+            #unset { min-inline-size: 80px; min-block-size: 60px; min-inline-size: unset; min-block-size: unset; }
+            #var-fail { min-width: 90px; min-height: 70px; min-width: var(--missing); min-height: var(--missing); }
+        "#;
+        let table =
+            compute_styles_from_css(&dom, &[css], Viewport::default(), InteractionState::default());
+
+        assert!(table.box_style(def_el).min_width.is_auto());
+        assert!(table.box_style(def_el).min_height.is_auto());
+        assert_eq!(table.get_computed_prop(def_el, "min-width"), "auto");
+        assert_eq!(table.get_computed_prop(def_el, "min-height"), "auto");
+
+        assert!(table.box_style(init_el).min_width.is_auto());
+        assert!(table.box_style(init_el).min_height.is_auto());
+        assert!(table.box_style(unset_el).min_width.is_auto());
+        assert!(table.box_style(unset_el).min_height.is_auto());
+        assert!(table.box_style(var_fail_el).min_width.is_auto());
+        assert!(table.box_style(var_fail_el).min_height.is_auto());
+    }
+
+    #[test]
+    fn named_grid_lines_and_line_specs_cascade() {
+        use std::sync::Arc;
+
+        let mut dom = DomArena::new();
+        let doc = dom.push_document();
+        let html = dom.push_element(doc, "html", &[]);
+        let body = dom.push_element(html, "body", &[]);
+        let grid = dom.push_element(body, "div", &[("id", "grid")]);
+        let item_sh = dom.push_element(grid, "div", &[("id", "shorthand")]);
+        let item_pair = dom.push_element(grid, "div", &[("id", "pair")]);
+        let item_span = dom.push_element(grid, "div", &[("id", "span-named")]);
+        dom.finalize_tree();
+
+        let css = r#"
+            #grid {
+                display: grid;
+                grid-template-columns: [full-start] 1fr [content-start] 800px [content-end] 1fr [full-end];
+                grid-template-rows: repeat(2, [row-start] 40px [row-end]);
+            }
+            #shorthand { grid-column: content; }
+            #pair { grid-column: full-start / content-end; grid-row: row-start / row-end; }
+            #span-named { grid-column: 1 / span content-end; }
+        "#;
+        let table =
+            compute_styles_from_css(&dom, &[css], Viewport::default(), InteractionState::default());
+
+        let gs = table.grid_style(grid).expect("grid style");
+        assert_eq!(
+            gs.col_line_names,
+            vec![
+                (Arc::from("full-start"), 1),
+                (Arc::from("content-start"), 2),
+                (Arc::from("content-end"), 3),
+                (Arc::from("full-end"), 4),
+            ]
+        );
+        assert_eq!(
+            gs.row_line_names,
+            vec![
+                (Arc::from("row-start"), 1),
+                (Arc::from("row-end"), 2),
+                (Arc::from("row-start"), 2),
+                (Arc::from("row-end"), 3),
+            ]
+        );
+
+        let g_sh = table.grid_style(item_sh).expect("shorthand");
+        assert_eq!(g_sh.column_start_spec, GridLineSpec::Named(Arc::from("content")));
+        assert_eq!(g_sh.column_end_spec, GridLineSpec::Named(Arc::from("content")));
+
+        let g_pair = table.grid_style(item_pair).expect("pair");
+        assert_eq!(g_pair.column_start_spec, GridLineSpec::Named(Arc::from("full-start")));
+        assert_eq!(g_pair.column_end_spec, GridLineSpec::Named(Arc::from("content-end")));
+        assert_eq!(g_pair.row_start_spec, GridLineSpec::Named(Arc::from("row-start")));
+        assert_eq!(g_pair.row_end_spec, GridLineSpec::Named(Arc::from("row-end")));
+
+        let g_span = table.grid_style(item_span).expect("span-named");
+        assert_eq!(g_span.column_start_spec, GridLineSpec::Line(1));
+        assert_eq!(g_span.column_end_spec, GridLineSpec::SpanNamed(1, Arc::from("content-end")));
     }
 }

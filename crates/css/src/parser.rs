@@ -174,6 +174,22 @@ impl Specificity {
     };
 }
 
+/// Advances past a backslash escape at `bytes[i] == b'\\'`, preserving UTF-8 char boundaries.
+#[inline]
+fn advance_escaped(input: &str, i: usize) -> usize {
+    let bytes = input.as_bytes();
+    if i + 1 < bytes.len() {
+        if bytes[i + 1] < 128 {
+            i + 2
+        } else {
+            let ch_len = input[i + 1..].chars().next().map_or(1, char::len_utf8);
+            i + 1 + ch_len
+        }
+    } else {
+        i + 1
+    }
+}
+
 /// Strips `/* ... */` comments from CSS input while preserving quoted strings.
 fn strip_comments(input: &str) -> String {
     let bytes = input.as_bytes();
@@ -203,6 +219,14 @@ fn strip_comments(input: &str) -> String {
                 out.push(ch);
                 i += ch.len_utf8();
             }
+            continue;
+        }
+        if b == b'\\' && i + 1 < n {
+            out.push('\\');
+            i += 1;
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
             continue;
         }
         if b == b'"' || b == b'\'' {
@@ -237,8 +261,49 @@ fn strip_comments(input: &str) -> String {
 pub fn parse_stylesheet(css: &str, viewport: Viewport) -> Stylesheet {
     let clean = strip_comments(css);
     let mut rules = Vec::new();
+    KEYFRAMES_SC.with(|k| k.borrow_mut().clear());
     parse_rule_list(&clean, viewport, &mut rules);
+    // An element running a CSS animation whose `@keyframes` animate a property that creates a
+    // stacking context (opacity, transform, filter, ...) creates one itself, including during the
+    // animation's delay phase (CSS Transforms 2 / Compositing 1). Expose that as the internal
+    // `-pb-animation-sc` declaration so the cascade can mark the box.
+    let sc_names = KEYFRAMES_SC.with(|k| std::mem::take(&mut *k.borrow_mut()));
+    if !sc_names.is_empty() {
+        for rule in &mut rules {
+            let hit = rule.declarations.iter().any(|d| {
+                (d.name == "animation-name" || d.name == "animation")
+                    && d.value
+                        .split(|c: char| c.is_whitespace() || c == ',')
+                        .any(|t| sc_names.contains(t))
+            });
+            if hit {
+                rule.declarations.push(Declaration {
+                    name: "-pb-animation-sc".to_string(),
+                    value: "1".to_string(),
+                    important: false,
+                });
+            }
+        }
+    }
     Stylesheet { rules }
+}
+
+thread_local! {
+    /// Names of `@keyframes` blocks (current parse) that animate a stacking-context property.
+    static KEYFRAMES_SC: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+fn keyframes_animate_stacking_property(block: &str) -> bool {
+    block
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+        .any(|t| {
+            matches!(
+                t.to_ascii_lowercase().as_str(),
+                "opacity" | "transform" | "scale" | "rotate" | "translate" | "filter"
+                    | "backdrop-filter" | "perspective" | "clip-path" | "mask" | "mask-image"
+            )
+        })
 }
 
 /// Extracts active `@import` URLs from a CSS stylesheet, filtering any trailing `@media`
@@ -271,14 +336,18 @@ pub fn extract_stylesheet_imports(css: &str, viewport: Viewport) -> Vec<String> 
         while i < n {
             let b = bytes[i];
             if in_quote != 0 {
-                if b == b'\\' && i + 1 < n {
-                    i += 2;
+                if b == b'\\' {
+                    i = advance_escaped(&clean, i);
                     continue;
                 }
                 if b == in_quote {
                     in_quote = 0;
                 }
                 i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                i = advance_escaped(&clean, i);
                 continue;
             }
             match b {
@@ -399,14 +468,18 @@ fn parse_rule_list(input: &str, viewport: Viewport, out: &mut Vec<StyleRule>) {
         while i < n {
             let b = bytes[i];
             if in_quote != 0 {
-                if b == b'\\' && i + 1 < n {
-                    i += 2;
+                if b == b'\\' {
+                    i = advance_escaped(input, i);
                     continue;
                 }
                 if b == in_quote {
                     in_quote = 0;
                 }
                 i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                i = advance_escaped(input, i);
                 continue;
             }
             match b {
@@ -476,14 +549,18 @@ fn split_declarations_and_nested(block: &str) -> (String, Vec<(String, String)>)
     while i < n {
         let b = bytes[i];
         if in_quote != 0 {
-            if b == b'\\' && i + 1 < n {
-                i += 2;
+            if b == b'\\' {
+                i = advance_escaped(block, i);
                 continue;
             }
             if b == in_quote {
                 in_quote = 0;
             }
             i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            i = advance_escaped(block, i);
             continue;
         }
         match b {
@@ -543,14 +620,18 @@ fn split_selector_top_level_commas(s: &str) -> Vec<&str> {
     while i < bytes.len() {
         let b = bytes[i];
         if in_quote != 0 {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
+            if b == b'\\' {
+                i = advance_escaped(s, i);
                 continue;
             }
             if b == in_quote {
                 in_quote = 0;
             }
             i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            i = advance_escaped(s, i);
             continue;
         }
         match b {
@@ -601,14 +682,18 @@ fn consume_braced_block<'a>(input: &'a str, i: &mut usize) -> &'a str {
     while *i < n && depth > 0 {
         let b = bytes[*i];
         if in_quote != 0 {
-            if b == b'\\' && *i + 1 < n {
-                *i += 2;
+            if b == b'\\' {
+                *i = advance_escaped(input, *i);
                 continue;
             }
             if b == in_quote {
                 in_quote = 0;
             }
             *i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            *i = advance_escaped(input, *i);
             continue;
         }
         match b {
@@ -645,14 +730,18 @@ fn parse_at_rule(input: &str, i: &mut usize, viewport: Viewport, out: &mut Vec<S
     while *i < n {
         let b = bytes[*i];
         if in_quote != 0 {
-            if b == b'\\' && *i + 1 < n {
-                *i += 2;
+            if b == b'\\' {
+                *i = advance_escaped(input, *i);
                 continue;
             }
             if b == in_quote {
                 in_quote = 0;
             }
             *i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            *i = advance_escaped(input, *i);
             continue;
         }
         match b {
@@ -684,6 +773,13 @@ fn parse_at_rule(input: &str, i: &mut usize, viewport: Viewport, out: &mut Vec<S
         }
     } else if name == "layer" {
         parse_rule_list(block, viewport, out);
+    } else if (name == "keyframes" || name == "-webkit-keyframes")
+        && keyframes_animate_stacking_property(block)
+    {
+        let kf_name = prelude.trim().trim_matches(|c| c == '"' || c == '\'').to_string();
+        KEYFRAMES_SC.with(|k| {
+            k.borrow_mut().insert(kf_name);
+        });
     }
 }
 
@@ -746,7 +842,7 @@ pub fn supports_condition_matches(cond: &str) -> bool {
             }
             if prop == "display" {
                 let v = val.to_ascii_lowercase();
-                if matches!(v.as_str(), "contents" | "subgrid") {
+                if v == "subgrid" {
                     return false;
                 }
             }
@@ -831,14 +927,18 @@ pub fn parse_declarations(block: &str) -> Vec<Declaration> {
         while i < n {
             let b = bytes[i];
             if in_quote != 0 {
-                if b == b'\\' && i + 1 < n {
-                    i += 2;
+                if b == b'\\' {
+                    i = advance_escaped(block, i);
                     continue;
                 }
                 if b == in_quote {
                     in_quote = 0;
                 }
                 i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                i = advance_escaped(block, i);
                 continue;
             }
             match b {
@@ -912,14 +1012,17 @@ pub fn parse_selector_list(input: &str) -> Vec<ComplexSelector> {
         let is_comma = if !at_end {
             let b = bytes[i];
             if in_quote != 0 {
-                if b == b'\\' && i + 1 < n {
-                    i += 2;
+                if b == b'\\' {
+                    i = advance_escaped(input, i);
                     continue;
                 }
                 if b == in_quote {
                     in_quote = 0;
                 }
                 false
+            } else if b == b'\\' {
+                i = advance_escaped(input, i);
+                continue;
             } else {
                 match b {
                     b'"' | b'\'' => {
@@ -1130,17 +1233,58 @@ fn is_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b >= 128
 }
 
+fn consume_css_escape(input: &str, i: &mut usize) -> Option<char> {
+    let bytes = input.as_bytes();
+    let n = bytes.len();
+    if *i >= n || bytes[*i] != b'\\' || *i + 1 >= n {
+        return None;
+    }
+    let next = bytes[*i + 1];
+    if matches!(next, b'\n' | b'\r' | b'\x0C') {
+        return None;
+    }
+    *i += 1;
+    if bytes[*i].is_ascii_hexdigit() {
+        let hex_start = *i;
+        let mut count = 0usize;
+        while *i < n && count < 6 && bytes[*i].is_ascii_hexdigit() {
+            *i += 1;
+            count += 1;
+        }
+        let code = u32::from_str_radix(&input[hex_start..*i], 16).unwrap_or(0);
+        // Optional single ASCII whitespace after hex escape per CSS Syntax §4.3.7
+        if *i < n {
+            if bytes[*i] == b'\r' && *i + 1 < n && bytes[*i + 1] == b'\n' {
+                *i += 2;
+            } else if matches!(bytes[*i], b' ' | b'\t' | b'\n' | b'\r' | b'\x0C') {
+                *i += 1;
+            }
+        }
+        let ch = if code == 0 || code > 0x10FFFF || (0xD800..=0xDFFF).contains(&code) {
+            '\u{FFFD}'
+        } else {
+            char::from_u32(code).unwrap_or('\u{FFFD}')
+        };
+        Some(ch)
+    } else {
+        let ch = input[*i..].chars().next()?;
+        *i += ch.len_utf8();
+        Some(ch)
+    }
+}
+
 fn consume_ident(input: &str, i: &mut usize) -> String {
     let bytes = input.as_bytes();
     let n = bytes.len();
     let mut out = String::new();
     while *i < n {
         let b = bytes[*i];
-        if b == b'\\' && *i + 1 < n {
-            *i += 1;
-            let ch = input[*i..].chars().next().unwrap();
-            out.push(ch);
-            *i += ch.len_utf8();
+        if b == b'\\' {
+            if let Some(ch) = consume_css_escape(input, i) {
+                out.push(ch);
+            } else {
+                break;
+            }
         } else if is_ident_char(b) {
             let ch = input[*i..].chars().next().unwrap();
             out.push(ch);
@@ -1224,13 +1368,16 @@ fn parse_compound_selector(input: &str, i: &mut usize) -> Option<CompoundSelecto
                     while *i < n && depth > 0 {
                         let b = bytes[*i];
                         if in_quote != 0 {
-                            if b == b'\\' && *i + 1 < n {
-                                *i += 2;
+                            if b == b'\\' {
+                                *i = advance_escaped(input, *i);
                                 continue;
                             }
                             if b == in_quote {
                                 in_quote = 0;
                             }
+                        } else if b == b'\\' {
+                            *i = advance_escaped(input, *i);
+                            continue;
                         } else if b == b'"' || b == b'\'' {
                             in_quote = b;
                         } else if b == b'(' {
@@ -1387,10 +1534,22 @@ fn parse_attr_selector(input: &str, i: &mut usize) -> Option<AttrSelector> {
     while *i < n && bytes[*i].is_ascii_whitespace() {
         *i += 1;
     }
-    let name = consume_ident(input, i).to_ascii_lowercase();
-    if name.is_empty() {
+    // Optional CSS namespace prefix: `*|attr`, `|attr`, or unsupported `ns|attr` (distinct from `|=`).
+    if *i < n && bytes[*i] == b'*' && bytes.get(*i + 1) == Some(&b'|') {
+        *i += 2;
+    } else if *i < n && bytes[*i] == b'|' && bytes.get(*i + 1) != Some(&b'=') {
+        *i += 1;
+    }
+    let first = consume_ident(input, i);
+    if first.is_empty() {
         return None;
     }
+    let name = if *i < n && bytes[*i] == b'|' && bytes.get(*i + 1) != Some(&b'=') {
+        // Explicit named namespace prefix `ns|attr`: no @namespace support in HTML -> reject match.
+        return None;
+    } else {
+        first.to_ascii_lowercase()
+    };
     while *i < n && bytes[*i].is_ascii_whitespace() {
         *i += 1;
     }
@@ -1409,7 +1568,10 @@ fn parse_attr_selector(input: &str, i: &mut usize) -> Option<AttrSelector> {
     let op_kind = if bytes[*i] == b'=' {
         *i += 1;
         b'='
-    } else if *i + 1 < n && bytes[*i + 1] == b'=' {
+    } else if *i + 1 < n
+        && bytes[*i + 1] == b'='
+        && matches!(bytes[*i], b'~' | b'|' | b'^' | b'$' | b'*')
+    {
         let k = bytes[*i];
         *i += 2;
         k
@@ -1425,23 +1587,43 @@ fn parse_attr_selector(input: &str, i: &mut usize) -> Option<AttrSelector> {
         *i += 1;
         let mut s = String::new();
         while *i < n && bytes[*i] != q {
-            if bytes[*i] == b'\\' && *i + 1 < n {
-                *i += 1;
+            if bytes[*i] == b'\\' {
+                if let Some(ch) = consume_css_escape(input, i) {
+                    s.push(ch);
+                    continue;
+                }
+                return None;
             }
             let ch = input[*i..].chars().next().unwrap();
             s.push(ch);
             *i += ch.len_utf8();
         }
-        if *i < n && bytes[*i] == q {
-            *i += 1;
+        if *i >= n || bytes[*i] != q {
+            return None;
         }
+        *i += 1;
         s
     } else {
-        let start = *i;
+        let mut s = String::new();
         while *i < n && !bytes[*i].is_ascii_whitespace() && bytes[*i] != b']' {
-            *i += 1;
+            if bytes[*i] == b'\\' {
+                if let Some(ch) = consume_css_escape(input, i) {
+                    s.push(ch);
+                    continue;
+                }
+                return None;
+            }
+            if matches!(bytes[*i], b'"' | b'\'' | b'(' | b')' | b'[' | b'=') {
+                return None;
+            }
+            let ch = input[*i..].chars().next().unwrap();
+            s.push(ch);
+            *i += ch.len_utf8();
         }
-        input[start..*i].to_string()
+        if s.is_empty() {
+            return None;
+        }
+        s
     };
 
     while *i < n && bytes[*i].is_ascii_whitespace() {
@@ -1645,6 +1827,78 @@ mod tests {
                 class_attr_pseudo: 0,
                 tag: 1,
             }
+        );
+    }
+
+    #[test]
+    fn supports_display_contents_hex_escapes_and_attr_selector_edge_cases() {
+        // @supports (display: contents) must match
+        assert!(supports_condition_matches("(display: contents)"));
+        assert!(!supports_condition_matches("(display: subgrid)"));
+
+        // Tailwind CSS hex escape `.\32 xl\:flex` -> class `"2xl:flex"`
+        let tw = parse_complex_selector(r".\32 xl\:flex").unwrap();
+        assert_eq!(tw.parts[0].classes, vec!["2xl:flex"]);
+
+        // Namespace prefixes `*|attr` and `|attr` work; `ns|attr` is rejected; `|=` still works
+        let star_ns = parse_complex_selector("[*|href]").unwrap();
+        assert_eq!(star_ns.parts[0].attrs[0].name, "href");
+        let empty_ns = parse_complex_selector("[|data-x='1']").unwrap();
+        assert_eq!(empty_ns.parts[0].attrs[0].name, "data-x");
+        assert!(parse_complex_selector("[xml|lang]").is_none());
+        let dash = parse_complex_selector("[lang|=en]").unwrap();
+        assert_eq!(dash.parts[0].attrs[0].op, AttrOp::DashMatch("en".to_string()));
+
+        // Empty unquoted `[data-x=]` is rejected, escaped unquoted `[data-x=a\]b]` works
+        assert!(parse_complex_selector("[data-x=]").is_none());
+        let esc_unquoted = parse_complex_selector(r"[data-x=a\]b]").unwrap();
+        assert_eq!(
+            esc_unquoted.parts[0].attrs[0].op,
+            AttrOp::Exact("a]b".to_string())
+        );
+
+        // Explicit `i` and `s` flags
+        let ci_flag = parse_complex_selector(r#"[data-mode="Dark" i]"#).unwrap();
+        assert!(ci_flag.parts[0].attrs[0].case_insensitive);
+        let cs_flag = parse_complex_selector(r#"[type="TEXT"s]"#).unwrap();
+        assert!(!cs_flag.parts[0].attrs[0].case_insensitive);
+    }
+
+    #[test]
+    fn stylesheet_unquoted_attr_escapes_preserve_brackets_braces_and_commas() {
+        let sheet1 = parse_stylesheet(
+            r#"[attr=a\],b], .other { color: #ff0000; }"#,
+            Viewport::default(),
+        );
+        assert_eq!(sheet1.rules.len(), 1);
+        assert_eq!(sheet1.rules[0].selectors.len(), 2);
+        assert_eq!(
+            sheet1.rules[0].selectors[0].parts[0].attrs[0].op,
+            AttrOp::Exact("a],b".to_string())
+        );
+        assert_eq!(sheet1.rules[0].selectors[1].parts[0].classes, vec!["other"]);
+
+        let sheet2 = parse_stylesheet(
+            r#"[attr=a\]\{b] { color: #123456; } .after { color: #654321; }"#,
+            Viewport::default(),
+        );
+        assert_eq!(sheet2.rules.len(), 2);
+        assert_eq!(
+            sheet2.rules[0].selectors[0].parts[0].attrs[0].op,
+            AttrOp::Exact("a]{b".to_string())
+        );
+        assert_eq!(sheet2.rules[1].selectors[0].parts[0].classes, vec!["after"]);
+
+        // Multi-byte UTF-8 after backslash outside quotes must remain char-boundary safe
+        let sheet3 = parse_stylesheet(
+            r#"[attr=a\é], :is([attr=a\)b], .ok) { color: #111111; }"#,
+            Viewport::default(),
+        );
+        assert_eq!(sheet3.rules.len(), 1);
+        assert_eq!(sheet3.rules[0].selectors.len(), 2);
+        assert_eq!(
+            sheet3.rules[0].selectors[0].parts[0].attrs[0].op,
+            AttrOp::Exact("aé".to_string())
         );
     }
 }

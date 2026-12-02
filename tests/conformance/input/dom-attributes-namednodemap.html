@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="match" href="../expected/pass-green-ref.html">
+<style>
+  html, body { margin: 0; padding: 0; background-color: #ffffff; }
+  #status { width: 100px; height: 100px; background-color: #cc0000; }
+  #target { display: none; }
+</style>
+</head>
+<body>
+<div id="status"></div>
+<div id="target" data-role="card" title="hi"></div>
+<script>
+try {
+  var ok = true;
+  var el = document.getElementById("target");
+  var attrs = el.attributes;
+  if (!attrs || attrs.length !== 3) ok = false;
+
+  var found = {};
+  for (var i = 0; i < attrs.length; i++) {
+    var a = attrs[i];
+    if (!a || attrs.item(i) !== a) ok = false;
+    found[a.name] = a.value;
+  }
+  if (found.id !== "target" || found["data-role"] !== "card" || found.title !== "hi") ok = false;
+
+  var roleAttr = attrs.getNamedItem("data-role");
+  if (!roleAttr || roleAttr.value !== "card") ok = false;
+
+  el.setAttribute("aria-label", "x");
+  if (attrs.length !== 4) ok = false;
+  var ariaAttr = attrs.getNamedItem("aria-label");
+  if (!ariaAttr || ariaAttr.value !== "x") ok = false;
+
+  el.removeAttribute("title");
+  if (attrs.length !== 3) ok = false;
+  if (attrs.getNamedItem("title") !== null) ok = false;
+
+  if (ok) {
+    document.getElementById("status").style.backgroundColor = "#008000";
+  }
+} catch (e) {}
+</script>
+</body>
+</html>

@@ -35,7 +35,7 @@ pub fn media_query_matches_with_scheme(
     false
 }
 
-fn split_top_level_commas(input: &str) -> Vec<&str> {
+pub(crate) fn split_top_level_commas(input: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let bytes = input.as_bytes();
     let mut depth = 0usize;

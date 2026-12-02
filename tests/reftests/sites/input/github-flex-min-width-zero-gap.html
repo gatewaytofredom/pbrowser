@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="match" href="../expected/github-flex-min-width-zero-gap-ref.html">
+<style>
+  html, body { margin: 0; padding: 0; background-color: #ffffff; }
+  .row {
+    display: flex;
+    width: 320px;
+    gap: 12px;
+    align-items: flex-start;
+    background-color: #f1f5f9;
+  }
+  .main {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    font-family: monospace;
+    font-size: 13px;
+    line-height: 18px;
+    background-color: #e2e8f0;
+  }
+  .badge {
+    width: 80px;
+    height: 32px;
+    flex-shrink: 0;
+    background-color: #0284c7;
+  }
+</style>
+</head>
+<body>
+  <div class="row">
+    <div class="main">aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</div>
+    <div class="badge"></div>
+  </div>
+</body>
+</html>

@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="match" href="../expected/pass-green-ref.html">
+<style>
+  html, body { margin: 0; padding: 0; background-color: #ffffff; }
+  #status { width: 100px; height: 100px; background-color: #cc0000; }
+</style>
+</head>
+<body>
+<div id="status"></div>
+<script>
+try {
+  var done = { dcl: false, timer: false, event: false };
+  function check() {
+    if (done.dcl && done.timer && done.event) {
+      document.getElementById("status").style.backgroundColor = "#008000";
+    }
+  }
+
+  document.addEventListener("DOMContentLoaded", function() {
+    Promise.resolve(1).then(function(v) {
+      if (v === 1) {
+        done.dcl = true;
+        check();
+      }
+    });
+  });
+
+  setTimeout(function() {
+    Promise.resolve(2).then(function(v) {
+      if (v === 2) {
+        done.timer = true;
+        check();
+      }
+    });
+  }, 0);
+
+  var target = document.getElementById("status");
+  target.addEventListener("ping", function() {
+    Promise.resolve(3).then(function(v) {
+      if (v === 3) {
+        done.event = true;
+        check();
+      }
+    });
+  });
+  target.dispatchEvent(new CustomEvent("ping"));
+} catch (e) {}
+</script>
+</body>
+</html>

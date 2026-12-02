@@ -2,7 +2,7 @@
 
 /// Standard browser User-Agent stylesheet applied at lowest cascade origin.
 pub const UA_STYLESHEET: &str = r#"
-head, title, meta, link, style, script, base, template, param, source, track, col, colgroup {
+head, title, meta, link, style, script, base, template, param, source, track, col, colgroup, area, datalist {
     display: none;
 }
 
@@ -178,6 +178,13 @@ u, ins {
     text-decoration: underline;
 }
 
+/* Intentional: a dotted bottom border (painted at the border-box bottom) rather than a dotted
+   text-decoration underline. It costs no InheritedStyle bytes, matches the long-standing UA
+   convention, and is cleanly cancelled by legacy `abbr, acronym { border: 0; }` resets. */
+abbr[title], acronym[title] {
+    border-bottom: 1px dotted;
+}
+
 s, strike, del {
     text-decoration: line-through;
 }
@@ -238,6 +245,18 @@ button, input[type="submit"], input[type="button"], input[type="reset"] {
     padding: 3px 10px;
 }
 
+input[type="checkbox"], input[type="radio"] {
+    background-color: transparent;
+    border: none;
+    padding: 0;
+}
+
+button:disabled, input:disabled, select:disabled, textarea:disabled {
+    color: #6d6d6d;
+    background-color: #efefef;
+    border-color: #b8b8b8;
+}
+
 input[type="hidden"] {
     display: none;
 }
@@ -251,6 +270,10 @@ textarea {
     display: none;
 }
 
+dialog:not([open]) {
+    display: none;
+}
+
 details:not([open]) > :not(summary) {
     display: none;
 }
@@ -261,6 +284,8 @@ svg {
 }
 
 svg path, svg g, svg circle, svg rect, svg line, svg polyline, svg polygon,
+svg ellipse, svg text, svg tspan, svg textpath, svg pattern, svg marker, svg filter,
+svg switch, svg image, svg style, svg foreignobject, svg animate, svg animatetransform, svg set,
 svg defs, svg clippath, svg lineargradient, svg radialgradient, svg stop,
 svg mask, svg symbol, svg use, svg title, svg desc, svg metadata {
     display: none;

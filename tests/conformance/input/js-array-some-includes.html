@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="match" href="../expected/pass-green-ref.html">
+<style>
+  html, body { margin: 0; padding: 0; background-color: #ffffff; }
+  #status { width: 100px; height: 100px; background-color: #cc0000; }
+</style>
+</head>
+<body>
+<div id="status"></div>
+<script>
+try {
+  var ok = true;
+
+  // Array.prototype.some: basic, empty, thisArg, short-circuit, generic array-like
+  var arr = [1, 2, 3, 4];
+  if (!arr.some(function(x) { return x === 3; })) ok = false;
+  if (arr.some(function(x) { return x > 10; })) ok = false;
+  if ([].some(function() { return true; })) ok = false;
+
+  var ctx = { target: 4 };
+  if (!arr.some(function(x) { return x === this.target; }, ctx)) ok = false;
+
+  var calls = 0;
+  arr.some(function(x) { calls++; return x === 2; });
+  if (calls !== 2) ok = false;
+
+  var arrayLike = { length: 3, 0: "a", 1: "b", 2: "c" };
+  if (!Array.prototype.some.call(arrayLike, function(v, i) { return v === "b" && i === 1; })) ok = false;
+
+  // Array.prototype.includes: SameValueZero (NaN, -0/+0), fromIndex (+/-), generic array-like
+  if (![1, NaN, 3].includes(NaN)) ok = false;
+  if (![-0].includes(+0)) ok = false;
+  if (![1, 2, 3].includes(2)) ok = false;
+  if ([1, 2, 3].includes(1, 1)) ok = false;
+  if (![1, 2, 3].includes(2, -2)) ok = false;
+  if ([1, 2, 3].includes(2, -1)) ok = false;
+  if (![1, 2, 3].includes(1, -100)) ok = false;
+  if ([1, 2, 3].includes(3, 100)) ok = false;
+  if (!Array.prototype.includes.call(arrayLike, "b")) ok = false;
+  if (Array.prototype.includes.call(arrayLike, "a", 1)) ok = false;
+
+  if (ok) {
+    document.getElementById("status").style.backgroundColor = "#008000";
+  }
+} catch (e) {}
+</script>
+</body>
+</html>

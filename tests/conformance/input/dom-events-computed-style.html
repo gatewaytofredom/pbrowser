@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="match" href="../expected/pass-green-ref.html">
+<style>
+  html, body { margin: 0; padding: 0; background-color: #ffffff; }
+  #status { width: 100px; height: 100px; background-color: #cc0000; }
+  #outer { position: absolute; left: 0; top: 0; width: 0; height: 0; overflow: hidden; visibility: hidden; }
+  .styled { width: 42px; display: inline-block; }
+</style>
+</head>
+<body>
+<div id="status"></div>
+<div id="outer"><div id="inner" class="styled" style="height: 24px;"></div></div>
+<script>
+var ok = true;
+var outer = document.getElementById("outer");
+var inner = document.getElementById("inner");
+var log = [];
+var stopLog = [];
+var onceCount = 0;
+var removableCount = 0;
+
+function onOuter(ev) { log.push("outer"); }
+function onInnerBubble(ev) { log.push("inner"); }
+function onOnce(ev) { onceCount++; }
+function onRemovable(ev) { removableCount++; }
+
+try {
+  outer.addEventListener("ping", onOuter);
+  inner.addEventListener("ping", onInnerBubble);
+  inner.dispatchEvent(new CustomEvent("ping", { bubbles: true }));
+
+  inner.addEventListener("stop", function(ev) {
+    stopLog.push("inner-stop");
+    ev.stopPropagation();
+  });
+  outer.addEventListener("stop", function() { stopLog.push("outer-should-not-run"); });
+  inner.dispatchEvent(new CustomEvent("stop", { bubbles: true }));
+
+  inner.addEventListener("onceEv", onOnce, { once: true });
+  inner.dispatchEvent(new CustomEvent("onceEv"));
+
+  inner.addEventListener("remEv", onRemovable);
+  inner.dispatchEvent(new CustomEvent("remEv"));
+} catch (e) { ok = false; }
+</script>
+<script>
+try {
+  inner.dispatchEvent(new CustomEvent("onceEv"));
+  inner.removeEventListener("remEv", onRemovable);
+  inner.dispatchEvent(new CustomEvent("remEv"));
+} catch (e) { ok = false; }
+</script>
+<script>
+try {
+  if (log.join(",") !== "inner,outer") ok = false;
+  if (stopLog.join(",") !== "inner-stop") ok = false;
+  if (onceCount !== 1) ok = false;
+  if (removableCount !== 1) ok = false;
+
+  // getComputedStyle must read <style> stylesheet rules + inline styles + handle null
+  var cs = window.getComputedStyle(inner);
+  if (!cs) ok = false;
+  if (cs.getPropertyValue("width") !== "42px") ok = false;
+  if (cs.display !== "inline-block") ok = false;
+  if (cs.getPropertyValue("height") !== "24px") ok = false;
+
+  try { window.getComputedStyle(null); } catch (e) {}
+
+  if (ok) {
+    document.getElementById("status").style.backgroundColor = "#008000";
+  }
+} catch (e) {}
+</script>
+</body>
+</html>

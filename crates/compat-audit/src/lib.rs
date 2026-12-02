@@ -73,14 +73,20 @@ mod tests {
 <head>
   <style>
     :root { --bg: #fff; }
-    .nav { display: flex; gap: 12px; background: var(--bg); }
+    .nav { display: flex; gap: 12px; background: var(--bg); backdrop-filter: blur(4px); }
     .nav > a:not(.active)::after { content: " / "; }
+    input::placeholder { color: #888; }
+    .grad { background-image: conic-gradient(red, blue); }
+    .flow { display: flow-root; }
+    @keyframes spin { from { opacity: 0; } }
     @media (min-width: 800px) { .grid { display: grid; grid-template-columns: 1fr 1fr; } }
   </style>
 </head>
 <body>
-  <nav class="nav"><a href="/">Home</a><svg></svg></nav>
+  <nav class="nav"><a href="/">Home</a><svg viewBox="0 0 24 24"><path d="M0 0h24v24H0z"/></svg></nav>
+  <picture><source srcset="img-2x.png 2x"><img srcset="img-1x.png 1x" sizes="100vw" src="img.png"></picture>
   <div hidden data-test="1" onclick="document.querySelector('.nav').classList.toggle('open')">Hi</div>
+  <canvas width="10" height="10"></canvas>
   <script>
     const btn = document.getElementById('go');
     btn?.addEventListener('click', async () => {
@@ -109,34 +115,48 @@ mod tests {
 
         let page = audit_page("https://test.example/", &parsed.dom, &css_refs, &layout);
 
-        // HTML assertions
-        assert!(page.html.feature_hits.contains_key("html:tag:<svg>"));
-        assert!(page.html.feature_hits.contains_key("html:attr:hidden"));
+        // HTML assertions: SVG, SVG children, <picture>/srcset/sizes, hidden, and data-* are supported;
+        // genuinely partial/unimplemented tags like <canvas> remain flagged.
+        assert!(!page.html.feature_hits.contains_key("html:tag:<svg>"));
+        assert!(!page.html.feature_hits.contains_key("html:tag:<path>"));
+        assert!(!page.html.feature_hits.contains_key("html:tag:<picture>"));
+        assert!(!page.html.feature_hits.contains_key("html:attr:srcset"));
+        assert!(!page.html.feature_hits.contains_key("html:attr:sizes"));
+        assert!(!page.html.feature_hits.contains_key("html:attr:hidden"));
+        assert!(!page.html.feature_hits.contains_key("html:attr:data-*"));
+        assert!(page.html.feature_hits.contains_key("html:tag:<canvas>"));
         assert_eq!(page.html.script_tags, 1);
         assert_eq!(page.html.inline_event_handlers, 1);
 
-        // CSS assertions: Wave 1 features are no longer flagged as unsupported gaps,
-        // while Grid and `::after` remain tracked.
+        // CSS assertions: implemented features are not flagged; genuine gaps & cascade no-ops are flagged.
         assert!(!page.css.feature_hits.contains_key("css:var:custom-property-decl"));
         assert!(!page.css.feature_hits.contains_key("css:val:var()"));
         assert!(!page.css.feature_hits.contains_key("css:display:flex"));
+        assert!(!page.css.feature_hits.contains_key("css:display:grid"));
         assert!(!page.css.feature_hits.contains_key("css:at:@media"));
         assert!(!page.css.feature_hits.contains_key("css:sel::not()"));
         assert!(!page.css.feature_hits.contains_key("css:sel::root"));
-        assert!(page.css.feature_hits.contains_key("css:display:grid"));
-        assert!(page.css.feature_hits.contains_key("css:sel:::after"));
+        assert!(!page.css.feature_hits.contains_key("css:sel:::after"));
+        assert!(page.css.feature_hits.contains_key("css:sel:::placeholder"));
+        assert!(page.css.feature_hits.contains_key("css:at:@keyframes"));
+        assert!(page.css.feature_hits.contains_key("css:val:conic-gradient()"));
+        assert!(page.css.feature_hits.contains_key("css:prop:backdrop-filter"));
+        assert!(page.css.feature_hits.contains_key("css:display:flow-root"));
 
-        // JS/WebAPI assertions
-        assert!(page.js.feature_hits.contains_key("js:syntax:const/let"));
-        assert!(page.js.feature_hits.contains_key("js:syntax:arrow-fn"));
-        assert!(page.js.feature_hits.contains_key("js:syntax:async/await"));
-        assert!(page.js.feature_hits.contains_key("js:syntax:optional-chaining"));
-        assert!(page.js.feature_hits.contains_key("webapi:dom:querySelector"));
-        assert!(page.js.feature_hits.contains_key("webapi:dom:getElementById"));
-        assert!(page.js.feature_hits.contains_key("webapi:dom:classList"));
-        assert!(page.js.feature_hits.contains_key("webapi:events:addEventListener"));
+        // JS/WebAPI assertions: implemented surfaces are in `supported_feature_hits`;
+        // stubbed/unimplemented surfaces (like `fetch`) remain in `feature_hits`.
         assert!(page.js.feature_hits.contains_key("webapi:net:fetch"));
-        assert!(page.js.feature_hits.contains_key("webapi:storage:WebStorage"));
+        assert!(!page.js.feature_hits.contains_key("js:syntax:const/let"));
+        assert!(!page.js.feature_hits.contains_key("webapi:dom:querySelector"));
+        assert!(page.js.supported_feature_hits.contains_key("js:syntax:const/let"));
+        assert!(page.js.supported_feature_hits.contains_key("js:syntax:arrow-fn"));
+        assert!(page.js.supported_feature_hits.contains_key("js:syntax:async/await"));
+        assert!(page.js.supported_feature_hits.contains_key("js:syntax:optional-chaining"));
+        assert!(page.js.supported_feature_hits.contains_key("webapi:dom:querySelector"));
+        assert!(page.js.supported_feature_hits.contains_key("webapi:dom:getElementById"));
+        assert!(page.js.supported_feature_hits.contains_key("webapi:dom:classList"));
+        assert!(page.js.supported_feature_hits.contains_key("webapi:events:addEventListener"));
+        assert!(page.js.supported_feature_hits.contains_key("webapi:storage:WebStorage"));
 
         // Ranker & report rendering
         let corpus = CorpusAudit::from_pages(vec![page]);

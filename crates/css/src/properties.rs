@@ -6,10 +6,11 @@ use std::sync::Arc;
 use crate::color::parse_color;
 use crate::math::{MathContext, MathResult, eval_math_length, is_math_function};
 use crate::style::{
-    AlignItems, BackgroundRepeat, BorderCollapse, BorderStyle, BoxSizing, Clear, Color,
-    CompactLength, Display, FlexDirection, FlexWrap, Float, FontFamily, FontStyle, JustifyContent,
-    ListStyleType, Overflow, Position, TextAlign, TextDecoration, VerticalAlign, Viewport,
-    Visibility, WhiteSpace,
+    AlignContent, AlignItems, AlignSelf, BackgroundOrigin, BackgroundRepeat, BorderCollapse, BorderStyle, BoxSizing,
+    Clear, Color, CompactLength, Display, FlexDirection, FlexWrap, Float, FontFamily, FontStyle,
+    JustifyContent, JustifyItems, JustifySelf, ListStyleType, Overflow, OverflowWrap, Position,
+    TextAlign, TextDecoration, TextOverflow, TextTransform, VerticalAlign, Viewport, Visibility,
+    WhiteSpace, WordBreak,
 };
 
 /// Unresolved CSS length specification (resolved during cascade using parent/root font size and viewport).
@@ -119,11 +120,15 @@ pub enum GridTrackSpec {
 }
 
 /// Unresolved CSS Grid line placement (`grid-column-start` / `grid-column-end` / `grid-row-*`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum GridLineSpec {
+    #[default]
     Auto,
     Line(i16),
     Span(u16),
+    Named(Arc<str>),
+    NthNamed(i16, Arc<str>),
+    SpanNamed(u16, Arc<str>),
 }
 
 /// Parsed CSS `content` property value for `::before` / `::after` pseudo-elements.
@@ -182,6 +187,51 @@ impl Default for BackgroundPositionSpec {
     }
 }
 
+/// Unresolved CSS `overflow-wrap` / `word-wrap` specification.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum OverflowWrapSpec {
+    Value(OverflowWrap),
+    Inherit,
+    Initial,
+    Unset,
+}
+
+/// Unresolved CSS `word-break` specification.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum WordBreakSpec {
+    Value(WordBreak),
+    Inherit,
+    Initial,
+    Unset,
+}
+
+/// Unresolved CSS `text-overflow` specification.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TextOverflowSpec {
+    Value(TextOverflow),
+    Inherit,
+    Initial,
+    Unset,
+}
+
+/// Unresolved CSS `cursor` specification.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CursorSpec {
+    Value(&'static str),
+    Inherit,
+    Initial,
+    Unset,
+}
+
+/// Unresolved CSS `color-scheme` specification.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ColorSchemeSpec {
+    Value(&'static str),
+    Inherit,
+    Initial,
+    Unset,
+}
+
 /// Typed longhand CSS property value produced by expanding declarations and shorthands.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PropertyValue {
@@ -209,7 +259,7 @@ pub enum PropertyValue {
     BorderBottomStyle(BorderStyle),
     BorderLeftStyle(BorderStyle),
     BorderColor(ColorSpec),
-    BorderRadius(LengthSpec),
+    BorderRadius([LengthSpec; 4]),
     Color(ColorSpec),
     BackgroundColor(ColorSpec),
     FontSize(FontSizeSpec),
@@ -245,9 +295,34 @@ pub enum PropertyValue {
     Left(LengthSpec),
     ClipSrOnly(bool),
     HasMaskImage(bool),
+    /// `perspective` other than `none` (creates a stacking context, CSS Transforms 2).
+    PerspectiveSc(bool),
+    /// `contain` including `layout`/`paint` (or `strict`/`content`): creates a stacking context.
+    ContainSc(bool),
+    /// `column-count` / `column-width` / `columns` other than `auto`: a multicol container, which
+    /// establishes an independent formatting context (not a stacking context).
+    MultiCol(bool),
+    /// `table-layout: fixed` (CSS 2.1 §17.5.2.1).
+    TableLayoutFixed(bool),
+    /// `clip-path` other than `none`: creates a stacking context (CSS Masking 1).
+    ClipPathSc(bool),
+    /// `filter` other than `none`: creates a stacking context.
+    FilterSc(bool),
+    /// `will-change` naming a property that would create a stacking context.
+    WillChangeSc(bool),
+    /// Internal: element runs an animation whose keyframes animate a stacking-context property.
+    AnimationSc(bool),
+    /// `transform-style: preserve-3d`: creates a stacking context.
+    Preserve3dSc(bool),
+    /// `display: table-caption`.
+    TableCaption(bool),
+    /// `caption-side: bottom`.
+    CaptionSideBottom(bool),
+    /// `display: flow-root`.
+    FlowRoot(bool),
     Transform(TransformSpec),
-    GridTemplateColumns(Arc<[GridTrackSpec]>),
-    GridTemplateRows(Arc<[GridTrackSpec]>),
+    GridTemplateColumns(Arc<[GridTrackSpec]>, Arc<[(Arc<str>, u16)]>),
+    GridTemplateRows(Arc<[GridTrackSpec]>, Arc<[(Arc<str>, u16)]>),
     GridTemplateAreas(Arc<[Vec<String>]>),
     GridArea(Option<Arc<str>>),
     GridColumnStart(GridLineSpec),
@@ -268,6 +343,28 @@ pub enum PropertyValue {
     Isolation(crate::style::Isolation),
     MixBlendMode(crate::style::MixBlendMode),
     BackdropFilter(crate::style::BackdropFilter),
+    AlignSelf(AlignSelf),
+    JustifySelf(JustifySelf),
+    JustifyItems(JustifyItems),
+    AlignContent(AlignContent),
+    OverflowWrap(OverflowWrapSpec),
+    WordBreak(WordBreakSpec),
+    TextOverflow(TextOverflowSpec),
+    OutlineWidth(LengthSpec),
+    OutlineStyle(BorderStyle),
+    OutlineColor(ColorSpec),
+    OutlineOffset(LengthSpec),
+    Cursor(CursorSpec),
+    ColorScheme(ColorSchemeSpec),
+    /// `text-indent` (`Percent` resolves against the containing block width at layout time).
+    TextIndent(LengthSpec),
+    TextTransform(TextTransform),
+    /// `letter-spacing`: `None` = `normal` (0px).
+    LetterSpacing(Option<LengthSpec>),
+    /// `background-clip` / `-webkit-background-clip`: `true` for `text`.
+    BackgroundClipText(bool),
+    /// `background-origin` (single layer; the first comma-separated value).
+    BackgroundOrigin(BackgroundOrigin),
 }
 
 impl PropertyValue {
@@ -336,8 +433,8 @@ impl PropertyValue {
             PropertyValue::ClipSrOnly(_) => 58,
             PropertyValue::HasMaskImage(_) => 59,
             PropertyValue::Transform(_) => 60,
-            PropertyValue::GridTemplateColumns(_) => 61,
-            PropertyValue::GridTemplateRows(_) => 62,
+            PropertyValue::GridTemplateColumns(_, _) => 61,
+            PropertyValue::GridTemplateRows(_, _) => 62,
             PropertyValue::GridTemplateAreas(_) => 63,
             PropertyValue::GridArea(_) => 64,
             PropertyValue::GridColumnStart(_) => 65,
@@ -358,11 +455,41 @@ impl PropertyValue {
             PropertyValue::Isolation(_) => 80,
             PropertyValue::MixBlendMode(_) => 81,
             PropertyValue::BackdropFilter(_) => 82,
+            PropertyValue::AlignSelf(_) => 83,
+            PropertyValue::JustifySelf(_) => 84,
+            PropertyValue::JustifyItems(_) => 85,
+            PropertyValue::AlignContent(_) => 86,
+            PropertyValue::OverflowWrap(_) => 87,
+            PropertyValue::WordBreak(_) => 88,
+            PropertyValue::TextOverflow(_) => 89,
+            PropertyValue::OutlineWidth(_) => 90,
+            PropertyValue::OutlineStyle(_) => 91,
+            PropertyValue::OutlineColor(_) => 92,
+            PropertyValue::OutlineOffset(_) => 93,
+            PropertyValue::Cursor(_) => 94,
+            PropertyValue::ColorScheme(_) => 95,
+            PropertyValue::TextIndent(_) => 96,
+            PropertyValue::TextTransform(_) => 97,
+            PropertyValue::LetterSpacing(_) => 98,
+            PropertyValue::BackgroundClipText(_) => 99,
+            PropertyValue::BackgroundOrigin(_) => 100,
+            PropertyValue::PerspectiveSc(_) => 101,
+            PropertyValue::ContainSc(_) => 102,
+            PropertyValue::ClipPathSc(_) => 103,
+            PropertyValue::FilterSc(_) => 104,
+            PropertyValue::WillChangeSc(_) => 105,
+            PropertyValue::AnimationSc(_) => 106,
+            PropertyValue::Preserve3dSc(_) => 107,
+            PropertyValue::TableCaption(_) => 108,
+            PropertyValue::CaptionSideBottom(_) => 109,
+            PropertyValue::FlowRoot(_) => 110,
+            PropertyValue::MultiCol(_) => 111,
+            PropertyValue::TableLayoutFixed(_) => 112,
         }
     }
 }
 
-pub const NUM_PROPERTIES: usize = 83;
+pub const NUM_PROPERTIES: usize = 113;
 
 /// Expands a CSS declaration (`name`, `value`) into one or more typed `PropertyValue`s.
 pub fn expand_declaration(name: &str, value: &str, out: &mut Vec<PropertyValue>) {
@@ -374,6 +501,17 @@ pub fn expand_declaration(name: &str, value: &str, out: &mut Vec<PropertyValue>)
         "display" => {
             if let Some(d) = parse_display(val) {
                 out.push(PropertyValue::Display(d));
+                out.push(PropertyValue::TableCaption(
+                    val.trim().eq_ignore_ascii_case("table-caption"),
+                ));
+                out.push(PropertyValue::FlowRoot(val.trim().eq_ignore_ascii_case("flow-root")));
+            }
+        }
+        "caption-side" => {
+            if val.eq_ignore_ascii_case("bottom") || val.eq_ignore_ascii_case("bottom-outside") {
+                out.push(PropertyValue::CaptionSideBottom(true));
+            } else if val.eq_ignore_ascii_case("top") || val.eq_ignore_ascii_case("top-outside") {
+                out.push(PropertyValue::CaptionSideBottom(false));
             }
         }
         "width" | "inline-size" => {
@@ -382,7 +520,9 @@ pub fn expand_declaration(name: &str, value: &str, out: &mut Vec<PropertyValue>)
             }
         }
         "min-width" | "min-inline-size" => {
-            if let Some(l) = parse_length(val, true, false) {
+            if val.eq_ignore_ascii_case("initial") || val.eq_ignore_ascii_case("unset") {
+                out.push(PropertyValue::MinWidth(LengthSpec::Auto));
+            } else if let Some(l) = parse_length(val, true, false) {
                 out.push(PropertyValue::MinWidth(l));
             }
         }
@@ -397,7 +537,9 @@ pub fn expand_declaration(name: &str, value: &str, out: &mut Vec<PropertyValue>)
             }
         }
         "min-height" | "min-block-size" => {
-            if let Some(l) = parse_length(val, true, false) {
+            if val.eq_ignore_ascii_case("initial") || val.eq_ignore_ascii_case("unset") {
+                out.push(PropertyValue::MinHeight(LengthSpec::Auto));
+            } else if let Some(l) = parse_length(val, true, false) {
                 out.push(PropertyValue::MinHeight(l));
             }
         }
@@ -575,10 +717,28 @@ pub fn expand_declaration(name: &str, value: &str, out: &mut Vec<PropertyValue>)
             }
         }
         "border-radius" => {
-            if let Some(first) = split_css_tokens(val).first()
-                && let Some(l) = parse_length(first, false, false)
-            {
-                out.push(PropertyValue::BorderRadius(l));
+            // 1–4 lengths, CSS box shorthand order: top-left, top-right, bottom-right, bottom-left.
+            // `h / v` elliptical syntax is approximated by its horizontal radii (true elliptical
+            // corners and percentage radii are not modelled yet).
+            let all = split_css_tokens(val);
+            let toks: Vec<&str> = all
+                .iter()
+                .take_while(|t| **t != "/")
+                .copied()
+                .collect();
+            if !toks.is_empty() && toks.len() <= 4 {
+                let parsed: Option<Vec<LengthSpec>> = toks
+                    .iter()
+                    .map(|t| parse_length(t, false, false))
+                    .collect();
+                if let Some(v) = parsed {
+                    let tl = v[0];
+                    let tr = *v.get(1).unwrap_or(&tl);
+                    let bl = *v.get(2).unwrap_or(&tl);
+                    let br = *v.get(3).unwrap_or(&tr);
+                    let corners = [tl, tr, br, bl];
+                    out.push(PropertyValue::BorderRadius(corners));
+                }
             }
         }
         "color" => {
@@ -651,6 +811,48 @@ pub fn expand_declaration(name: &str, value: &str, out: &mut Vec<PropertyValue>)
         "white-space" => {
             if let Some(ws) = parse_white_space(val) {
                 out.push(PropertyValue::WhiteSpace(ws));
+            }
+        }
+        "text-transform" => {
+            if let Some(tt) = parse_text_transform(val) {
+                out.push(PropertyValue::TextTransform(tt));
+            }
+        }
+        "text-indent" => {
+            if let Some(ti) = parse_text_indent(val) {
+                out.push(PropertyValue::TextIndent(ti));
+            }
+        }
+        "letter-spacing" => {
+            if let Some(ls) = parse_letter_spacing(val) {
+                out.push(PropertyValue::LetterSpacing(ls));
+            }
+        }
+        "background-origin" | "-webkit-background-origin" => {
+            let first = val.split(',').next().unwrap_or("").trim();
+            let origin = if first.eq_ignore_ascii_case("border-box") {
+                Some(BackgroundOrigin::BorderBox)
+            } else if first.eq_ignore_ascii_case("padding-box") {
+                Some(BackgroundOrigin::PaddingBox)
+            } else if first.eq_ignore_ascii_case("content-box") {
+                Some(BackgroundOrigin::ContentBox)
+            } else {
+                None
+            };
+            if let Some(o) = origin {
+                out.push(PropertyValue::BackgroundOrigin(o));
+            }
+        }
+        "background-clip" | "-webkit-background-clip" => {
+            // Only the `text` keyword changes painting today; box keywords reset it.
+            let first = val.split(',').next().unwrap_or("").trim();
+            if first.eq_ignore_ascii_case("text") {
+                out.push(PropertyValue::BackgroundClipText(true));
+            } else if ["border-box", "padding-box", "content-box", "initial"]
+                .iter()
+                .any(|k| first.eq_ignore_ascii_case(k))
+            {
+                out.push(PropertyValue::BackgroundClipText(false));
             }
         }
         "vertical-align" => {
@@ -791,6 +993,75 @@ pub fn expand_declaration(name: &str, value: &str, out: &mut Vec<PropertyValue>)
                 out.push(PropertyValue::AlignItems(ai));
             }
         }
+        "align-self" => {
+            if let Some(v) = parse_align_self(val, false) {
+                out.push(PropertyValue::AlignSelf(v));
+            }
+        }
+        "justify-self" => {
+            if let Some(v) = parse_align_self(val, true) {
+                out.push(PropertyValue::JustifySelf(v));
+            }
+        }
+        "justify-items" => {
+            if let Some(v) = parse_justify_items(val) {
+                out.push(PropertyValue::JustifyItems(v));
+            }
+        }
+        "align-content" => {
+            if let Some(v) = parse_align_content(val) {
+                out.push(PropertyValue::AlignContent(v));
+            }
+        }
+        "place-items" => expand_place_items(val, out),
+        "place-content" => expand_place_content(val, out),
+        "place-self" => expand_place_self(val, out),
+        "overflow-wrap" | "word-wrap" => {
+            if let Some(v) = parse_overflow_wrap(val) {
+                out.push(PropertyValue::OverflowWrap(v));
+            }
+        }
+        "word-break" => {
+            if let Some(v) = parse_word_break(val) {
+                out.push(PropertyValue::WordBreak(v));
+            }
+        }
+        "text-overflow" => {
+            if let Some(v) = parse_text_overflow(val) {
+                out.push(PropertyValue::TextOverflow(v));
+            }
+        }
+        "outline" => expand_outline_shorthand(val, out),
+        "outline-width" => {
+            if let Some(w) = parse_outline_width(val) {
+                out.push(PropertyValue::OutlineWidth(w));
+            }
+        }
+        "outline-style" => {
+            if let Some(s) = parse_outline_style(val) {
+                out.push(PropertyValue::OutlineStyle(s));
+            }
+        }
+        "outline-color" => {
+            if let Some(c) = parse_outline_color(val) {
+                out.push(PropertyValue::OutlineColor(c));
+            }
+        }
+        "outline-offset" => {
+            if let Some(o) = parse_outline_offset(val) {
+                out.push(PropertyValue::OutlineOffset(o));
+            }
+        }
+        "cursor" => {
+            if let Some(c) = parse_cursor(val) {
+                out.push(PropertyValue::Cursor(c));
+            }
+        }
+        "color-scheme" => {
+            if let Some(cs) = parse_color_scheme(val) {
+                out.push(PropertyValue::ColorScheme(cs));
+            }
+        }
         "flex-grow" => {
             if let Ok(n) = val.parse::<f32>()
                 && n.is_finite()
@@ -874,10 +1145,89 @@ pub fn expand_declaration(name: &str, value: &str, out: &mut Vec<PropertyValue>)
                 out.push(PropertyValue::ClipSrOnly(clipped));
             }
         }
-        "clip-path" => {
+        "clip-path" | "-webkit-clip-path" => {
             if let Some(clipped) = parse_clip_path_sr_only(val) {
                 out.push(PropertyValue::ClipSrOnly(clipped));
             }
+            if !val.is_empty() {
+                out.push(PropertyValue::ClipPathSc(!val.eq_ignore_ascii_case("none")));
+            }
+        }
+        "transform-style" | "-webkit-transform-style" => {
+            out.push(PropertyValue::Preserve3dSc(val.eq_ignore_ascii_case("preserve-3d")));
+        }
+        "-pb-animation-sc" => out.push(PropertyValue::AnimationSc(true)),
+        "filter" | "-webkit-filter" => {
+            out.push(PropertyValue::FilterSc(!val.eq_ignore_ascii_case("none")));
+        }
+        "will-change" => {
+            let on = val.split(',').any(|t| {
+                matches!(
+                    t.trim().to_ascii_lowercase().as_str(),
+                    "transform"
+                        | "opacity"
+                        | "filter"
+                        | "backdrop-filter"
+                        | "perspective"
+                        | "clip-path"
+                        | "mask"
+                        | "mask-image"
+                        | "mask-border"
+                        | "isolation"
+                        | "mix-blend-mode"
+                        | "contain"
+                        | "-webkit-transform"
+                        | "-webkit-filter"
+                        | "-webkit-backdrop-filter"
+                        | "position"
+                        | "z-index"
+                        | "translate"
+                        | "rotate"
+                        | "scale"
+                        | "offset-path"
+                        | "view-transition-name"
+                        | "container-type"
+                        | "backface-visibility"
+                        | "-webkit-overflow-scrolling"
+                        | "transform-style"
+                        | "-webkit-transform-style"
+                        | "-webkit-mask"
+                        | "-webkit-mask-image"
+                        | "-webkit-mask-box-image"
+                        | "-webkit-mask-box-image-source"
+                        | "mask-border-source"
+                        | "mask-composite"
+                        | "mask-clip"
+                        | "mask-mode"
+                        | "mask-position"
+                        | "mask-repeat"
+                        | "mask-size"
+                        | "mask-origin"
+                        | "-webkit-clip-path"
+                        | "-webkit-perspective"
+                )
+            });
+            out.push(PropertyValue::WillChangeSc(on));
+        }
+        "perspective" | "-webkit-perspective" => {
+            out.push(PropertyValue::PerspectiveSc(!val.eq_ignore_ascii_case("none")));
+        }
+        "table-layout" => {
+            out.push(PropertyValue::TableLayoutFixed(val.trim().eq_ignore_ascii_case("fixed")));
+        }
+        "column-count" | "column-width" | "columns" => {
+            out.push(PropertyValue::MultiCol(
+                !val.split_ascii_whitespace().all(|t| t.eq_ignore_ascii_case("auto")),
+            ));
+        }
+        "contain" => {
+            let on = val.split_ascii_whitespace().any(|t| {
+                matches!(
+                    t.to_ascii_lowercase().as_str(),
+                    "layout" | "paint" | "strict" | "content"
+                )
+            });
+            out.push(PropertyValue::ContainSc(on));
         }
         "mask-image" | "-webkit-mask-image" => {
             if val.eq_ignore_ascii_case("none") {
@@ -893,26 +1243,26 @@ pub fn expand_declaration(name: &str, value: &str, out: &mut Vec<PropertyValue>)
         }
         "grid-template" => {
             if val.eq_ignore_ascii_case("none") {
-                out.push(PropertyValue::GridTemplateRows(Arc::from([])));
-                out.push(PropertyValue::GridTemplateColumns(Arc::from([])));
+                out.push(PropertyValue::GridTemplateRows(Arc::from([]), Arc::from([])));
+                out.push(PropertyValue::GridTemplateColumns(Arc::from([]), Arc::from([])));
                 out.push(PropertyValue::GridTemplateAreas(Arc::from([])));
             } else if let Some((rows_str, cols_str)) = split_top_level_slash(val) {
-                if let Some(rows) = parse_grid_template_tracks(rows_str) {
-                    out.push(PropertyValue::GridTemplateRows(rows));
+                if let Some((rows, row_names)) = parse_grid_template_tracks_with_names(rows_str) {
+                    out.push(PropertyValue::GridTemplateRows(rows, row_names));
                 }
-                if let Some(cols) = parse_grid_template_tracks(cols_str) {
-                    out.push(PropertyValue::GridTemplateColumns(cols));
+                if let Some((cols, col_names)) = parse_grid_template_tracks_with_names(cols_str) {
+                    out.push(PropertyValue::GridTemplateColumns(cols, col_names));
                 }
             }
         }
         "grid-template-columns" => {
-            if let Some(tracks) = parse_grid_template_tracks(val) {
-                out.push(PropertyValue::GridTemplateColumns(tracks));
+            if let Some((tracks, names)) = parse_grid_template_tracks_with_names(val) {
+                out.push(PropertyValue::GridTemplateColumns(tracks, names));
             }
         }
         "grid-template-rows" => {
-            if let Some(tracks) = parse_grid_template_tracks(val) {
-                out.push(PropertyValue::GridTemplateRows(tracks));
+            if let Some((tracks, names)) = parse_grid_template_tracks_with_names(val) {
+                out.push(PropertyValue::GridTemplateRows(tracks, names));
             }
         }
         "grid-template-areas" => {
@@ -1166,6 +1516,7 @@ pub fn parse_display(val: &str) -> Option<Display> {
         "grid" => Some(Display::Grid),
         "inline-grid" => Some(Display::InlineGrid),
         "inline-block" | "inline-table" => Some(Display::InlineBlock),
+        "contents" => Some(Display::Contents),
         "none" => Some(Display::None),
         "list-item" => Some(Display::ListItem),
         "table" => Some(Display::Table),
@@ -1241,7 +1592,9 @@ pub fn parse_length(val: &str, allow_auto: bool, allow_none: bool) -> Option<Len
     if !num.is_finite() {
         return None;
     }
-    let unit = s[split..].trim();
+    // `s` is already trimmed; a unit separated from its number by whitespace
+    // (e.g. `-1000 em`) is invalid CSS and must not parse.
+    let unit = &s[split..];
     if unit.is_empty() {
         return if num == 0.0 {
             Some(LengthSpec::Px(0.0))
@@ -1323,7 +1676,22 @@ pub fn parse_border_width(val: &str) -> Option<LengthSpec> {
     } else if s.eq_ignore_ascii_case("thick") {
         Some(LengthSpec::Px(5.0))
     } else {
-        parse_length(s, false, false)
+        // CSS 2.1 §8.5.2: border widths are non-negative <length>s (no percentages); an invalid
+        // value is dropped at parse time so the cascade keeps the previous/initial width.
+        match parse_length(s, false, false)? {
+            LengthSpec::Px(v)
+            | LengthSpec::Em(v)
+            | LengthSpec::Rem(v)
+            | LengthSpec::Ex(v)
+            | LengthSpec::Vw(v)
+            | LengthSpec::Vh(v)
+                if v < 0.0 =>
+            {
+                None
+            }
+            LengthSpec::Percent(_) | LengthSpec::Auto | LengthSpec::None => None,
+            other => Some(other),
+        }
     }
 }
 
@@ -1480,6 +1848,12 @@ fn expand_background_shorthand(val: &str, out: &mut Vec<PropertyValue>) {
         out.push(PropertyValue::BackgroundColor(ColorSpec::Inherit));
         return;
     }
+    // For multi-layer `background: layer1, layer2` (e.g. DuckDuckGo's SVG + transparent gradient
+    // fallback), extract the top (first) layer for image/position/size/repeat and also scan the
+    // final layer for any trailing `background-color` (per CSS Backgrounds §3.10).
+    let layers = crate::media::split_top_level_commas(val);
+    let primary = layers.first().copied().unwrap_or(val);
+
     let mut found_color = None;
     let mut found_image = None;
     let mut found_repeat = None;
@@ -1487,14 +1861,51 @@ fn expand_background_shorthand(val: &str, out: &mut Vec<PropertyValue>) {
     let mut size_tokens: Vec<&str> = Vec::new();
     let mut after_slash = false;
 
-    for tok in split_css_tokens(val) {
+    for tok in split_css_tokens(primary) {
         if tok == "/" {
             after_slash = true;
             continue;
         }
+        if !tok.contains('(') && tok.contains('/') {
+            // Handle compact `center/100%` or `50%/auto` without spaces around `/`.
+            if let Some((lhs, rhs)) = tok.split_once('/') {
+                if !lhs.is_empty() {
+                    pos_tokens.push(lhs);
+                }
+                if !rhs.is_empty() {
+                    size_tokens.push(rhs);
+                }
+                after_slash = true;
+                continue;
+            }
+        }
         if after_slash {
-            size_tokens.push(tok);
-            continue;
+            if found_image.is_none()
+                && let Some(img) = parse_background_image(tok)
+            {
+                found_image = Some(img);
+                after_slash = false;
+                continue;
+            }
+            if found_repeat.is_none()
+                && let Some(rep) = parse_background_repeat(tok)
+            {
+                found_repeat = Some(rep);
+                after_slash = false;
+                continue;
+            }
+            if found_color.is_none()
+                && let Some(c) = parse_color_spec(tok)
+            {
+                found_color = Some(c);
+                after_slash = false;
+                continue;
+            }
+            if size_tokens.len() < 2 {
+                size_tokens.push(tok);
+                continue;
+            }
+            after_slash = false;
         }
         if found_image.is_none()
             && let Some(img) = parse_background_image(tok)
@@ -1517,6 +1928,27 @@ fn expand_background_shorthand(val: &str, out: &mut Vec<PropertyValue>) {
         if is_bg_pos_token(tok) {
             pos_tokens.push(tok);
         }
+    }
+
+    if found_color.is_none()
+        && layers.len() > 1
+        && let Some(last_layer) = layers.last()
+    {
+        for tok in split_css_tokens(last_layer) {
+            if let Some(c) = parse_color_spec(tok) {
+                found_color = Some(c);
+                break;
+            }
+        }
+    }
+
+    if found_color.is_none()
+        && found_image.is_none()
+        && found_repeat.is_none()
+        && pos_tokens.is_empty()
+        && size_tokens.is_empty()
+    {
+        return;
     }
 
     out.push(PropertyValue::BackgroundColor(
@@ -1556,6 +1988,8 @@ pub fn parse_background_repeat(val: &str) -> Option<BackgroundRepeat> {
         "repeat-x" | "repeat no-repeat" => Some(BackgroundRepeat::RepeatX),
         "repeat-y" | "no-repeat repeat" => Some(BackgroundRepeat::RepeatY),
         "no-repeat" | "no-repeat no-repeat" => Some(BackgroundRepeat::NoRepeat),
+        "space" | "space space" => Some(BackgroundRepeat::Space),
+        "round" | "round round" => Some(BackgroundRepeat::Round),
         _ => None,
     }
 }
@@ -1622,6 +2056,62 @@ pub fn parse_background_position(val: &str) -> Option<BackgroundPositionSpec> {
 }
 
 pub fn parse_background_image(val: &str) -> Option<BackgroundImageSpec> {
+    let s = val.trim();
+    if s.eq_ignore_ascii_case("none") {
+        return Some(BackgroundImageSpec::None);
+    }
+    // Split top-level comma-separated layers (outside parentheses and quotes).
+    let mut layers = Vec::new();
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut start = 0usize;
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if b == q && (i == 0 || bytes[i - 1] != b'\\') {
+                quote = None;
+            }
+        } else {
+            match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'(' => depth += 1,
+                b')' => depth = (depth - 1).max(0),
+                b',' if depth == 0 => {
+                    layers.push(s[start..i].trim());
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    layers.push(s[start..].trim());
+    if layers.len() > 1 {
+        // Prefer the first Url layer (e.g. Wikipedia's `linear-gradient(transparent,transparent), url(...)`
+        // SVG-support hack), or fall back to the first valid layer.
+        let mut first_valid = None;
+        let mut saw_none = false;
+        for layer in layers {
+            if let Some(spec) = parse_single_background_image(layer) {
+                if matches!(spec, BackgroundImageSpec::Url(_)) {
+                    return Some(spec);
+                }
+                if matches!(spec, BackgroundImageSpec::None) {
+                    saw_none = true;
+                } else if first_valid.is_none() {
+                    first_valid = Some(spec);
+                }
+            }
+        }
+        // A list made only of `none` layers paints no image; it must not be dropped as invalid.
+        if first_valid.is_none() && !saw_none {
+            return None;
+        }
+        return Some(first_valid.unwrap_or(BackgroundImageSpec::None));
+    }
+    parse_single_background_image(s)
+}
+
+fn parse_single_background_image(val: &str) -> Option<BackgroundImageSpec> {
     let s = val.trim();
     if s.eq_ignore_ascii_case("none") {
         return Some(BackgroundImageSpec::None);
@@ -1831,10 +2321,11 @@ fn expand_font_shorthand(val: &str, out: &mut Vec<PropertyValue>) {
     out.push(PropertyValue::FontStyle(style));
     out.push(PropertyValue::FontWeight(weight));
     out.push(PropertyValue::FontSize(fs));
-    if let Some(lh_str) = lh_part
-        && let Some(lh) = parse_line_height(lh_str)
-    {
-        out.push(PropertyValue::LineHeight(lh));
+    // The `font` shorthand resets `line-height` to `normal` when it is omitted.
+    match lh_part.and_then(parse_line_height) {
+        Some(lh) => out.push(PropertyValue::LineHeight(lh)),
+        None if lh_part.is_none() => out.push(PropertyValue::LineHeight(LineHeightSpec::Normal)),
+        None => {}
     }
     if idx + 1 < toks.len() {
         let family_rest = toks[idx + 1..].join(" ");
@@ -1916,6 +2407,9 @@ pub fn parse_font_family(val: &str) -> Option<FontFamily> {
         if f.is_empty() {
             continue;
         }
+        if f == "ahem" {
+            return Some(FontFamily::Ahem);
+        }
         if f == "monospace"
             || f.contains("mono")
             || f.contains("courier")
@@ -1924,8 +2418,14 @@ pub fn parse_font_family(val: &str) -> Option<FontFamily> {
             || f.contains("monaco")
             || f.contains("fixed")
             || f.contains("terminal")
+            || f.contains("lucida console")
+            || f.contains("lucida typewriter")
         {
             return Some(FontFamily::Monospace);
+        }
+        // Serif members of otherwise-sans superfamilies must win before the sans keywords below.
+        if f.contains("lucida bright") || f.contains("lucida fax") {
+            return Some(FontFamily::Serif);
         }
         if f == "sans-serif"
             || f.contains("sans")
@@ -1940,6 +2440,22 @@ pub fn parse_font_family(val: &str) -> Option<FontFamily> {
             || f.contains("system-ui")
             || f.contains("ubuntu")
             || f.contains("cantarell")
+            || f.contains("trebuchet")
+            || f.contains("lucida")
+            || f.contains("calibri")
+            || f.contains("futura")
+            || f.contains("gill")
+            || f.contains("franklin")
+            || f.contains("impact")
+            || f.contains("optima")
+            || f.contains("century gothic")
+            || f.contains("candara")
+            || f.contains("corbel")
+            || f.contains("avenir")
+            || f.contains("lato")
+            || f.contains("fira")
+            || f.contains("montserrat")
+            || f.contains("poppins")
         {
             return Some(FontFamily::Sans);
         }
@@ -1973,6 +2489,48 @@ pub fn parse_line_height(val: &str) -> Option<LineHeightSpec> {
         return Some(LineHeightSpec::Number(n));
     }
     parse_length(s, false, false).map(LineHeightSpec::Length)
+}
+
+/// Parses `text-transform`. `initial` maps to `none`; `inherit`/`unset` return `None`
+/// (the property is inherited, so the child keeps its parent's copied value).
+pub fn parse_text_transform(val: &str) -> Option<TextTransform> {
+    let s = val.trim();
+    if s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("initial") {
+        Some(TextTransform::None)
+    } else if s.eq_ignore_ascii_case("uppercase") {
+        Some(TextTransform::Uppercase)
+    } else if s.eq_ignore_ascii_case("lowercase") {
+        Some(TextTransform::Lowercase)
+    } else if s.eq_ignore_ascii_case("capitalize") {
+        Some(TextTransform::Capitalize)
+    } else {
+        None
+    }
+}
+
+/// Parses `text-indent: <length> | <percentage>`. `initial` maps to `0`.
+pub fn parse_text_indent(val: &str) -> Option<LengthSpec> {
+    let s = val.trim();
+    if s.eq_ignore_ascii_case("initial") {
+        return Some(LengthSpec::Px(0.0));
+    }
+    match parse_length(s, false, false)? {
+        LengthSpec::Auto | LengthSpec::None => None,
+        l => Some(l),
+    }
+}
+
+/// Parses `letter-spacing: normal | <length>` (percentages are invalid in CSS 2.1).
+/// Returns `Some(None)` for `normal`/`initial`.
+pub fn parse_letter_spacing(val: &str) -> Option<Option<LengthSpec>> {
+    let s = val.trim();
+    if s.eq_ignore_ascii_case("normal") || s.eq_ignore_ascii_case("initial") {
+        return Some(None);
+    }
+    match parse_length(s, false, false)? {
+        LengthSpec::Percent(_) | LengthSpec::Auto | LengthSpec::None => None,
+        l => Some(Some(l)),
+    }
 }
 
 pub fn parse_text_align(val: &str) -> Option<TextAlign> {
@@ -2323,51 +2881,520 @@ pub fn parse_flex_wrap(val: &str) -> Option<FlexWrap> {
     }
 }
 
+fn split_alignment_items(val: &str) -> Vec<String> {
+    let words: Vec<&str> = val.split_ascii_whitespace().collect();
+    let mut items = Vec::new();
+    let mut i = 0usize;
+    while i < words.len() {
+        let mut phrase = String::new();
+        let w = words[i].to_ascii_lowercase();
+        if matches!(w.as_str(), "safe" | "unsafe" | "legacy") {
+            phrase.push_str(&w);
+            i += 1;
+            if i >= words.len() {
+                items.push(phrase);
+                break;
+            }
+            phrase.push(' ');
+            let next = words[i].to_ascii_lowercase();
+            phrase.push_str(&next);
+            i += 1;
+            if matches!(next.as_str(), "first" | "last")
+                && i < words.len()
+                && words[i].eq_ignore_ascii_case("baseline")
+            {
+                phrase.push_str(" baseline");
+                i += 1;
+            }
+        } else if matches!(w.as_str(), "first" | "last")
+            && i + 1 < words.len()
+            && words[i + 1].eq_ignore_ascii_case("baseline")
+        {
+            phrase.push_str(&w);
+            phrase.push_str(" baseline");
+            i += 2;
+        } else {
+            phrase.push_str(&w);
+            i += 1;
+        }
+        items.push(phrase);
+    }
+    items
+}
+
+fn strip_safety_modifier(phrase: &str) -> &str {
+    if let Some(rest) = phrase.strip_prefix("safe ") {
+        rest
+    } else if let Some(rest) = phrase.strip_prefix("unsafe ") {
+        rest
+    } else {
+        phrase
+    }
+}
+
+fn parse_justify_content_phrase(phrase: &str) -> Option<JustifyContent> {
+    let s = strip_safety_modifier(phrase);
+    match s {
+        "normal" | "stretch" | "initial" | "unset" | "flex-start" | "start" | "left" => {
+            Some(JustifyContent::FlexStart)
+        }
+        "flex-end" | "end" | "right" => Some(JustifyContent::FlexEnd),
+        "center" => Some(JustifyContent::Center),
+        "space-between" => Some(JustifyContent::SpaceBetween),
+        "space-around" => Some(JustifyContent::SpaceAround),
+        "space-evenly" => Some(JustifyContent::SpaceEvenly),
+        _ => None,
+    }
+}
+
 pub fn parse_justify_content(val: &str) -> Option<JustifyContent> {
+    let items = split_alignment_items(val);
+    if items.len() != 1 {
+        return None;
+    }
+    parse_justify_content_phrase(&items[0])
+}
+
+fn parse_align_items_phrase(phrase: &str) -> Option<AlignItems> {
+    let s = strip_safety_modifier(phrase);
+    match s {
+        "stretch" | "normal" | "initial" | "unset" => Some(AlignItems::Stretch),
+        "flex-start" | "start" | "self-start" => Some(AlignItems::FlexStart),
+        "flex-end" | "end" | "self-end" => Some(AlignItems::FlexEnd),
+        "center" => Some(AlignItems::Center),
+        "baseline" | "first baseline" | "last baseline" => Some(AlignItems::Baseline),
+        _ => None,
+    }
+}
+
+pub fn parse_align_items(val: &str) -> Option<AlignItems> {
+    let items = split_alignment_items(val);
+    if items.len() != 1 {
+        return None;
+    }
+    parse_align_items_phrase(&items[0])
+}
+
+fn parse_align_self_phrase(phrase: &str, allow_left_right: bool) -> Option<AlignSelf> {
+    let s = strip_safety_modifier(phrase);
+    match s {
+        "auto" | "initial" | "unset" => Some(AlignSelf::Auto),
+        "normal" => Some(AlignSelf::Normal),
+        "stretch" => Some(AlignSelf::Stretch),
+        "flex-start" | "start" | "self-start" => Some(AlignSelf::FlexStart),
+        "flex-end" | "end" | "self-end" => Some(AlignSelf::FlexEnd),
+        "left" if allow_left_right => Some(AlignSelf::FlexStart),
+        "right" if allow_left_right => Some(AlignSelf::FlexEnd),
+        "center" => Some(AlignSelf::Center),
+        "baseline" | "first baseline" | "last baseline" => Some(AlignSelf::Baseline),
+        _ => None,
+    }
+}
+
+pub fn parse_align_self(val: &str, allow_left_right: bool) -> Option<AlignSelf> {
+    let items = split_alignment_items(val);
+    if items.len() != 1 {
+        return None;
+    }
+    parse_align_self_phrase(&items[0], allow_left_right)
+}
+
+fn parse_justify_items_phrase(phrase: &str) -> Option<JustifyItems> {
+    if let Some(rest) = phrase.strip_prefix("legacy ") {
+        return match rest {
+            "left" => Some(JustifyItems::FlexStart),
+            "right" => Some(JustifyItems::FlexEnd),
+            "center" => Some(JustifyItems::Center),
+            _ => None,
+        };
+    }
+    let s = strip_safety_modifier(phrase);
+    match s {
+        "normal" | "initial" | "unset" => Some(JustifyItems::Normal),
+        "stretch" => Some(JustifyItems::Stretch),
+        "flex-start" | "start" | "self-start" | "left" => Some(JustifyItems::FlexStart),
+        "flex-end" | "end" | "self-end" | "right" => Some(JustifyItems::FlexEnd),
+        "center" => Some(JustifyItems::Center),
+        "baseline" | "first baseline" | "last baseline" => Some(JustifyItems::Baseline),
+        _ => None,
+    }
+}
+
+pub fn parse_justify_items(val: &str) -> Option<JustifyItems> {
+    let items = split_alignment_items(val);
+    if items.len() != 1 {
+        return None;
+    }
+    parse_justify_items_phrase(&items[0])
+}
+
+fn parse_align_content_phrase(phrase: &str) -> Option<AlignContent> {
+    let s = strip_safety_modifier(phrase);
+    match s {
+        "normal" | "initial" | "unset" => Some(AlignContent::Normal),
+        "stretch" => Some(AlignContent::Stretch),
+        "flex-start" | "start" | "baseline" | "first baseline" | "last baseline" => {
+            Some(AlignContent::FlexStart)
+        }
+        "flex-end" | "end" => Some(AlignContent::FlexEnd),
+        "center" => Some(AlignContent::Center),
+        "space-between" => Some(AlignContent::SpaceBetween),
+        "space-around" => Some(AlignContent::SpaceAround),
+        "space-evenly" => Some(AlignContent::SpaceEvenly),
+        _ => None,
+    }
+}
+
+pub fn parse_align_content(val: &str) -> Option<AlignContent> {
+    let items = split_alignment_items(val);
+    if items.len() != 1 {
+        return None;
+    }
+    parse_align_content_phrase(&items[0])
+}
+
+fn expand_place_items(val: &str, out: &mut Vec<PropertyValue>) {
+    let items = split_alignment_items(val);
+    let (ai, ji) = match items.len() {
+        1 => (
+            parse_align_items_phrase(&items[0]),
+            parse_justify_items_phrase(&items[0]),
+        ),
+        2 => (
+            parse_align_items_phrase(&items[0]),
+            parse_justify_items_phrase(&items[1]),
+        ),
+        _ => return,
+    };
+    if let (Some(a), Some(j)) = (ai, ji) {
+        out.push(PropertyValue::AlignItems(a));
+        out.push(PropertyValue::JustifyItems(j));
+    }
+}
+
+fn expand_place_content(val: &str, out: &mut Vec<PropertyValue>) {
+    let items = split_alignment_items(val);
+    let (ac, jc) = match items.len() {
+        1 => (
+            parse_align_content_phrase(&items[0]),
+            parse_justify_content_phrase(&items[0]),
+        ),
+        2 => (
+            parse_align_content_phrase(&items[0]),
+            parse_justify_content_phrase(&items[1]),
+        ),
+        _ => return,
+    };
+    if let (Some(a), Some(j)) = (ac, jc) {
+        out.push(PropertyValue::AlignContent(a));
+        out.push(PropertyValue::JustifyContent(j));
+    }
+}
+
+fn expand_place_self(val: &str, out: &mut Vec<PropertyValue>) {
+    let items = split_alignment_items(val);
+    let (aself, jself) = match items.len() {
+        1 => (
+            parse_align_self_phrase(&items[0], false),
+            parse_align_self_phrase(&items[0], false),
+        ),
+        2 => (
+            parse_align_self_phrase(&items[0], false),
+            parse_align_self_phrase(&items[1], true),
+        ),
+        _ => return,
+    };
+    if let (Some(a), Some(j)) = (aself, jself) {
+        out.push(PropertyValue::AlignSelf(a));
+        out.push(PropertyValue::JustifySelf(j));
+    }
+}
+
+fn parse_overflow_wrap(val: &str) -> Option<OverflowWrapSpec> {
+    let s = val.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "normal" => Some(OverflowWrapSpec::Value(OverflowWrap::Normal)),
+        "break-word" => Some(OverflowWrapSpec::Value(OverflowWrap::BreakWord)),
+        "anywhere" => Some(OverflowWrapSpec::Value(OverflowWrap::Anywhere)),
+        "inherit" => Some(OverflowWrapSpec::Inherit),
+        "initial" => Some(OverflowWrapSpec::Initial),
+        "unset" => Some(OverflowWrapSpec::Unset),
+        _ => None,
+    }
+}
+
+fn parse_word_break(val: &str) -> Option<WordBreakSpec> {
+    let s = val.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "normal" => Some(WordBreakSpec::Value(WordBreak::Normal)),
+        "break-all" => Some(WordBreakSpec::Value(WordBreak::BreakAll)),
+        "keep-all" => Some(WordBreakSpec::Value(WordBreak::KeepAll)),
+        "break-word" => Some(WordBreakSpec::Value(WordBreak::BreakWord)),
+        "inherit" => Some(WordBreakSpec::Inherit),
+        "initial" => Some(WordBreakSpec::Initial),
+        "unset" => Some(WordBreakSpec::Unset),
+        _ => None,
+    }
+}
+
+fn parse_text_overflow(val: &str) -> Option<TextOverflowSpec> {
+    let toks: Vec<&str> = val.split_ascii_whitespace().collect();
+    match toks.as_slice() {
+        [single] => {
+            if single.eq_ignore_ascii_case("clip") {
+                Some(TextOverflowSpec::Value(TextOverflow::Clip))
+            } else if single.eq_ignore_ascii_case("ellipsis") {
+                Some(TextOverflowSpec::Value(TextOverflow::Ellipsis))
+            } else if single.eq_ignore_ascii_case("inherit") {
+                Some(TextOverflowSpec::Inherit)
+            } else if single.eq_ignore_ascii_case("initial") {
+                Some(TextOverflowSpec::Initial)
+            } else if single.eq_ignore_ascii_case("unset") {
+                Some(TextOverflowSpec::Unset)
+            } else {
+                None
+            }
+        }
+        [left, right] => {
+            let l = if left.eq_ignore_ascii_case("clip") {
+                TextOverflow::Clip
+            } else if left.eq_ignore_ascii_case("ellipsis") {
+                TextOverflow::Ellipsis
+            } else {
+                return None;
+            };
+            let r = if right.eq_ignore_ascii_case("clip") {
+                TextOverflow::Clip
+            } else if right.eq_ignore_ascii_case("ellipsis") {
+                TextOverflow::Ellipsis
+            } else {
+                return None;
+            };
+            if l == TextOverflow::Ellipsis || r == TextOverflow::Ellipsis {
+                Some(TextOverflowSpec::Value(TextOverflow::Ellipsis))
+            } else {
+                Some(TextOverflowSpec::Value(TextOverflow::Clip))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_non_negative_length_spec(l: LengthSpec) -> bool {
+    match l {
+        LengthSpec::Px(n)
+        | LengthSpec::Em(n)
+        | LengthSpec::Rem(n)
+        | LengthSpec::Ex(n)
+        | LengthSpec::Vw(n)
+        | LengthSpec::Vh(n) => n >= 0.0,
+        LengthSpec::Percent(_) | LengthSpec::Auto | LengthSpec::None => false,
+    }
+}
+
+fn parse_outline_width(val: &str) -> Option<LengthSpec> {
     let s = val.trim();
-    if s.eq_ignore_ascii_case("flex-start")
-        || s.eq_ignore_ascii_case("start")
-        || s.eq_ignore_ascii_case("left")
-    {
-        Some(JustifyContent::FlexStart)
-    } else if s.eq_ignore_ascii_case("flex-end")
-        || s.eq_ignore_ascii_case("end")
-        || s.eq_ignore_ascii_case("right")
-    {
-        Some(JustifyContent::FlexEnd)
-    } else if s.eq_ignore_ascii_case("center") {
-        Some(JustifyContent::Center)
-    } else if s.eq_ignore_ascii_case("space-between") {
-        Some(JustifyContent::SpaceBetween)
-    } else if s.eq_ignore_ascii_case("space-around") {
-        Some(JustifyContent::SpaceAround)
-    } else if s.eq_ignore_ascii_case("space-evenly") {
-        Some(JustifyContent::SpaceEvenly)
+    if s.eq_ignore_ascii_case("initial") || s.eq_ignore_ascii_case("unset") {
+        return Some(LengthSpec::Px(3.0));
+    }
+    let l = parse_border_width(s)?;
+    if is_non_negative_length_spec(l) {
+        Some(l)
     } else {
         None
     }
 }
 
-pub fn parse_align_items(val: &str) -> Option<AlignItems> {
+fn parse_outline_style(val: &str) -> Option<BorderStyle> {
     let s = val.trim();
-    if s.eq_ignore_ascii_case("stretch") || s.eq_ignore_ascii_case("normal") {
-        Some(AlignItems::Stretch)
-    } else if s.eq_ignore_ascii_case("flex-start")
-        || s.eq_ignore_ascii_case("start")
-        || s.eq_ignore_ascii_case("self-start")
+    if s.eq_ignore_ascii_case("auto") {
+        return Some(BorderStyle::Solid);
+    }
+    if s.eq_ignore_ascii_case("initial") || s.eq_ignore_ascii_case("unset") {
+        return Some(BorderStyle::None);
+    }
+    if s.eq_ignore_ascii_case("hidden") {
+        return None;
+    }
+    parse_border_style(s)
+}
+
+fn parse_outline_color(val: &str) -> Option<ColorSpec> {
+    let s = val.trim();
+    if s.eq_ignore_ascii_case("invert")
+        || s.eq_ignore_ascii_case("-webkit-focus-ring-color")
+        || s.eq_ignore_ascii_case("initial")
+        || s.eq_ignore_ascii_case("unset")
     {
-        Some(AlignItems::FlexStart)
-    } else if s.eq_ignore_ascii_case("flex-end")
-        || s.eq_ignore_ascii_case("end")
-        || s.eq_ignore_ascii_case("self-end")
-    {
-        Some(AlignItems::FlexEnd)
-    } else if s.eq_ignore_ascii_case("center") {
-        Some(AlignItems::Center)
-    } else if s.eq_ignore_ascii_case("baseline") {
-        Some(AlignItems::Baseline)
-    } else {
+        return Some(ColorSpec::CurrentColor);
+    }
+    parse_color_spec(s)
+}
+
+fn parse_outline_offset(val: &str) -> Option<LengthSpec> {
+    let s = val.trim();
+    if s.eq_ignore_ascii_case("initial") || s.eq_ignore_ascii_case("unset") {
+        return Some(LengthSpec::Px(0.0));
+    }
+    let l = parse_length(s, false, false)?;
+    if matches!(l, LengthSpec::Percent(_)) {
         None
+    } else {
+        Some(l)
+    }
+}
+
+fn expand_outline_shorthand(val: &str, out: &mut Vec<PropertyValue>) {
+    let s = val.trim();
+    if s.eq_ignore_ascii_case("none") || s == "0" {
+        out.push(PropertyValue::OutlineWidth(LengthSpec::Px(0.0)));
+        out.push(PropertyValue::OutlineStyle(BorderStyle::None));
+        out.push(PropertyValue::OutlineColor(ColorSpec::CurrentColor));
+        return;
+    }
+    if s.eq_ignore_ascii_case("initial") || s.eq_ignore_ascii_case("unset") {
+        out.push(PropertyValue::OutlineWidth(LengthSpec::Px(3.0)));
+        out.push(PropertyValue::OutlineStyle(BorderStyle::None));
+        out.push(PropertyValue::OutlineColor(ColorSpec::CurrentColor));
+        return;
+    }
+    let toks = split_css_tokens(s);
+    if toks.is_empty() || toks.len() > 3 {
+        return;
+    }
+    let mut width: Option<LengthSpec> = None;
+    let mut style: Option<BorderStyle> = None;
+    let mut color: Option<ColorSpec> = None;
+
+    for t in toks {
+        if let Some(st) = parse_outline_style(t) {
+            if style.is_some() {
+                return;
+            }
+            style = Some(st);
+        } else if let Some(w) = parse_outline_width(t) {
+            if width.is_some() {
+                return;
+            }
+            width = Some(w);
+        } else if let Some(c) = parse_outline_color(t) {
+            if color.is_some() {
+                return;
+            }
+            color = Some(c);
+        } else {
+            return;
+        }
+    }
+
+    let final_style = style.unwrap_or(BorderStyle::None);
+    let final_width = width.unwrap_or_else(|| {
+        if final_style.is_visible() {
+            LengthSpec::Px(3.0)
+        } else {
+            LengthSpec::Px(0.0)
+        }
+    });
+    out.push(PropertyValue::OutlineWidth(final_width));
+    out.push(PropertyValue::OutlineStyle(final_style));
+    out.push(PropertyValue::OutlineColor(
+        color.unwrap_or(ColorSpec::CurrentColor),
+    ));
+}
+
+fn parse_cursor(val: &str) -> Option<CursorSpec> {
+    let s = val.trim();
+    if s.eq_ignore_ascii_case("inherit") {
+        return Some(CursorSpec::Inherit);
+    }
+    if s.eq_ignore_ascii_case("initial") {
+        return Some(CursorSpec::Initial);
+    }
+    if s.eq_ignore_ascii_case("unset") {
+        return Some(CursorSpec::Unset);
+    }
+
+    let parts = crate::media::split_top_level_commas(s);
+    let (&last, prefix) = parts.split_last()?;
+    for &p in prefix {
+        let pt = p.trim();
+        let low = pt.to_ascii_lowercase();
+        if !low.starts_with("url(") {
+            return None;
+        }
+        // Validate closing paren and optional numeric x/y hotspot tokens
+        let close = pt.rfind(')')?;
+        let tail = pt[close + 1..].trim();
+        if !tail.is_empty() {
+            let nums: Vec<&str> = tail.split_ascii_whitespace().collect();
+            if nums.len() != 2
+                || nums.iter().any(|n| n.parse::<f32>().is_err())
+            {
+                return None;
+            }
+        }
+    }
+
+    let kw = match last.trim().to_ascii_lowercase().as_str() {
+        "auto" => "auto",
+        "default" => "default",
+        "none" => "none",
+        "context-menu" => "context-menu",
+        "help" => "help",
+        "pointer" | "hand" => "pointer",
+        "progress" => "progress",
+        "wait" => "wait",
+        "cell" => "cell",
+        "crosshair" => "crosshair",
+        "text" => "text",
+        "vertical-text" => "vertical-text",
+        "alias" => "alias",
+        "copy" => "copy",
+        "move" => "move",
+        "no-drop" => "no-drop",
+        "not-allowed" => "not-allowed",
+        "grab" | "-webkit-grab" => "grab",
+        "grabbing" | "-webkit-grabbing" => "grabbing",
+        "e-resize" => "e-resize",
+        "n-resize" => "n-resize",
+        "ne-resize" => "ne-resize",
+        "nw-resize" => "nw-resize",
+        "s-resize" => "s-resize",
+        "se-resize" => "se-resize",
+        "sw-resize" => "sw-resize",
+        "w-resize" => "w-resize",
+        "ew-resize" => "ew-resize",
+        "ns-resize" => "ns-resize",
+        "nesw-resize" => "nesw-resize",
+        "nwse-resize" => "nwse-resize",
+        "col-resize" => "col-resize",
+        "row-resize" => "row-resize",
+        "all-scroll" => "all-scroll",
+        "zoom-in" | "-webkit-zoom-in" => "zoom-in",
+        "zoom-out" | "-webkit-zoom-out" => "zoom-out",
+        _ => return None,
+    };
+    Some(CursorSpec::Value(kw))
+}
+
+fn parse_color_scheme(val: &str) -> Option<ColorSchemeSpec> {
+    let s = val.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "inherit" => return Some(ColorSchemeSpec::Inherit),
+        "initial" => return Some(ColorSchemeSpec::Initial),
+        "unset" => return Some(ColorSchemeSpec::Unset),
+        "normal" => return Some(ColorSchemeSpec::Value("normal")),
+        _ => {}
+    }
+    let toks: Vec<&str> = s.split_ascii_whitespace().collect();
+    match toks.as_slice() {
+        ["light"] => Some(ColorSchemeSpec::Value("light")),
+        ["dark"] => Some(ColorSchemeSpec::Value("dark")),
+        ["light", "dark"] => Some(ColorSchemeSpec::Value("light dark")),
+        ["dark", "light"] => Some(ColorSchemeSpec::Value("dark light")),
+        ["only", "light"] | ["light", "only"] => Some(ColorSchemeSpec::Value("only light")),
+        ["only", "dark"] | ["dark", "only"] => Some(ColorSchemeSpec::Value("only dark")),
+        _ => None,
     }
 }
 
@@ -2633,15 +3660,32 @@ fn split_grid_tokens(val: &str) -> Vec<&str> {
             break;
         }
         let start = i;
+        if bytes[i] == b'[' {
+            let mut bracket = 0usize;
+            while i < n {
+                match bytes[i] {
+                    b'[' => bracket += 1,
+                    b']' => {
+                        bracket = bracket.saturating_sub(1);
+                        if bracket == 0 {
+                            i += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            out.push(&val[start..i]);
+            continue;
+        }
         let mut paren = 0usize;
-        let mut bracket = 0usize;
         while i < n {
             match bytes[i] {
                 b'(' => paren += 1,
                 b')' => paren = paren.saturating_sub(1),
-                b'[' => bracket += 1,
-                b']' => bracket = bracket.saturating_sub(1),
-                b if b.is_ascii_whitespace() && paren == 0 && bracket == 0 => break,
+                b'[' if paren == 0 => break,
+                b if b.is_ascii_whitespace() && paren == 0 => break,
                 _ => {}
             }
             i += 1;
@@ -2655,28 +3699,49 @@ fn split_grid_tokens(val: &str) -> Vec<&str> {
 /// `none`, `px`/`em`/`rem`/`%`/`fr`/`auto`/`min-content`/`max-content`, `minmax(min, max)`,
 /// `repeat(N, track...)`, and optional `[line-name]` annotations.
 pub fn parse_grid_template_tracks(val: &str) -> Option<Arc<[GridTrackSpec]>> {
+    parse_grid_template_tracks_with_names(val).map(|(tracks, _)| tracks)
+}
+
+/// Parses CSS `grid-template-columns` / `grid-template-rows` track lists along with any
+/// `[line-name ...]` annotations as `(line_name, 1-based line index)`.
+pub fn parse_grid_template_tracks_with_names(
+    val: &str,
+) -> Option<(Arc<[GridTrackSpec]>, Arc<[(Arc<str>, u16)]>)> {
     let s = val.trim();
     if s.is_empty() {
         return None;
     }
     if s.eq_ignore_ascii_case("none") {
-        return Some(Arc::from([]));
+        return Some((Arc::from([]), Arc::from([])));
     }
     let mut tracks = Vec::new();
-    if !parse_grid_track_list(s, &mut tracks, 0) || tracks.is_empty() {
+    let mut line_names = Vec::new();
+    if !parse_grid_track_list(s, &mut tracks, &mut line_names, 0) || tracks.is_empty() {
         return None;
     }
-    Some(Arc::from(tracks))
+    Some((Arc::from(tracks), Arc::from(line_names)))
 }
 
-fn parse_grid_track_list(s: &str, out: &mut Vec<GridTrackSpec>, depth: usize) -> bool {
+fn parse_grid_track_list(
+    s: &str,
+    out: &mut Vec<GridTrackSpec>,
+    line_names: &mut Vec<(Arc<str>, u16)>,
+    depth: usize,
+) -> bool {
     const MAX_TRACKS: usize = 128;
     if depth > 4 {
         return false;
     }
     for tok in split_grid_tokens(s) {
-        // Ignore optional named grid lines like `[main-start]`
+        // Capture optional named grid lines like `[main-start]` or `[full-start content-start]`
         if tok.starts_with('[') && tok.ends_with(']') {
+            let line_idx = (out.len() + 1).min(u16::MAX as usize) as u16;
+            let inner = &tok[1..tok.len() - 1];
+            for name in inner.split_ascii_whitespace() {
+                if is_valid_grid_line_ident(name) {
+                    line_names.push((Arc::from(name), line_idx));
+                }
+            }
             continue;
         }
         if tok.len() > 8
@@ -2702,7 +3767,8 @@ fn parse_grid_track_list(s: &str, out: &mut Vec<GridTrackSpec>, depth: usize) ->
                 return false;
             };
             let mut inner_tracks = Vec::new();
-            if !parse_grid_track_list(args[1], &mut inner_tracks, depth + 1)
+            let mut inner_names = Vec::new();
+            if !parse_grid_track_list(args[1], &mut inner_tracks, &mut inner_names, depth + 1)
                 || inner_tracks.is_empty()
             {
                 return false;
@@ -2710,6 +3776,11 @@ fn parse_grid_track_list(s: &str, out: &mut Vec<GridTrackSpec>, depth: usize) ->
             for _ in 0..count {
                 if out.len() + inner_tracks.len() > MAX_TRACKS {
                     break;
+                }
+                let base = out.len();
+                for (name, local_line) in &inner_names {
+                    let abs_line = (base + *local_line as usize).min(u16::MAX as usize) as u16;
+                    line_names.push((name.clone(), abs_line));
                 }
                 out.extend_from_slice(&inner_tracks);
             }
@@ -2855,7 +3926,8 @@ pub fn parse_grid_template_areas(val: &str) -> Option<Arc<[Vec<String>]>> {
     }
 }
 
-/// Parses CSS `grid-column` / `grid-row` shorthand (`1 / 3`, `1 / -1`, `2 / span 3`, `span 2`, `2`, `auto`).
+/// Parses CSS `grid-column` / `grid-row` shorthand (`1 / 3`, `1 / -1`, `2 / span 3`, `span 2`,
+/// `content`, `main-start / main-end`, `2`, `auto`).
 pub fn parse_grid_line_shorthand(val: &str) -> Option<(GridLineSpec, GridLineSpec)> {
     let s = val.trim();
     if s.is_empty() {
@@ -2867,11 +3939,35 @@ pub fn parse_grid_line_shorthand(val: &str) -> Option<(GridLineSpec, GridLineSpe
         Some((start, end))
     } else {
         let start = parse_grid_line(s)?;
-        Some((start, GridLineSpec::Auto))
+        let end = match &start {
+            GridLineSpec::Named(_) => start.clone(),
+            _ => GridLineSpec::Auto,
+        };
+        Some((start, end))
     }
 }
 
-/// Parses a single CSS Grid line placement (`auto`, `<integer>`, `span <positive-integer>`).
+fn is_valid_grid_line_ident(s: &str) -> bool {
+    if s.is_empty()
+        || s.eq_ignore_ascii_case("auto")
+        || s.eq_ignore_ascii_case("span")
+        || s.eq_ignore_ascii_case("inherit")
+        || s.eq_ignore_ascii_case("initial")
+        || s.eq_ignore_ascii_case("unset")
+        || s.parse::<i32>().is_ok()
+    {
+        return false;
+    }
+    let first = s.as_bytes()[0];
+    if first.is_ascii_digit() {
+        return false;
+    }
+    s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || !b.is_ascii())
+}
+
+/// Parses a single CSS Grid line placement (`auto`, `<integer>`, `span <positive-integer>`,
+/// `<custom-ident>`, `span <custom-ident>`, or `span <positive-integer> <custom-ident>`).
 pub fn parse_grid_line(val: &str) -> Option<GridLineSpec> {
     let s = val.trim();
     if s.is_empty() {
@@ -2882,18 +3978,57 @@ pub fn parse_grid_line(val: &str) -> Option<GridLineSpec> {
     }
     let toks: Vec<&str> = s.split_ascii_whitespace().collect();
     if toks.len() == 1 {
-        let n: i16 = toks[0].parse().ok()?;
-        if n == 0 {
-            return None;
+        if let Ok(n) = toks[0].parse::<i16>() {
+            if n == 0 {
+                return None;
+            }
+            return Some(GridLineSpec::Line(n));
         }
-        return Some(GridLineSpec::Line(n));
+        if is_valid_grid_line_ident(toks[0]) {
+            return Some(GridLineSpec::Named(Arc::from(toks[0])));
+        }
+        return None;
     }
     if toks.len() == 2 && toks[0].eq_ignore_ascii_case("span") {
-        let n: u16 = toks[1].parse().ok()?;
-        if n == 0 {
-            return None;
+        if let Ok(n) = toks[1].parse::<u16>() {
+            if n == 0 {
+                return None;
+            }
+            return Some(GridLineSpec::Span(n));
         }
-        return Some(GridLineSpec::Span(n));
+        if is_valid_grid_line_ident(toks[1]) {
+            return Some(GridLineSpec::SpanNamed(1, Arc::from(toks[1])));
+        }
+        return None;
+    }
+    if toks.len() == 2 {
+        if let Ok(n) = toks[1].parse::<i16>()
+            && n != 0
+            && is_valid_grid_line_ident(toks[0])
+        {
+            return Some(GridLineSpec::NthNamed(n, Arc::from(toks[0])));
+        }
+        if let Ok(n) = toks[0].parse::<i16>()
+            && n != 0
+            && is_valid_grid_line_ident(toks[1])
+        {
+            return Some(GridLineSpec::NthNamed(n, Arc::from(toks[1])));
+        }
+        return None;
+    }
+    if toks.len() == 3 && toks[0].eq_ignore_ascii_case("span") {
+        if let Ok(n) = toks[1].parse::<u16>()
+            && n > 0
+            && is_valid_grid_line_ident(toks[2])
+        {
+            return Some(GridLineSpec::SpanNamed(n, Arc::from(toks[2])));
+        }
+        if let Ok(n) = toks[2].parse::<u16>()
+            && n > 0
+            && is_valid_grid_line_ident(toks[1])
+        {
+            return Some(GridLineSpec::SpanNamed(n, Arc::from(toks[1])));
+        }
     }
     None
 }
@@ -3095,15 +4230,15 @@ mod tests {
         // GitHub Primer `.sr-only` uses `clip-path: rect(0 0 0 0)`
         assert_eq!(
             expand("clip-path", "rect(0 0 0 0)"),
-            vec![PropertyValue::ClipSrOnly(true)]
+            vec![PropertyValue::ClipSrOnly(true), PropertyValue::ClipPathSc(true)]
         );
         assert_eq!(
             expand("clip-path", "rect(0, 0, 0, 0)"),
-            vec![PropertyValue::ClipSrOnly(true)]
+            vec![PropertyValue::ClipSrOnly(true), PropertyValue::ClipPathSc(true)]
         );
         assert_eq!(
             expand("clip-path", "none"),
-            vec![PropertyValue::ClipSrOnly(false)]
+            vec![PropertyValue::ClipSrOnly(false), PropertyValue::ClipPathSc(false)]
         );
     }
 
@@ -3182,5 +4317,216 @@ mod tests {
         assert!(parse_display_inline_list_item("inline list-item"));
         assert!(parse_display_inline_list_item("list-item inline"));
         assert!(!parse_display_inline_list_item("list-item"));
+    }
+
+    #[test]
+    fn box_alignment_text_wrap_outline_display_contents_cursor_and_color_scheme() {
+        // display: contents
+        assert_eq!(
+            expand("display", "contents"),
+            vec![
+                PropertyValue::Display(Display::Contents),
+                PropertyValue::TableCaption(false),
+                PropertyValue::FlowRoot(false)
+            ]
+        );
+
+        // Box alignment longhands & modifiers
+        assert_eq!(
+            expand("justify-content", "normal"),
+            vec![PropertyValue::JustifyContent(JustifyContent::FlexStart)]
+        );
+        assert_eq!(
+            expand("justify-content", "stretch"),
+            vec![PropertyValue::JustifyContent(JustifyContent::FlexStart)]
+        );
+        assert_eq!(
+            expand("justify-content", "safe center"),
+            vec![PropertyValue::JustifyContent(JustifyContent::Center)]
+        );
+        assert_eq!(
+            expand("align-items", "first baseline"),
+            vec![PropertyValue::AlignItems(AlignItems::Baseline)]
+        );
+        assert_eq!(
+            expand("align-items", "unsafe last baseline"),
+            vec![PropertyValue::AlignItems(AlignItems::Baseline)]
+        );
+        assert_eq!(
+            expand("align-self", "safe flex-end"),
+            vec![PropertyValue::AlignSelf(AlignSelf::FlexEnd)]
+        );
+        assert_eq!(
+            expand("justify-self", "right"),
+            vec![PropertyValue::JustifySelf(AlignSelf::FlexEnd)]
+        );
+        assert_eq!(
+            expand("justify-items", "legacy center"),
+            vec![PropertyValue::JustifyItems(JustifyItems::Center)]
+        );
+        assert_eq!(
+            expand("align-content", "space-evenly"),
+            vec![PropertyValue::AlignContent(AlignContent::SpaceEvenly)]
+        );
+
+        // place-* shorthands (1-value, 2-value, multi-word phrases, atomic rejection)
+        assert_eq!(
+            expand("place-items", "center"),
+            vec![
+                PropertyValue::AlignItems(AlignItems::Center),
+                PropertyValue::JustifyItems(JustifyItems::Center),
+            ]
+        );
+        assert_eq!(
+            expand("place-items", "first baseline safe end"),
+            vec![
+                PropertyValue::AlignItems(AlignItems::Baseline),
+                PropertyValue::JustifyItems(JustifyItems::FlexEnd),
+            ]
+        );
+        assert!(expand("place-items", "center bogus").is_empty());
+
+        assert_eq!(
+            expand("place-content", "space-between unsafe center"),
+            vec![
+                PropertyValue::AlignContent(AlignContent::SpaceBetween),
+                PropertyValue::JustifyContent(JustifyContent::Center),
+            ]
+        );
+        assert!(expand("place-content", "space-between bogus").is_empty());
+
+        assert_eq!(
+            expand("place-self", "center left"),
+            vec![
+                PropertyValue::AlignSelf(AlignSelf::Center),
+                PropertyValue::JustifySelf(AlignSelf::FlexStart),
+            ]
+        );
+        // `left` is invalid in align-self, so single-value `place-self: left` must reject atomically
+        assert!(expand("place-self", "left").is_empty());
+
+        // overflow-wrap / word-wrap / word-break / text-overflow
+        assert_eq!(
+            expand("word-wrap", "break-word"),
+            vec![PropertyValue::OverflowWrap(OverflowWrapSpec::Value(
+                OverflowWrap::BreakWord
+            ))]
+        );
+        assert_eq!(
+            expand("overflow-wrap", "anywhere"),
+            vec![PropertyValue::OverflowWrap(OverflowWrapSpec::Value(
+                OverflowWrap::Anywhere
+            ))]
+        );
+        assert_eq!(
+            expand("word-break", "break-all"),
+            vec![PropertyValue::WordBreak(WordBreakSpec::Value(
+                WordBreak::BreakAll
+            ))]
+        );
+        assert_eq!(
+            expand("text-overflow", "clip ellipsis"),
+            vec![PropertyValue::TextOverflow(TextOverflowSpec::Value(
+                TextOverflow::Ellipsis
+            ))]
+        );
+        assert_eq!(
+            expand("text-overflow", "inherit"),
+            vec![PropertyValue::TextOverflow(TextOverflowSpec::Inherit)]
+        );
+
+        // outline*
+        assert_eq!(
+            expand("outline", "2px dashed #ff0000"),
+            vec![
+                PropertyValue::OutlineWidth(LengthSpec::Px(2.0)),
+                PropertyValue::OutlineStyle(BorderStyle::Dashed),
+                PropertyValue::OutlineColor(ColorSpec::Color(Color::rgb(255, 0, 0))),
+            ]
+        );
+        assert_eq!(
+            expand("outline", "auto"),
+            vec![
+                PropertyValue::OutlineWidth(LengthSpec::Px(3.0)),
+                PropertyValue::OutlineStyle(BorderStyle::Solid),
+                PropertyValue::OutlineColor(ColorSpec::CurrentColor),
+            ]
+        );
+        assert_eq!(
+            expand("outline", "none"),
+            vec![
+                PropertyValue::OutlineWidth(LengthSpec::Px(0.0)),
+                PropertyValue::OutlineStyle(BorderStyle::None),
+                PropertyValue::OutlineColor(ColorSpec::CurrentColor),
+            ]
+        );
+        assert!(expand("outline-style", "hidden").is_empty());
+        assert!(expand("outline", "2px solid bogus").is_empty());
+        assert_eq!(
+            expand("outline-color", "-webkit-focus-ring-color"),
+            vec![PropertyValue::OutlineColor(ColorSpec::CurrentColor)]
+        );
+        assert_eq!(
+            expand("outline-color", "invert"),
+            vec![PropertyValue::OutlineColor(ColorSpec::CurrentColor)]
+        );
+        assert_eq!(
+            expand("outline-offset", "-4px"),
+            vec![PropertyValue::OutlineOffset(LengthSpec::Px(-4.0))]
+        );
+        assert!(expand("outline-offset", "10%").is_empty());
+
+        // cursor & color-scheme
+        assert_eq!(
+            expand("cursor", "url(hand.cur) 4 4, pointer"),
+            vec![PropertyValue::Cursor(CursorSpec::Value("pointer"))]
+        );
+        assert_eq!(
+            expand("cursor", "-webkit-grab"),
+            vec![PropertyValue::Cursor(CursorSpec::Value("grab"))]
+        );
+        assert!(expand("cursor", "bogus-cursor").is_empty());
+        assert_eq!(
+            expand("color-scheme", "light dark"),
+            vec![PropertyValue::ColorScheme(ColorSchemeSpec::Value(
+                "light dark"
+            ))]
+        );
+        assert_eq!(
+            expand("color-scheme", "only dark"),
+            vec![PropertyValue::ColorScheme(ColorSchemeSpec::Value(
+                "only dark"
+            ))]
+        );
+    }
+
+    #[test]
+    fn grid_nth_named_compact_brackets_and_unparsed_background() {
+        assert_eq!(
+            parse_grid_line("a 2"),
+            Some(GridLineSpec::NthNamed(2, Arc::from("a")))
+        );
+        assert_eq!(
+            parse_grid_line("-1 col"),
+            Some(GridLineSpec::NthNamed(-1, Arc::from("col")))
+        );
+        assert_eq!(parse_grid_line("a 0"), None);
+
+        let (tracks, names) =
+            parse_grid_template_tracks_with_names("[a]100px[b]100px[c]").unwrap();
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(
+            names.as_ref(),
+            &[
+                (Arc::from("a"), 1),
+                (Arc::from("b"), 2),
+                (Arc::from("c"), 3),
+            ]
+        );
+
+        assert!(
+            expand("background", "conic-gradient(red, blue)").is_empty(),
+            "unsupported background gradient must not emit transparent fallback"
+        );
     }
 }

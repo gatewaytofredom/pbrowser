@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; padding: 0; background-color: #ffffff; }
+  * { box-sizing: border-box; }
+  .article { position: relative; width: 600px; height: 116px; background-color: #f8fafc; }
+  .infobox {
+    position: absolute;
+    right: 0;
+    top: 0;
+    width: 220px;
+    height: 80px;
+    border-collapse: collapse;
+    background-color: #e2e8f0;
+  }
+  .infobox td { height: 40px; padding: 0; border: 0; }
+  .infobox tr.hdr td { background-color: #334155; }
+  .tok {
+    position: absolute;
+    width: 170px;
+    height: 16px;
+    background-color: #94a3b8;
+  }
+  .t1 { left: 0; top: 0; }
+  .t2 { left: 178px; top: 0; }
+  .t3 { left: 0; top: 20px; }
+  .t4 { left: 178px; top: 20px; }
+  .t5 { left: 0; top: 40px; }
+  .t6 { left: 178px; top: 40px; }
+  .footer {
+    position: absolute;
+    left: 0;
+    top: 92px;
+    width: 600px;
+    height: 24px;
+    background-color: #1e293b;
+  }
+</style>
+</head>
+<body>
+  <div class="article">
+    <table class="infobox">
+      <tr class="hdr"><td></td></tr>
+      <tr><td></td></tr>
+    </table>
+    <div class="tok t1"></div><div class="tok t2"></div>
+    <div class="tok t3"></div><div class="tok t4"></div>
+    <div class="tok t5"></div><div class="tok t6"></div>
+    <div class="footer"></div>
+  </div>
+</body>
+</html>

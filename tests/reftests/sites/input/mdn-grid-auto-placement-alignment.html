@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="match" href="../expected/mdn-grid-auto-placement-alignment-ref.html">
+<style>
+  html, body { margin: 0; padding: 0; background-color: #ffffff; font-family: sans-serif; font-size: 14px; line-height: 18px; }
+  * { box-sizing: border-box; }
+  .cards {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    width: 600px;
+    gap: 12px;
+    justify-items: stretch;
+    align-items: start;
+  }
+  .card {
+    background-color: #f1f5f9;
+    border: 1px solid #cbd5e1;
+    padding: 12px;
+  }
+  .card h3 { margin: 0 0 6px 0; font-size: 15px; color: #0f172a; }
+  .card p { margin: 0; color: #334155; }
+</style>
+</head>
+<body>
+  <div class="cards">
+    <div class="card"><h3>HTML Elements</h3><p>Semantic document structure blocks.</p></div>
+    <div class="card"><h3>CSS Grid</h3><p>Two-dimensional layout system.</p></div>
+    <div class="card"><h3>Web APIs</h3><p>Standard browser DOM interfaces.</p></div>
+    <div class="card"><h3>SVG Graphics</h3><p>Scalable vector icon paths.</p></div>
+  </div>
+</body>
+</html>

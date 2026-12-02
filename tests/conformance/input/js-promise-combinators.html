@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="match" href="../expected/pass-green-ref.html">
+<style>
+  html, body { margin: 0; padding: 0; background-color: #ffffff; }
+  #status { width: 100px; height: 100px; background-color: #cc0000; }
+</style>
+</head>
+<body>
+<div id="status"></div>
+<script>
+try {
+  var c1 = Promise.race([Promise.resolve("fast"), new Promise(function() {})]).then(
+    function(v) { return v === "fast"; },
+    function() { return false; }
+  );
+
+  var c2 = Promise.race([Promise.reject("boom"), Promise.resolve("slow")]).then(
+    function() { return false; },
+    function(e) { return e === "boom"; }
+  );
+
+  var c3 = Promise.allSettled([Promise.resolve(1), Promise.reject("err")]).then(
+    function(res) {
+      return Array.isArray(res) &&
+        res.length === 2 &&
+        res[0].status === "fulfilled" && res[0].value === 1 &&
+        res[1].status === "rejected" && res[1].reason === "err";
+    },
+    function() { return false; }
+  );
+
+  var c4 = Promise.any([Promise.reject("e1"), Promise.resolve("win")]).then(
+    function(v) { return v === "win"; },
+    function() { return false; }
+  );
+
+  var c5 = Promise.any([Promise.reject("e1"), Promise.reject("e2")]).then(
+    function() { return false; },
+    function() { return true; }
+  );
+
+  var wr1 = Promise.withResolvers();
+  wr1.resolve(42);
+  var c6 = wr1.promise.then(
+    function(v) { return v === 42; },
+    function() { return false; }
+  );
+
+  var wr2 = Promise.withResolvers();
+  wr2.reject("nope");
+  var c7 = wr2.promise.then(
+    function() { return false; },
+    function(e) { return e === "nope"; }
+  );
+
+  Promise.all([c1, c2, c3, c4, c5, c6, c7]).then(function(results) {
+    if (!Array.isArray(results) || results.length !== 7) return;
+    for (var i = 0; i < results.length; i++) {
+      if (results[i] !== true) return;
+    }
+    document.getElementById("status").style.backgroundColor = "#008000";
+  });
+} catch (e) {}
+</script>
+</body>
+</html>

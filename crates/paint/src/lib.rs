@@ -12,7 +12,11 @@ pub mod text;
 pub use background::{paint_background_image, rasterize_linear_gradient, rasterize_radial_gradient};
 pub use framebuffer::{ClipRect, Framebuffer, StrokeStyle, blend_over, pack_rgb};
 pub use png_export::save_png;
-pub use rasterizer::{ImageMap, PaintImage, PaintOptions, paint_display_list};
+pub use rasterizer::{
+    CmdStats, ImageMap, PaintImage, PaintOptions, PaintProfile, ScaledImageCache, SlowCmdSample,
+    fixed_layer_bounds, fixed_repaint_regions, paint_display_list, set_chunk_skipping, paint_display_list_cached,
+    paint_display_list_profiled,
+};
 pub use svg::rasterize_svg;
 pub use text::GlyphCache;
 
@@ -97,7 +101,7 @@ mod tests {
         layout.display_list.push(DrawCmd::FillRect {
             rect: [10.0, 30.0, 30.0, 20.0],
             color: red,
-            border_radius: 0,
+            border_radius: [0; 4],
         });
         layout.display_list.push(DrawCmd::DrawText {
             x: 50.0,
@@ -107,6 +111,8 @@ mod tests {
             font_id: FontId::SansRegular,
             font_size: 16.0,
             color: black,
+            width: f32::INFINITY,
+            letter_spacing: 0.0,
         });
         layout.display_list.push(DrawCmd::PopClip);
 
@@ -151,14 +157,14 @@ mod tests {
         layout.display_list.push(DrawCmd::FillRect {
             rect: [4.0, 4.0, 32.0, 32.0],
             color: css::Color::rgb(20, 120, 220),
-            border_radius: 10,
+            border_radius: [10; 4],
         });
         layout.display_list.push(DrawCmd::BorderRect {
             rect: [4.0, 4.0, 32.0, 32.0],
             widths: [2.0, 2.0, 2.0, 2.0],
             styles: [css::BorderStyle::Solid; 4],
             color: css::Color::rgb(0, 0, 0),
-            border_radius: 10,
+            border_radius: [10; 4],
         });
 
         let mut fb = Framebuffer::new(40, 40, [255, 255, 255, 255]);
@@ -190,5 +196,68 @@ mod tests {
         assert_eq!(fb.pixels[4 * 40 + 20], border, "top edge should have border");
         // Straight bottom border midpoint is solid border color.
         assert_eq!(fb.pixels[35 * 40 + 20], border, "bottom edge should have border");
+    }
+
+    #[test]
+    fn scroll_vertical_shifts_up_and_down() {
+        let mut fb = Framebuffer::new(8, 8, [0, 0, 0, 255]);
+        let full = fb.full_clip();
+        for y in 0..8 {
+            fb.fill_rect(0.0, y as f32, 8.0, 1.0, [y as u8 * 20, 0, 0, 255], full);
+        }
+        fb.scroll_vertical(full, 2);
+        assert_eq!(fb.pixels[0], pack_rgb(40, 0, 0));
+        assert_eq!(fb.pixels[5 * 8], pack_rgb(140, 0, 0));
+
+        fb.scroll_vertical(full, -2);
+        assert_eq!(fb.pixels[2 * 8], pack_rgb(40, 0, 0));
+    }
+
+    #[test]
+    fn scaled_image_cache_renders_consistently_across_scrolls() {
+        let mut layout = LayoutArena::new(4, 100.0, 200.0);
+        layout.display_list.push(DrawCmd::DrawImage {
+            rect: [10.0, 20.0, 20.0, 20.0],
+            src: "img".to_string(),
+            alt: String::new(),
+            node_id: Default::default(),
+        });
+        let mut images = ImageMap::new();
+        let mut rgba = vec![0u8; 40 * 40 * 4];
+        for px in rgba.chunks_exact_mut(4) {
+            px[0] = 10;
+            px[1] = 120;
+            px[2] = 220;
+            px[3] = 255;
+        }
+        images.insert(
+            "img".to_string(),
+            PaintImage {
+                width: 40,
+                height: 40,
+                rgba,
+                svg_source: None,
+            },
+        );
+
+        let mut fb_cached = Framebuffer::new(100, 100, [255, 255, 255, 255]);
+        let mut glyph_cache = GlyphCache::new();
+        let mut scaled_cache = ScaledImageCache::new();
+        let fonts = FontSet::global();
+
+        paint_display_list_cached(
+            &mut fb_cached,
+            &layout,
+            fonts,
+            &images,
+            &mut glyph_cache,
+            &mut scaled_cache,
+            PaintOptions {
+                scroll_y: 5.37,
+                ..Default::default()
+            },
+        );
+        assert_eq!(fb_cached.pixels[20 * 100 + 20], pack_rgb(10, 120, 220));
+        assert_eq!(fb_cached.pixels[5 * 100 + 5], pack_rgb(255, 255, 255));
     }
 }

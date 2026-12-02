@@ -605,6 +605,91 @@ impl DomArena {
         }
     }
 
+    /// Batched [`DomArena::import_children_from_remap`]: clones every child subtree of
+    /// `src_parent` into one contiguous detached block, then splices the whole block before
+    /// `ref_child` (or at the end of `dst_parent`) with a **single** SoA rotation, i.e. one
+    /// O(N) pass per call instead of one per top-level child. `on_move` receives one batch of
+    /// moves. Returns the half-open index range `[start, end)` the imported nodes now occupy
+    /// (pre-order, so callers can scan just the new nodes).
+    pub fn import_children_batch_remap(
+        &mut self,
+        src: &DomArena,
+        src_parent: NodeId,
+        dst_parent: NodeId,
+        ref_child: Option<NodeId>,
+        on_move: &mut impl FnMut(&[(u32, u32, u32)]),
+    ) -> std::ops::Range<u32> {
+        let roots: Vec<NodeId> = src.children(src_parent).collect();
+        self.import_subtrees_batch_remap(src, &roots, dst_parent, ref_child, on_move)
+    }
+
+    /// Like [`DomArena::import_children_batch_remap`] for an explicit, document-ordered list of
+    /// `src` subtree roots (e.g. a contiguous subset of a fragment's top-level nodes).
+    pub fn import_subtrees_batch_remap(
+        &mut self,
+        src: &DomArena,
+        src_roots: &[NodeId],
+        dst_parent: NodeId,
+        ref_child: Option<NodeId>,
+        on_move: &mut impl FnMut(&[(u32, u32, u32)]),
+    ) -> std::ops::Range<u32> {
+        let ref_child = ref_child.filter(|r| self.parent[r.index()] == dst_parent.0);
+        let insert_pos = ref_child.map_or(self.subtree_end[dst_parent.index()], |r| r.0);
+        let block_start = self.kind.len() as u32;
+        for &sc in src_roots {
+            self.clone_subtree_detached(src, sc);
+        }
+        let block_end = self.kind.len() as u32;
+        let len = block_end - block_start;
+        if len == 0 {
+            return insert_pos..insert_pos;
+        }
+
+        // Grow `subtree_end` on the destination parent and all its ancestors.
+        let mut cur = Some(dst_parent);
+        while let Some(anc) = cur {
+            self.subtree_end[anc.index()] += len;
+            cur = self.parent(anc);
+        }
+
+        if insert_pos == block_start {
+            // Appending at the very end of the arena: no rotation needed.
+            for idx in block_start..block_end {
+                if self.parent[idx as usize] == NodeId::NONE.0 {
+                    self.parent[idx as usize] = dst_parent.0;
+                }
+            }
+            return block_start..block_end;
+        }
+        debug_assert!(insert_pos < block_start);
+
+        // Move `[block_start..block_end)` left to `insert_pos` in one rotation.
+        self.rotate_soa_right(insert_pos as usize, block_end as usize, len as usize);
+        let shift_left = block_start - insert_pos;
+        for idx in insert_pos..(insert_pos + len) {
+            let i = idx as usize;
+            self.subtree_end[i] -= shift_left;
+            self.parent[i] = if self.parent[i] == NodeId::NONE.0 {
+                dst_parent.0
+            } else {
+                self.parent[i] - shift_left
+            };
+        }
+        for idx in (insert_pos + len)..block_end {
+            let i = idx as usize;
+            self.subtree_end[i] += len;
+            let p = self.parent[i];
+            if p != NodeId::NONE.0 && p >= insert_pos {
+                self.parent[i] = p + len;
+            }
+        }
+        on_move(&[
+            (block_start, len, insert_pos),
+            (insert_pos, shift_left, insert_pos + len),
+        ]);
+        insert_pos..insert_pos + len
+    }
+
     fn clone_subtree_detached(&mut self, src: &DomArena, src_root: NodeId) -> NodeId {
         let base = self.kind.len() as u32;
         let src_start = src_root.0;
@@ -1026,6 +1111,13 @@ impl DomArena {
     pub fn attr(&self, id: NodeId, name: &str) -> Option<&str> {
         let atom = self.atoms.lookup_ascii_lowercase(name)?;
         self.attr_by_atom(id, atom)
+    }
+
+    /// Returns the `(name, value)` pair for the `index`-th attribute on `id`, if present.
+    #[inline]
+    pub fn attr_at(&self, id: NodeId, index: usize) -> Option<(&str, &str)> {
+        let attr = self.attrs(id).get(index)?;
+        Some((self.atoms.resolve(attr.name), self.text_slice(attr.value)))
     }
 
     /// Returns `true` if `id` has an attribute with the given `AtomId` (even if empty).
@@ -1597,5 +1689,83 @@ mod tests {
         dst.validate_invariants().expect("after import_children_from");
         assert_eq!(dst.children(container).count(), 2);
         assert_eq!(dst.tag_name(tracked_after), "p");
+    }
+
+    #[test]
+    fn attr_at_returns_indexed_pair() {
+        let mut dom = DomArena::new();
+        let doc = dom.push_document();
+        let div = dom.push_element(doc, "div", &[("id", "main"), ("data-x", "1")]);
+        dom.finalize_tree();
+
+        assert_eq!(dom.attr_at(div, 0), Some(("id", "main")));
+        assert_eq!(dom.attr_at(div, 1), Some(("data-x", "1")));
+        assert_eq!(dom.attr_at(div, 2), None);
+        assert_eq!(dom.attr_at(doc, 0), None);
+    }
+
+    #[test]
+    fn import_children_batch_matches_per_child_import() {
+        fn build_dst() -> (DomArena, NodeId, NodeId, NodeId) {
+            let mut dst = DomArena::new();
+            let doc = dst.push_document();
+            let body = dst.push_element(doc, "body", &[]);
+            let p = dst.push_element(body, "p", &[]);
+            let script = dst.push_element(p, "script", &[]);
+            dst.push_text(p, " | tail");
+            let after = dst.push_element(body, "div", &[("id", "after")]);
+            dst.push_text(after, "x");
+            dst.finalize_tree();
+            (dst, p, script, after)
+        }
+        let mut src = DomArena::new();
+        let sdoc = src.push_document();
+        let a = src.push_element(sdoc, "a", &[("href", "mailto:x@y")]);
+        src.push_text(a, "x@y");
+        src.push_text(sdoc, " and ");
+        let b = src.push_element(sdoc, "b", &[]);
+        let i = src.push_element(b, "i", &[]);
+        src.push_text(i, "deep");
+        src.finalize_tree();
+
+        // Reference: existing per-child import (one rotation per top-level node).
+        let (mut ref_dom, p, script, _) = build_dst();
+        let next = ref_dom.children(p).find(|&c| c.0 > script.0);
+        ref_dom.import_children_from_remap(&src, sdoc, p, next, &mut |_| {});
+
+        // Batched import with the same insertion point (after the script).
+        let (mut dst, p2, script2, after2) = build_dst();
+        let mut tracked_after = after2;
+        let mut move_batches = 0;
+        let next2 = dst.children(p2).find(|&c| c.0 > script2.0);
+        let range = dst.import_children_batch_remap(&src, sdoc, p2, next2, &mut |m| {
+            move_batches += 1;
+            apply_moves_to_id(&mut tracked_after, m);
+        });
+        dst.validate_invariants().expect("after batch import");
+        assert_eq!(move_batches, 1, "whole fragment spliced with a single rotation");
+        assert_eq!(range.end - range.start, 6);
+        assert_eq!(dst.tag_name(NodeId(range.start)), "a");
+        assert_eq!(dst.tag_name(tracked_after), "div");
+        assert_eq!(dst.len(), ref_dom.len());
+        for idx in 0..dst.len() as u32 {
+            let (n1, n2) = (NodeId(idx), NodeId(idx));
+            assert_eq!(dst.kind(n1), ref_dom.kind(n2), "kind @{idx}");
+            assert_eq!(dst.parent(n1), ref_dom.parent(n2), "parent @{idx}");
+            if dst.kind(n1) == NodeKind::Element {
+                assert_eq!(dst.tag_name(n1), ref_dom.tag_name(n2), "tag @{idx}");
+            } else {
+                assert_eq!(dst.text(n1), ref_dom.text(n2), "text @{idx}");
+            }
+        }
+
+        // Appending at the very end of the arena takes the no-rotation path.
+        let (mut tail, _, _, after3) = build_dst();
+        let r = tail.import_children_batch_remap(&src, sdoc, after3, None, &mut |_| {
+            panic!("no move expected when appending at the arena end")
+        });
+        tail.validate_invariants().expect("after tail append");
+        assert_eq!(tail.children(after3).count(), 4);
+        assert_eq!(r.end as usize, tail.len());
     }
 }

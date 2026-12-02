@@ -72,6 +72,7 @@ impl GlyphCache {
     /// Rasterize `text` onto `fb` starting at `(x, baseline_y)` clipped to `clip`.
     /// Returns the total horizontal advance width.
     #[allow(clippy::too_many_arguments)]
+    #[inline]
     pub fn draw_text(
         &mut self,
         fb: &mut Framebuffer,
@@ -83,6 +84,24 @@ impl GlyphCache {
         size: f32,
         rgba: [u8; 4],
         clip: ClipRect,
+    ) -> f32 {
+        self.draw_text_spaced(fb, font, font_id, text, x, baseline_y, size, rgba, clip, 0.0)
+    }
+
+    /// `draw_text` with CSS `letter-spacing` added after every glyph advance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_spaced(
+        &mut self,
+        fb: &mut Framebuffer,
+        font: &fontdue::Font,
+        font_id: u8,
+        text: &str,
+        x: f32,
+        baseline_y: f32,
+        size: f32,
+        rgba: [u8; 4],
+        clip: ClipRect,
+        letter_spacing: f32,
     ) -> f32 {
         if rgba[3] == 0 || text.is_empty() || clip.is_empty() || size <= 0.0 {
             return 0.0;
@@ -105,7 +124,9 @@ impl GlyphCache {
             let glyph = self.get_or_rasterize(font, font_id, ch, size);
             let m = &glyph.metrics;
 
-            if m.width > 0 && m.height > 0 {
+            // Default-ignorable code points (CGJ, ZWJ/ZWNJ, variation selectors, ...) advance by
+            // zero and paint nothing; fonts such as Liberation draw visible ink for some of them.
+            if m.width > 0 && m.height > 0 && !is_default_ignorable(ch) {
                 let gx0 = (cursor_x.round() as i32) + m.xmin;
                 let gy0 = (baseline_y.round() as i32) - (m.height as i32) - m.ymin;
                 let gx1 = gx0 + m.width as i32;
@@ -144,12 +165,33 @@ impl GlyphCache {
                 }
             }
 
-            cursor_x += m.advance_width;
-            if cursor_x > clip.x1 as f32 + size {
+            cursor_x += m.advance_width + letter_spacing;
+            // Right-edge early exit is only sound while the pen moves monotonically rightwards.
+            if letter_spacing >= 0.0 && cursor_x > clip.x1 as f32 + size {
                 break;
             }
         }
 
         cursor_x - x
     }
+}
+
+/// Unicode `Default_Ignorable_Code_Point` characters that browsers render as nothing (soft
+/// hyphen is excluded: it is visible when a line breaks there).
+pub fn is_default_ignorable(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x034F
+            | 0x061C
+            | 0x115F..=0x1160
+            | 0x17B4..=0x17B5
+            | 0x180B..=0x180F
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x206F
+            | 0xFE00..=0xFE0F
+            | 0xFEFF
+            | 0xFFF0..=0xFFF8
+            | 0xE0000..=0xE0FFF
+    )
 }

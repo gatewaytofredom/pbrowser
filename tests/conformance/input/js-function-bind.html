@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="match" href="../expected/pass-green-ref.html">
+<style>
+  html, body { margin: 0; padding: 0; background-color: #ffffff; }
+  #status { width: 100px; height: 100px; background-color: #cc0000; }
+</style>
+</head>
+<body>
+<div id="status"></div>
+<script>
+try {
+  var ok = true;
+  function sumWithBase(a, b) {
+    return this.base + a + b;
+  }
+  var objA = { base: 10 };
+  var objB = { base: 999 };
+
+  var bound1 = sumWithBase.bind(objA, 1);
+  if (bound1(2) !== 13) ok = false;
+
+  // Chained bind preserves original this and prepends bound args
+  var bound2 = sumWithBase.bind(objA, 1).bind(objB, 2);
+  if (bound2() !== 13) ok = false;
+
+  var bound3 = Function.prototype.bind.call(sumWithBase, objA, 5);
+  if (bound3(4) !== 19) ok = false;
+
+  // console.log.bind(console) must exist and be callable
+  if (typeof console.log !== "function") ok = false;
+  var boundLog = console.log.bind(console);
+  if (typeof boundLog !== "function") ok = false;
+  boundLog("bind-check");
+
+  if (ok) {
+    document.getElementById("status").style.backgroundColor = "#008000";
+  }
+} catch (e) {}
+</script>
+</body>
+</html>

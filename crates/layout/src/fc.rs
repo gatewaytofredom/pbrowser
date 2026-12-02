@@ -6,11 +6,15 @@
 //! added as new modules and plugged into `dispatch_layout` without refactoring existing ones.
 
 use core_arena::{DomArena, NodeId, NodeKind, TagId};
-use css::{BoxSizing, BoxStyle, Color, Display, Float, Overflow, StyleTable, Visibility, WhiteSpace};
+use css::{
+    BoxSizing, BoxStyle, Color, Display, Float, Overflow, Position, StyleTable, Visibility,
+    WhiteSpace,
+};
 
 use crate::block::BlockFC;
 use crate::controls::{
-    measure_form_control, measure_image, measure_svg, paint_form_control, paint_image, paint_svg,
+    measure_form_control, measure_form_control_with_height, measure_image, measure_svg,
+    paint_form_control, paint_image, paint_svg,
 };
 use crate::display_list::{DrawCmd, FormValues, ImageSizes, LayoutArena};
 use crate::flex::FlexFC;
@@ -149,6 +153,23 @@ pub struct ActiveFloat {
     pub bottom: f32,
 }
 
+/// Target of a deferred `position: fixed` (`fixed_cb.is_none()`) element bubbling up
+/// to its nearest CSS stacking context root.
+#[derive(Clone, Debug)]
+pub(crate) enum DeferredFixedTarget {
+    Node(NodeId),
+    Pseudo(Box<css::PseudoElementStyle>),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DeferredFixedEntry {
+    pub(crate) target: DeferredFixedTarget,
+    pub(crate) static_pos: (f32, f32),
+    pub(crate) layer: i8,
+    pub(crate) z_index: i32,
+    pub(crate) order: usize,
+}
+
 /// Shared immutable inputs and mutable output arena threaded through formatting contexts.
 pub struct LayoutContext<'a> {
     pub dom: &'a DomArena,
@@ -170,6 +191,33 @@ pub struct LayoutContext<'a> {
     pub active_floats: Vec<ActiveFloat>,
     /// Nearest ancestor scrollport `[x, y, w, h]` for `position: sticky` percentage insets.
     pub scrollport: Option<[f32; 4]>,
+    /// Active intersected padding-box clip rect `[x, y, w, h]` from enclosing `should_clip` ancestors.
+    pub active_clip: Option<[f32; 4]>,
+    /// Containing block established by an ancestor `transform` for `position: fixed` descendants.
+    pub(crate) fixed_cb: Option<[f32; 4]>,
+    /// Active stacking-context frames collecting `position: fixed` (`fixed_cb.is_none()`)
+    /// entries that bubble up from non-stacking-context descendants.
+    pub(crate) stacking_frames: Vec<Vec<DeferredFixedEntry>>,
+    /// Consumed by the next child FC when a flex/grid item has an explicit `z-index`.
+    pub(crate) force_stacking_context: bool,
+    /// Set by a block parent right before laying out a block-level child so that the child
+    /// may report its non-`(0,0)` paint slices upward (via `hoisted`) instead of sorting them
+    /// locally. Consumed by `dispatch_layout` / the child's block layout.
+    pub(crate) hoist_enabled: bool,
+    /// Set by a block right before laying out its children: the first in-flow child whose top
+    /// margin collapses into the parent's (CSS 2.1 §8.3.1) and is therefore applied by the parent.
+    pub(crate) collapsed_top_child: Option<NodeId>,
+    /// Paint slices of positioned / z-indexed descendants that must be ordered by the nearest
+    /// enclosing stacking context rather than by the non-stacking-context block that laid them out.
+    pub(crate) hoisted: Vec<(usize, usize, i8, i32, usize)>,
+    /// When set to a node being probed for `min-height: auto` content size, ignore its
+    /// specified `height`/`min-height`/`max-height` so its intrinsic content height is returned.
+    pub(crate) measure_auto_height_node: Option<NodeId>,
+    /// Monotonic DOM-order counter for stacking-context paint slices.
+    pub(crate) next_stack_order: usize,
+    /// Resolved CSS `text-indent` for the first formatted line, set by a block container right
+    /// before laying out its first inline run and consumed (reset to `0.0`) by that run.
+    pub(crate) first_line_indent: f32,
 }
 
 pub const MAX_LAYOUT_DEPTH: u32 = 128;
@@ -197,7 +245,106 @@ impl<'a> LayoutContext<'a> {
             forced_border_height: None,
             active_floats: Vec::new(),
             scrollport: None,
+            active_clip: None,
+            fixed_cb: None,
+            stacking_frames: Vec::new(),
+            force_stacking_context: false,
+            hoist_enabled: false,
+            collapsed_top_child: None,
+            hoisted: Vec::new(),
+            measure_auto_height_node: None,
+            next_stack_order: 0,
+            first_line_indent: 0.0,
         }
+    }
+
+    pub fn new_scratch(&self) -> Self {
+        Self {
+            dom: self.dom,
+            styles: self.styles,
+            fonts: self.fonts,
+            images: self.images,
+            form_values: self.form_values,
+            arena: LayoutArena::new(0, self.arena.viewport_width, self.arena.viewport_height),
+            depth: self.depth + 1,
+            containing_block: self.containing_block,
+            forced_border_width: None,
+            forced_border_height: None,
+            active_floats: Vec::new(),
+            scrollport: self.scrollport,
+            active_clip: None,
+            fixed_cb: self.fixed_cb,
+            stacking_frames: Vec::new(),
+            force_stacking_context: false,
+            hoist_enabled: false,
+            collapsed_top_child: None,
+            hoisted: Vec::new(),
+            measure_auto_height_node: None,
+            next_stack_order: 0,
+            first_line_indent: 0.0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn effective_box_style(&mut self, node: NodeId) -> BoxStyle {
+        let mut s = *self.styles.box_style(node);
+        if self.measure_auto_height_node == Some(node) {
+            self.measure_auto_height_node = None;
+            s.height = css::CompactLength::AUTO;
+            s.min_height = css::CompactLength::AUTO;
+            s.max_height = css::CompactLength::AUTO;
+        }
+        s
+    }
+
+    #[inline]
+    pub(crate) fn alloc_stack_order(&mut self) -> usize {
+        let o = self.next_stack_order;
+        self.next_stack_order += 1;
+        o
+    }
+
+    pub(crate) fn enter_stacking_scope(&mut self, node: NodeId, style: &BoxStyle) -> bool {
+        let forced = std::mem::take(&mut self.force_stacking_context);
+        let creates_sc = self.stacking_frames.is_empty()
+            || forced
+            || style.has_transform()
+            || style.has_extra_stacking_trigger()
+            || style.opacity < 255
+            || (style.position != Position::Static && self.styles.z_index(node).is_some())
+            || matches!(style.position, Position::Fixed | Position::Sticky);
+        if creates_sc {
+            self.stacking_frames.push(Vec::new());
+        }
+        creates_sc
+    }
+
+    #[inline]
+    pub(crate) fn deferred_fixed_len(&self) -> usize {
+        self.stacking_frames.last().map_or(0, |f| f.len())
+    }
+
+    #[inline]
+    pub(crate) fn push_deferred_fixed(&mut self, entry: DeferredFixedEntry) {
+        if let Some(frame) = self.stacking_frames.last_mut() {
+            frame.push(entry);
+        }
+    }
+
+    pub(crate) fn shift_deferred_fixed_static_pos(&mut self, from_idx: usize, dx: f32, dy: f32) {
+        if (dx != 0.0 || dy != 0.0)
+            && let Some(frame) = self.stacking_frames.last_mut()
+        {
+            for entry in frame.iter_mut().skip(from_idx) {
+                entry.static_pos.0 += dx;
+                entry.static_pos.1 += dy;
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pop_stacking_scope(&mut self) -> Vec<DeferredFixedEntry> {
+        self.stacking_frames.pop().unwrap_or_default()
     }
 
     /// Returns `true` if `node` establishes an independent Block Formatting Context (CSS 2.1 §9.4.1).
@@ -206,7 +353,9 @@ impl<'a> LayoutContext<'a> {
         if self.dom.kind(node) != NodeKind::Element {
             return true;
         }
-        if matches!(self.dom.tag(node), TagId::Html | TagId::Body) {
+        // CSS 2.1 §9.4.1: Only the root element (`<html>`) establishes a BFC automatically;
+        // `<body>` is a normal block box unless one of its CSS properties creates a BFC.
+        if self.dom.tag(node) == TagId::Html {
             return true;
         }
         if let Some(style_attr) = self.dom.attr(node, "style")
@@ -216,16 +365,26 @@ impl<'a> LayoutContext<'a> {
         }
         let style = self.styles.box_style(node);
         style.overflow != Overflow::Visible
+            || style.overflow_x() != Overflow::Visible
+            || style.overflow_y() != Overflow::Visible
             || style.float != Float::None
+            || style.is_flow_root()
             || style.is_out_of_flow_positioned()
             || matches!(
                 style.display,
                 Display::InlineBlock
                     | Display::Flex
                     | Display::InlineFlex
+                    | Display::Grid
+                    | Display::InlineGrid
                     | Display::Table
                     | Display::TableCell
             )
+            // A stray row group is wrapped in an anonymous table, which is a BFC root.
+            || (matches!(
+                style.display,
+                Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup
+            ) && self.has_table_row_child(node))
     }
 
     /// Returns `true` if `node` should be completely omitted from layout (`display: none` or
@@ -286,6 +445,15 @@ impl<'a> LayoutContext<'a> {
         false
     }
 
+    /// Returns `true` if `node` has a rendered `display: table-row` child.
+    pub(crate) fn has_table_row_child(&self, node: NodeId) -> bool {
+        self.dom.children(node).any(|c| {
+            self.dom.kind(c) == NodeKind::Element
+                && !self.is_not_rendered(c)
+                && self.styles.box_style(c).display == Display::TableRow
+        })
+    }
+
     /// Returns `true` if a `display: inline` element contains any rendered block-level descendant.
     fn inline_contains_block(&self, node: NodeId) -> bool {
         for child in self.dom.children(node) {
@@ -297,6 +465,7 @@ impl<'a> LayoutContext<'a> {
                 cd,
                 Display::Block
                     | Display::Flex
+                    | Display::Grid
                     | Display::ListItem
                     | Display::Table
                     | Display::TableRow
@@ -306,7 +475,8 @@ impl<'a> LayoutContext<'a> {
             ) {
                 return true;
             }
-            if cd == Display::Inline && self.inline_contains_block(child) {
+            if matches!(cd, Display::Inline | Display::Contents) && self.inline_contains_block(child)
+            {
                 return true;
             }
         }
@@ -354,6 +524,7 @@ impl<'a> LayoutContext<'a> {
             self.arena.display_list.push(DrawCmd::BackgroundImage {
                 rect: border_box,
                 bg: Box::new(bg.clone()),
+                border_radius: style.border_radius,
             });
         }
         if style.has_visible_border() && !style.border_color.is_transparent() {
@@ -371,6 +542,44 @@ impl<'a> LayoutContext<'a> {
                 border_radius: style.border_radius,
             });
         }
+    }
+
+    /// Emits `DrawCmd::OutlineRect` outside the box's clip/border without affecting geometry.
+    pub fn emit_outline(&mut self, node: NodeId, border_box: [f32; 4]) {
+        let style = self.styles.box_style(node);
+        if self.styles.inherited(node).visibility == Visibility::Hidden || style.opacity == 0 {
+            return;
+        }
+        if border_box[2] <= 0.0 || border_box[3] <= 0.0 {
+            return;
+        }
+        let outline = self.styles.outline(node);
+        if !outline.is_visible() || outline.color.is_transparent() {
+            return;
+        }
+        let color = apply_opacity(outline.color, style.opacity);
+        if color.a == 0 {
+            return;
+        }
+        self.arena.display_list.push(DrawCmd::OutlineRect {
+            rect: border_box,
+            width: outline.width,
+            style: outline.style,
+            color,
+            offset: outline.offset,
+            border_radius: style.border_radius,
+        });
+    }
+
+    /// Updates `arena.content_width`, clamping to `active_clip` when inside an overflow clip.
+    #[inline]
+    pub(crate) fn update_content_width(&mut self, right_x: f32) {
+        let clamped = if let Some(ac) = self.active_clip {
+            right_x.min(ac[0] + ac[2])
+        } else {
+            right_x
+        };
+        self.arena.content_width = self.arena.content_width.max(clamped);
     }
 
     /// Returns `true` if `node` should clip its descendants (`overflow: hidden|scroll|auto`
@@ -463,6 +672,7 @@ pub(crate) fn apply_subtree_opacity(cmds: &mut [DrawCmd], opacity: u8) {
         match cmd {
             DrawCmd::FillRect { color, .. }
             | DrawCmd::BorderRect { color, .. }
+            | DrawCmd::OutlineRect { color, .. }
             | DrawCmd::DrawText { color, .. }
             | DrawCmd::DrawLine { color, .. } => {
                 *color = apply_opacity(*color, opacity);
@@ -473,9 +683,332 @@ pub(crate) fn apply_subtree_opacity(cmds: &mut [DrawCmd], opacity: u8) {
             | DrawCmd::PushClip { .. }
             | DrawCmd::PushRoundedClip { .. }
             | DrawCmd::PopClip
-            | DrawCmd::PopRoundedClip => {}
+            | DrawCmd::PopRoundedClip
+            | DrawCmd::PushFixedLayer
+            | DrawCmd::PopFixedLayer => {}
         }
     }
+}
+
+/// Flattened child entry produced by `display: contents` flattening.
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum FlattenedItem {
+    Node(NodeId),
+    PseudoBefore(NodeId),
+    PseudoAfter(NodeId),
+}
+
+/// Flattens `Display::Contents` children of `parent` while preserving `::before`/`::after`
+/// pseudo-elements on `display: contents` elements.
+pub(crate) fn collect_flattened_items(
+    ctx: &LayoutContext<'_>,
+    parent: NodeId,
+    out: &mut Vec<FlattenedItem>,
+    depth: u32,
+) {
+    if depth >= MAX_LAYOUT_DEPTH {
+        return;
+    }
+    for child in ctx.dom.children(parent) {
+        if ctx.is_not_rendered(child) {
+            continue;
+        }
+        if ctx.dom.kind(child) == NodeKind::Element && ctx.styles.box_style(child).is_contents() {
+            if let Some(before) = ctx.styles.before(child)
+                && crate::pseudo::is_pseudo_rendered(before)
+            {
+                out.push(FlattenedItem::PseudoBefore(child));
+            }
+            collect_flattened_items(ctx, child, out, depth + 1);
+            if let Some(after) = ctx.styles.after(child)
+                && crate::pseudo::is_pseudo_rendered(after)
+            {
+                out.push(FlattenedItem::PseudoAfter(child));
+            }
+        } else {
+            out.push(FlattenedItem::Node(child));
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn intersect_clip_rect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let x0 = a[0].max(b[0]);
+    let y0 = a[1].max(b[1]);
+    let x1 = (a[0] + a[2]).min(b[0] + b[2]);
+    let y1 = (a[1] + a[3]).min(b[1] + b[3]);
+    [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)]
+}
+
+pub(crate) struct ActiveClipState {
+    cmd_idx: usize,
+    is_rounded: bool,
+    pad_x: f32,
+    pad_y: f32,
+    pad_w: f32,
+    prev_clip: Option<[f32; 4]>,
+    prev_content_w: f32,
+    child_rect_start: usize,
+}
+
+pub(crate) fn begin_container_clip(
+    ctx: &mut LayoutContext<'_>,
+    node: NodeId,
+    style: &BoxStyle,
+    edges: &BoxEdges,
+    border_box: [f32; 4],
+    definite_content_h: Option<f32>,
+    child_rect_start: usize,
+) -> Option<ActiveClipState> {
+    if !ctx.should_clip(node) {
+        return None;
+    }
+    let pad_x = border_box[0] + edges.border[BoxStyle::LEFT];
+    let pad_y = border_box[1] + edges.border[BoxStyle::TOP];
+    let pad_w =
+        (border_box[2] - edges.border[BoxStyle::LEFT] - edges.border[BoxStyle::RIGHT]).max(0.0);
+    let avg_border =
+        (edges.border[0] + edges.border[1] + edges.border[2] + edges.border[3]) * 0.25;
+    let inner_r = style.border_radius.map(|r| (r as f32 - avg_border).max(0.0));
+    let is_rounded = style.border_radius.iter().any(|&r| r > 0) && inner_r.iter().any(|&r| r > 0.0);
+    let cmd_idx = ctx.arena.display_list.len();
+    if is_rounded {
+        ctx.arena.display_list.push(DrawCmd::PushRoundedClip {
+            rect: [pad_x, pad_y, pad_w, 0.0],
+            radii: inner_r,
+        });
+    } else {
+        ctx.arena.display_list.push(DrawCmd::PushClip {
+            rect: [pad_x, pad_y, pad_w, 0.0],
+        });
+    }
+
+    let prev_clip = ctx.active_clip;
+    let prev_content_w = ctx.arena.content_width;
+    let layout_clip_h = definite_content_h
+        .map(|ch| ch + edges.padding[BoxStyle::TOP] + edges.padding[BoxStyle::BOTTOM])
+        .unwrap_or(1.0e9);
+    let new_clip = [pad_x, pad_y, pad_w, layout_clip_h];
+    ctx.active_clip = Some(match prev_clip {
+        Some(pc) => intersect_clip_rect(pc, new_clip),
+        None => new_clip,
+    });
+
+    Some(ActiveClipState {
+        cmd_idx,
+        is_rounded,
+        pad_x,
+        pad_y,
+        pad_w,
+        prev_clip,
+        prev_content_w,
+        child_rect_start,
+    })
+}
+
+pub(crate) fn end_container_clip(
+    ctx: &mut LayoutContext<'_>,
+    state: ActiveClipState,
+    edges: &BoxEdges,
+    border_box: [f32; 4],
+) -> (usize, usize) {
+    let pad_h =
+        (border_box[3] - edges.border[BoxStyle::TOP] - edges.border[BoxStyle::BOTTOM]).max(0.0);
+    let final_pad_clip = [state.pad_x, state.pad_y, state.pad_w, pad_h];
+    let pop_cmd_idx = ctx.arena.display_list.len();
+    if state.is_rounded {
+        if let DrawCmd::PushRoundedClip { rect, .. } = &mut ctx.arena.display_list[state.cmd_idx] {
+            rect[3] = pad_h;
+        }
+        ctx.arena.display_list.push(DrawCmd::PopRoundedClip);
+    } else {
+        if let DrawCmd::PushClip { rect } = &mut ctx.arena.display_list[state.cmd_idx] {
+            rect[3] = pad_h;
+        }
+        ctx.arena.display_list.push(DrawCmd::PopClip);
+    }
+    let eff_clip = match state.prev_clip {
+        Some(pc) => intersect_clip_rect(pc, final_pad_clip),
+        None => final_pad_clip,
+    };
+    let rect_end = ctx.arena.rects.len();
+    if state.child_rect_start <= rect_end {
+        clamp_rects_to_clip(&mut ctx.arena, state.child_rect_start..rect_end, eff_clip);
+    }
+    ctx.active_clip = state.prev_clip;
+    ctx.arena.content_width = state.prev_content_w;
+    ctx.update_content_width(border_box[0] + border_box[2]);
+    (state.cmd_idx, pop_cmd_idx)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ClosedClipState {
+    pub(crate) clip_cmd_idx: usize,
+    pub(crate) clip_pop_idx: usize,
+    pub(crate) is_rounded: bool,
+    pub(crate) pad_x: f32,
+    pub(crate) pad_y: f32,
+    pub(crate) pad_w: f32,
+    pub(crate) prev_clip: Option<[f32; 4]>,
+}
+
+pub(crate) fn clamp_rects_to_clip(
+    arena: &mut LayoutArena,
+    rect_range: std::ops::Range<usize>,
+    eff_clip: [f32; 4],
+) {
+    let cx0 = eff_clip[0];
+    let cy0 = eff_clip[1];
+    let cx1 = eff_clip[0] + eff_clip[2];
+    let cy1 = eff_clip[1] + eff_clip[3];
+    for i in rect_range {
+        if arena.is_fixed_rect(i) {
+            continue;
+        }
+        let r = &mut arena.rects[i];
+        let x0 = r[0].max(cx0);
+        let y0 = r[1].max(cy0);
+        let x1 = (r[0] + r[2]).min(cx1);
+        let y1 = (r[1] + r[3]).min(cy1);
+        *r = [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)];
+    }
+}
+
+pub(crate) fn close_container_clip_layout(
+    ctx: &mut LayoutContext<'_>,
+    state: ActiveClipState,
+    right_x: f32,
+) -> ClosedClipState {
+    let clip_pop_idx = ctx.arena.display_list.len();
+    if state.is_rounded {
+        ctx.arena.display_list.push(DrawCmd::PopRoundedClip);
+    } else {
+        ctx.arena.display_list.push(DrawCmd::PopClip);
+    }
+    ctx.active_clip = state.prev_clip;
+    ctx.arena.content_width = state.prev_content_w;
+    ctx.update_content_width(right_x);
+    ClosedClipState {
+        clip_cmd_idx: state.cmd_idx,
+        clip_pop_idx,
+        is_rounded: state.is_rounded,
+        pad_x: state.pad_x,
+        pad_y: state.pad_y,
+        pad_w: state.pad_w,
+        prev_clip: state.prev_clip,
+    }
+}
+
+pub(crate) fn update_closed_clip_height_and_clamp(
+    ctx: &mut LayoutContext<'_>,
+    ci: &ClosedClipState,
+    pad_h: f32,
+    rect_range: std::ops::Range<usize>,
+) -> [f32; 4] {
+    if ci.is_rounded {
+        if let DrawCmd::PushRoundedClip { rect, .. } = &mut ctx.arena.display_list[ci.clip_cmd_idx]
+        {
+            rect[3] = pad_h;
+        }
+    } else if let DrawCmd::PushClip { rect } = &mut ctx.arena.display_list[ci.clip_cmd_idx] {
+        rect[3] = pad_h;
+    }
+    let final_pad_clip = [ci.pad_x, ci.pad_y, ci.pad_w, pad_h];
+    let eff_clip = match ci.prev_clip {
+        Some(pc) => intersect_clip_rect(pc, final_pad_clip),
+        None => final_pad_clip,
+    };
+    clamp_rects_to_clip(&mut ctx.arena, rect_range, eff_clip);
+    eff_clip
+}
+
+/// Clamps content-box intrinsic widths against pixel `max-width` and `min-width`.
+pub(crate) fn clamp_intrinsic_sizes(
+    mut min_c: f32,
+    mut max_c: f32,
+    style: &BoxStyle,
+    edges: &BoxEdges,
+) -> IntrinsicSizes {
+    if let Some(max_raw) = style.max_width.to_px_raw() {
+        let max_bound = match style.box_sizing {
+            BoxSizing::ContentBox => max_raw,
+            BoxSizing::BorderBox => (max_raw - edges.horizontal_pb()).max(0.0),
+        }
+        .max(0.0);
+        min_c = min_c.min(max_bound);
+        max_c = max_c.min(max_bound);
+    }
+    if let Some(min_raw) = style.min_width.to_px_raw()
+        && !style.min_width.is_zero()
+    {
+        let min_bound = match style.box_sizing {
+            BoxSizing::ContentBox => min_raw,
+            BoxSizing::BorderBox => (min_raw - edges.horizontal_pb()).max(0.0),
+        }
+        .max(0.0);
+        min_c = min_c.max(min_bound);
+        max_c = max_c.max(min_bound);
+    }
+    IntrinsicSizes {
+        min_content: min_c.max(0.0),
+        max_content: max_c.max(min_c).max(0.0),
+    }
+}
+
+/// Applies `position: sticky` clamping against the nearest scrollport (or viewport fallback)
+/// and containing block.
+pub(crate) fn apply_sticky_offset(
+    ctx: &mut LayoutContext<'_>,
+    node: NodeId,
+    rect_start: usize,
+    cmd_start: usize,
+    border_box: &mut [f32; 4],
+) -> (f32, f32) {
+    let inset = ctx.styles.inset_style(node);
+    if inset.is_all_auto() {
+        return (0.0, 0.0);
+    }
+    let sp = ctx.scrollport.unwrap_or([
+        0.0,
+        0.0,
+        ctx.arena.viewport_width,
+        ctx.arena.viewport_height,
+    ]);
+    let cb = ctx.containing_block;
+    let mut dx = 0.0f32;
+    let mut dy = 0.0f32;
+    if let Some(t) = inset.top().resolve(sp[3]) {
+        let min_y = sp[1] + t;
+        if border_box[1] < min_y {
+            let max_y = (cb[1] + cb[3] - border_box[3]).max(border_box[1]);
+            dy = min_y.min(max_y) - border_box[1];
+        }
+    } else if let Some(b) = inset.bottom().resolve(sp[3]) {
+        let max_y = sp[1] + sp[3] - b - border_box[3];
+        if border_box[1] > max_y {
+            let min_y = cb[1].min(border_box[1]);
+            dy = max_y.max(min_y) - border_box[1];
+        }
+    }
+    if let Some(l) = inset.left().resolve(sp[2]) {
+        let min_x = sp[0] + l;
+        if border_box[0] < min_x {
+            let max_x = (cb[0] + cb[2] - border_box[2]).max(border_box[0]);
+            dx = min_x.min(max_x) - border_box[0];
+        }
+    } else if let Some(r) = inset.right().resolve(sp[2]) {
+        let max_x = sp[0] + sp[2] - r - border_box[2];
+        if border_box[0] > max_x {
+            let min_x = cb[0].min(border_box[0]);
+            dx = max_x.max(min_x) - border_box[0];
+        }
+    }
+    if dx != 0.0 || dy != 0.0 {
+        translate_layout_range(&mut ctx.arena, rect_start, cmd_start, dx, dy);
+        border_box[0] += dx;
+        border_box[1] += dy;
+    }
+    (dx, dy)
 }
 
 /// Returns the CSS stacking context sort key `(layer, z_index)` for `node`.
@@ -495,6 +1028,7 @@ pub(crate) fn stacking_key(
     let style = ctx.styles.box_style(node);
     let z_opt = ctx.styles.z_index(node);
     let creates_ctx = style.has_transform()
+        || style.has_extra_stacking_trigger()
         || style.opacity < 255
         || (style.position != css::Position::Static && z_opt.is_some())
         || (is_flex_or_grid_item && z_opt.is_some());
@@ -509,10 +1043,47 @@ pub(crate) fn stacking_key(
             return (1, 0);
         }
     }
-    if style.position != css::Position::Static || style.has_transform() || style.opacity < 255 {
+    if style.position != css::Position::Static
+        || style.has_transform()
+        || style.has_extra_stacking_trigger()
+        || style.opacity < 255
+    {
         return (1, 0);
     }
     (0, 0)
+}
+
+/// Pushes the paint slice(s) of a block-level child laid out by `dispatch_layout`.
+/// Any slices the child hoisted (`ctx.hoisted[hoisted_start..]`) keep their own stacking keys;
+/// the rest of the child's command range keeps the child's key.
+pub(crate) fn push_child_paint_slices(
+    ctx: &mut LayoutContext<'_>,
+    paint_slices: &mut Vec<(usize, usize, i8, i32, usize)>,
+    hoisted_start: usize,
+    range: (usize, usize),
+    key: (i8, i32),
+    order: usize,
+) {
+    let (c_start, c_end) = range;
+    let mut hoisted: Vec<_> = ctx.hoisted.drain(hoisted_start.min(ctx.hoisted.len())..).collect();
+    if hoisted.is_empty() {
+        if c_end > c_start {
+            paint_slices.push((c_start, c_end, key.0, key.1, order));
+        }
+        return;
+    }
+    hoisted.sort_by_key(|h| h.0);
+    let mut cur = c_start;
+    for &(s, e, layer, z, o) in &hoisted {
+        if s > cur {
+            paint_slices.push((cur, s, key.0, key.1, order));
+        }
+        paint_slices.push((s, e, layer, z, o));
+        cur = cur.max(e);
+    }
+    if c_end > cur {
+        paint_slices.push((cur, c_end, key.0, key.1, order));
+    }
 }
 
 /// Reorders contiguous `display_list[base_cmd..]` slices according to `(layer, z_index, dom_order)`.
@@ -526,7 +1097,7 @@ pub(crate) fn sort_display_list_by_stacking(
     }
     let needs_sort = slices
         .windows(2)
-        .any(|w| (w[0].2, w[0].3, w[0].4) > (w[1].2, w[1].3, w[1].4));
+        .any(|w| (w[0].2, w[0].3, w[0].4) > (w[1].2, w[1].3, w[1].4) || w[0].0 > w[1].0);
     if !needs_sort {
         return;
     }
@@ -537,6 +1108,67 @@ pub(crate) fn sort_display_list_by_stacking(
         if end > start {
             reordered.extend(tail[start - base_cmd..end - base_cmd].iter().cloned());
         }
+    }
+    display_list.extend(reordered);
+}
+
+/// Sorts `clipped_slices` (inside `display_list[clip_cmd_idx..=clip_pop_idx]`) together with
+/// `unclipped_slices` (laid out after `clip_pop_idx`) by `(layer, z_index, dom_order)`,
+/// wrapping each contiguous run of clipped slices in `PushClip`/`PopClip` (or
+/// `PushRoundedClip`/`PopRoundedClip`) and keeping `unclipped_slices` outside any clip.
+pub(crate) fn sort_clipped_stacking_context(
+    display_list: &mut Vec<DrawCmd>,
+    clip_cmd_idx: usize,
+    children_cmd_start: usize,
+    clip_pop_idx: usize,
+    clipped_slices: &[(usize, usize, i8, i32, usize)],
+    unclipped_slices: &[(usize, usize, i8, i32, usize)],
+) {
+    let mut tagged: Vec<(usize, usize, i8, i32, usize, bool)> =
+        Vec::with_capacity(1 + clipped_slices.len() + unclipped_slices.len());
+    if children_cmd_start > clip_cmd_idx + 1 {
+        tagged.push((clip_cmd_idx + 1, children_cmd_start, 0, 0, 0, true));
+    }
+    for &(s, e, layer, z, order) in clipped_slices {
+        if e > s {
+            tagged.push((s, e, layer, z, order, true));
+        }
+    }
+    for &(s, e, layer, z, order) in unclipped_slices {
+        if e > s {
+            tagged.push((s, e, layer, z, order, false));
+        }
+    }
+    if tagged.is_empty() {
+        return;
+    }
+    let needs_sort = tagged
+        .windows(2)
+        .any(|w| (w[0].2, w[0].3, w[0].4) > (w[1].2, w[1].3, w[1].4) || w[0].0 > w[1].0);
+    if !needs_sort {
+        return;
+    }
+
+    tagged.sort_by_key(|&(_, _, layer, z, order, _)| (layer, z, order));
+    let push_cmd = display_list[clip_cmd_idx].clone();
+    let pop_cmd = display_list[clip_pop_idx].clone();
+    let tail = display_list.split_off(clip_cmd_idx);
+    let mut reordered = Vec::with_capacity(tail.len() + 8);
+    let mut in_clip = false;
+    for &(s, e, _, _, _, is_clipped) in &tagged {
+        if is_clipped {
+            if !in_clip {
+                reordered.push(push_cmd.clone());
+                in_clip = true;
+            }
+        } else if in_clip {
+            reordered.push(pop_cmd.clone());
+            in_clip = false;
+        }
+        reordered.extend(tail[s - clip_cmd_idx..e - clip_cmd_idx].iter().cloned());
+    }
+    if in_clip {
+        reordered.push(pop_cmd);
     }
     display_list.extend(reordered);
 }
@@ -668,6 +1300,7 @@ pub(crate) fn translate_draw_cmd(cmd: &mut DrawCmd, dx: f32, dy: f32) {
         DrawCmd::FillRect { rect, .. }
         | DrawCmd::BackgroundImage { rect, .. }
         | DrawCmd::BorderRect { rect, .. }
+        | DrawCmd::OutlineRect { rect, .. }
         | DrawCmd::DrawImage { rect, .. }
         | DrawCmd::DrawSvg { rect, .. }
         | DrawCmd::PushClip { rect }
@@ -686,7 +1319,10 @@ pub(crate) fn translate_draw_cmd(cmd: &mut DrawCmd, dx: f32, dy: f32) {
             *x2 += dx;
             *y2 += dy;
         }
-        DrawCmd::PopClip | DrawCmd::PopRoundedClip => {}
+        DrawCmd::PopClip
+        | DrawCmd::PopRoundedClip
+        | DrawCmd::PushFixedLayer
+        | DrawCmd::PopFixedLayer => {}
     }
 }
 
@@ -703,6 +1339,9 @@ pub(crate) fn translate_subrange(
         return;
     }
     for i in rect_range.clone() {
+        if arena.is_fixed_rect(i) {
+            continue;
+        }
         arena.rects[i][0] += dx;
         arena.rects[i][1] += dy;
         let nid = arena.node_ids[i];
@@ -711,12 +1350,27 @@ pub(crate) fn translate_subrange(
         }
     }
     for i in rect_range {
+        if arena.is_fixed_rect(i) {
+            continue;
+        }
         let nid = arena.node_ids[i];
         let r = arena.rects[i];
         arena.record_node_rect(nid, r);
     }
+    let mut fixed_depth: u32 = 0;
     for cmd in &mut arena.display_list[cmd_range] {
-        translate_draw_cmd(cmd, dx, dy);
+        match cmd {
+            DrawCmd::PushFixedLayer => {
+                fixed_depth += 1;
+            }
+            DrawCmd::PopFixedLayer => {
+                fixed_depth = fixed_depth.saturating_sub(1);
+            }
+            _ if fixed_depth == 0 => {
+                translate_draw_cmd(cmd, dx, dy);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -826,6 +1480,11 @@ pub(crate) fn layout_abspos_child(
         (None, None, h_opt) => (static_pos.1 + edges.margin_top, h_opt, None),
     };
 
+    let is_fixed_layer = style.position == Position::Fixed && ctx.fixed_cb.is_none();
+    if is_fixed_layer {
+        ctx.arena.display_list.push(DrawCmd::PushFixedLayer);
+    }
+
     let rect_start = ctx.arena.rects.len();
     let cmd_start = ctx.arena.display_list.len();
 
@@ -856,6 +1515,41 @@ pub(crate) fn layout_abspos_child(
             translate_layout_range(&mut ctx.arena, rect_start, cmd_start, 0.0, dy);
         }
     }
+
+    if is_fixed_layer {
+        let rect_end = ctx.arena.rects.len();
+        if rect_end > rect_start {
+            ctx.arena.fixed_rect_ranges.push((rect_start, rect_end));
+        }
+        ctx.arena.display_list.push(DrawCmd::PopFixedLayer);
+    }
+}
+
+pub(crate) fn layout_deferred_fixed_entry(
+    ctx: &mut LayoutContext<'_>,
+    entry: DeferredFixedEntry,
+    slices: &mut Vec<(usize, usize, i8, i32, usize)>,
+) {
+    let viewport_cb = [0.0, 0.0, ctx.arena.viewport_width, ctx.arena.viewport_height];
+    let saved_cb = ctx.containing_block;
+    let saved_fcb = ctx.fixed_cb;
+    ctx.containing_block = viewport_cb;
+    ctx.fixed_cb = None;
+    let cmd_start = ctx.arena.display_list.len();
+    match entry.target {
+        DeferredFixedTarget::Node(node) => {
+            layout_abspos_child(ctx, node, viewport_cb, entry.static_pos);
+        }
+        DeferredFixedTarget::Pseudo(pseudo) => {
+            crate::pseudo::layout_pseudo_abspos(ctx, &pseudo, viewport_cb, entry.static_pos);
+        }
+    }
+    let cmd_end = ctx.arena.display_list.len();
+    if cmd_end > cmd_start {
+        slices.push((cmd_start, cmd_end, entry.layer, entry.z_index, entry.order));
+    }
+    ctx.containing_block = saved_cb;
+    ctx.fixed_cb = saved_fcb;
 }
 
 /// Computes horizontal `(border_box_x, content_width)` for a block-level box,
@@ -909,10 +1603,12 @@ pub fn dispatch_layout(
     if ctx.depth >= MAX_LAYOUT_DEPTH || ctx.is_not_rendered(node) {
         ctx.forced_border_width = None;
         ctx.forced_border_height = None;
+        ctx.force_stacking_context = false;
         return LayoutOutput::default();
     }
     let rect_start = ctx.arena.rects.len();
     let cmd_start = ctx.arena.display_list.len();
+    let want_hoist = std::mem::take(&mut ctx.hoist_enabled);
     ctx.depth += 1;
     let out = if ctx.dom.kind(node) == NodeKind::Element
         && (matches!(
@@ -923,7 +1619,10 @@ pub fn dispatch_layout(
         layout_replaced_or_control(ctx, node, constraints)
     } else {
         match ctx.styles.box_style(node).display {
-            Display::Flex | Display::InlineFlex => FlexFC.layout(ctx, node, constraints),
+            Display::Flex | Display::InlineFlex => {
+                ctx.hoist_enabled = want_hoist;
+                FlexFC.layout(ctx, node, constraints)
+            }
             Display::Grid | Display::InlineGrid
                 if !ctx.is_grid_as_flex_fallback(node)
                     || ctx
@@ -931,21 +1630,29 @@ pub fn dispatch_layout(
                         .grid_style(node)
                         .is_some_and(|g| !g.template_columns.is_empty()) =>
             {
+                ctx.hoist_enabled = want_hoist;
                 GridFC.layout(ctx, node, constraints)
             }
             Display::Grid | Display::InlineGrid => FlexFC.layout(ctx, node, constraints),
             Display::Table | Display::TableRow => TableFC.layout(ctx, node, constraints),
-            _ if ctx.is_preformatted_block(node) => {
-                ctx.forced_border_width = None;
-                ctx.forced_border_height = None;
-                PreFC.layout(ctx, node, constraints)
+            // A stray row group is wrapped in an anonymous table (CSS 2.1 §17.2.1).
+            Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup
+                if ctx.has_table_row_child(node) =>
+            {
+                TableFC.layout(ctx, node, constraints)
             }
+            _ if ctx.is_preformatted_block(node) => PreFC.layout(ctx, node, constraints),
             _ if ctx.is_grid_as_flex_fallback(node) => FlexFC.layout(ctx, node, constraints),
-            _ => BlockFC.layout(ctx, node, constraints),
+            _ => {
+                ctx.hoist_enabled = want_hoist;
+                BlockFC.layout(ctx, node, constraints)
+            }
         }
     };
+    ctx.hoist_enabled = false;
     ctx.forced_border_width = None;
     ctx.forced_border_height = None;
+    ctx.force_stacking_context = false;
     ctx.depth -= 1;
 
     // Apply CSS `transform: translate(...)` visually without altering normal-flow layout output.
@@ -987,7 +1694,7 @@ fn layout_replaced_or_control(
     } else if tag == TagId::Svg {
         measure_svg(ctx, node, avail_w)
     } else {
-        measure_form_control(ctx, node, avail_w)
+        measure_form_control_with_height(ctx, node, avail_w, constraints.available_height)
     };
     if let Some(fw) = forced_w {
         w = fw.max(0.0);
@@ -1014,7 +1721,7 @@ fn layout_replaced_or_control(
     } else {
         paint_form_control(ctx, node, rect);
     }
-    ctx.arena.content_width = ctx.arena.content_width.max(rect[0] + rect[2]);
+    ctx.update_content_width(rect[0] + rect[2]);
     LayoutOutput {
         border_box: rect,
         margin_top: edges.margin_top,
@@ -1065,7 +1772,11 @@ pub fn dispatch_measure_intrinsic(ctx: &LayoutContext<'_>, node: NodeId) -> Intr
             GridFC.measure_intrinsic(ctx, node)
         }
         Display::Grid | Display::InlineGrid => FlexFC.measure_intrinsic(ctx, node),
-        Display::Table | Display::TableRow => TableFC.measure_intrinsic(ctx, node),
+        Display::Table
+            | Display::TableRow
+            | Display::TableRowGroup
+            | Display::TableHeaderGroup
+            | Display::TableFooterGroup => TableFC.measure_intrinsic(ctx, node),
         _ if ctx.is_preformatted_block(node) => PreFC.measure_intrinsic(ctx, node),
         _ if ctx.is_grid_as_flex_fallback(node) => FlexFC.measure_intrinsic(ctx, node),
         _ => BlockFC.measure_intrinsic(ctx, node),

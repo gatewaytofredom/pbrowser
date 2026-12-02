@@ -15,8 +15,11 @@
 //!   `none`, `transparent`, and `currentColor`
 //! - 4x supersampled anti-aliased scanline polygon rasterizer with Porter-Duff source-over blending.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
 use std::f32::consts::TAU;
+use std::hash::{Hash, Hasher};
 
 use crate::rasterizer::PaintImage;
 
@@ -38,7 +41,132 @@ const KAPPA: f32 = 0.552_284_8;
 ///   `viewBox` dimensions (defaulting to `64x64`), clamped to `1..=1024`.
 /// - When only one of `target_w` or `target_h` is 0, computes the other from the SVG's aspect ratio.
 /// - `current_color` resolves CSS/SVG `currentColor` references.
+/// Intrinsic `(width, height)` of an SVG document (CSS Images 3 / SVG 1.1 §5.3.2 sizing).
+/// Absolute `width`/`height` attributes give the size directly. An omitted dimension is derived
+/// from the viewBox aspect ratio. A percentage dimension is unknown, so no intrinsic size is
+/// reported for it. `None` when the size cannot be determined.
+pub fn svg_intrinsic_size(svg_xml: &str) -> Option<(f32, f32)> {
+    let nodes = parse_svg_xml(svg_xml);
+    let root = nodes.iter().find(|n| n.tag == "svg")?;
+    let is_pct = |a: Option<&str>| a.is_some_and(|v| v.trim().ends_with('%'));
+    let w_attr = root.attr("width");
+    let h_attr = root.attr("height");
+    let w_abs = w_attr.and_then(parse_svg_length).filter(|&v| v > 0.0);
+    let h_abs = h_attr.and_then(parse_svg_length).filter(|&v| v > 0.0);
+    let (w_pct, h_pct) = (is_pct(w_attr), is_pct(h_attr));
+    let (vb_w, vb_h) = match root.attr("viewBox").and_then(parse_view_box) {
+        Some((_, _, w, h)) if w > 0.0 && h > 0.0 => (w, h),
+        _ => (0.0, 0.0),
+    };
+    let has_vb = vb_w > 0.0 && vb_h > 0.0;
+    // A viewBox with a non-positive dimension is invalid and gives no ratio; an image with no
+    // usable dimensions is zero-sized, so nothing is painted for it.
+    if root.attr("viewBox").is_some() && !has_vb {
+        return Some((0.0, 0.0));
+    }
+    match (w_abs, h_abs) {
+        (Some(w), Some(h)) => Some((w, h)),
+        (Some(w), None) if !h_pct && h_attr.is_none() && has_vb => Some((w, w * vb_h / vb_w)),
+        (None, Some(h)) if !w_pct && w_attr.is_none() && has_vb => Some((h * vb_w / vb_h, h)),
+        (None, None) if !w_pct && !h_pct && w_attr.is_none() && h_attr.is_none() && has_vb => {
+            Some((vb_w, vb_h))
+        }
+        _ => None,
+    }
+}
+
+const SVG_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const SVG_CACHE_MAX_ENTRIES: usize = 256;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct SvgCacheKey {
+    hash: u64,
+    len: usize,
+    target_w: u32,
+    target_h: u32,
+    current_color: [u8; 4],
+}
+
+struct SvgCacheEntry {
+    xml: String,
+    image: Option<PaintImage>,
+}
+
+struct SvgCache {
+    entries: HashMap<SvgCacheKey, SvgCacheEntry>,
+    total_bytes: usize,
+}
+
+impl SvgCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+        }
+    }
+}
+
+thread_local! {
+    static SVG_CACHE: RefCell<SvgCache> = RefCell::new(SvgCache::new());
+}
+
+#[inline]
+fn hash_svg_xml(svg_xml: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    svg_xml.hash(&mut h);
+    h.finish()
+}
+
 pub fn rasterize_svg(
+    svg_xml: &str,
+    target_w: u32,
+    target_h: u32,
+    current_color: [u8; 4],
+) -> Option<PaintImage> {
+    let key = SvgCacheKey {
+        hash: hash_svg_xml(svg_xml),
+        len: svg_xml.len(),
+        target_w,
+        target_h,
+        current_color,
+    };
+    if let Some(cached) = SVG_CACHE.with(|cell| {
+        let cache = cell.borrow();
+        cache
+            .entries
+            .get(&key)
+            .filter(|e| e.xml == svg_xml)
+            .map(|e| e.image.clone())
+    }) {
+        return cached;
+    }
+
+    let result = rasterize_svg_uncached(svg_xml, target_w, target_h, current_color);
+    let entry_bytes = svg_xml.len()
+        + result.as_ref().map_or(0, |img| img.rgba.len());
+    if entry_bytes <= 2 * 1024 * 1024 {
+        SVG_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.entries.len() >= SVG_CACHE_MAX_ENTRIES
+                || cache.total_bytes.saturating_add(entry_bytes) > SVG_CACHE_MAX_BYTES
+            {
+                cache.entries.clear();
+                cache.total_bytes = 0;
+            }
+            cache.total_bytes += entry_bytes;
+            cache.entries.insert(
+                key,
+                SvgCacheEntry {
+                    xml: svg_xml.to_string(),
+                    image: result.clone(),
+                },
+            );
+        });
+    }
+    result
+}
+
+fn rasterize_svg_uncached(
     svg_xml: &str,
     target_w: u32,
     target_h: u32,
@@ -55,10 +183,13 @@ pub fn rasterize_svg(
     let (vb_x, vb_y, vb_w, vb_h) = match view_box {
         Some((x, y, w, h)) if w > 0.0 && h > 0.0 => (x, y, w, h),
         _ => {
+            // Without a viewBox the user coordinate system is the viewport, i.e. the concrete
+            // size the image is drawn at (`target_*`). Intrinsic `width`/`height` only size the
+            // image; they must not shrink the viewport the content is laid out in.
             let fallback_w = if target_w > 0 { target_w as f32 } else { DEFAULT_DIM as f32 };
             let fallback_h = if target_h > 0 { target_h as f32 } else { DEFAULT_DIM as f32 };
-            let w = attr_w.filter(|&v| v > 0.0).unwrap_or(fallback_w);
-            let h = attr_h.filter(|&v| v > 0.0).unwrap_or(fallback_h);
+            let w = if target_w > 0 { fallback_w } else { attr_w.filter(|&v| v > 0.0).unwrap_or(fallback_w) };
+            let h = if target_h > 0 { fallback_h } else { attr_h.filter(|&v| v > 0.0).unwrap_or(fallback_h) };
             (0.0, 0.0, w, h)
         }
     };
@@ -110,6 +241,7 @@ pub fn rasterize_svg(
         width: out_w,
         height: out_h,
         rgba: canvas.rgba,
+        svg_source: None,
     })
 }
 
@@ -186,6 +318,7 @@ pub fn rasterize_svg_region(
         width: cw,
         height: ch,
         rgba: canvas.rgba,
+        svg_source: None,
     })
 }
 
@@ -602,6 +735,9 @@ struct StyleRule {
 }
 
 struct SvgContext<'a> {
+    /// ViewBox size: the basis for percentage lengths such as `width="100%"`.
+    vb_w: f32,
+    vb_h: f32,
     nodes: &'a [XmlNode],
     by_id: HashMap<String, usize>,
     gradients: Vec<Gradient>,
@@ -653,6 +789,8 @@ impl<'a> SvgContext<'a> {
         }
 
         Self {
+            vb_w,
+            vb_h,
             nodes,
             by_id,
             gradients,
@@ -1348,6 +1486,16 @@ fn parse_opacity(s: &str) -> Option<f32> {
     }
 }
 
+/// Like `parse_svg_length`, but a `%` value is a fraction of `basis` (the viewBox width for
+/// horizontal attributes, its height for vertical ones).
+fn parse_svg_length_pct(s: &str, basis: f32) -> Option<f32> {
+    let t = s.trim();
+    if let Some(num) = t.strip_suffix('%') {
+        return num.trim().parse::<f32>().ok().map(|v| v * 0.01 * basis);
+    }
+    parse_svg_length(s)
+}
+
 fn parse_svg_length(s: &str) -> Option<f32> {
     let t = s.trim();
     if t.is_empty() || t.ends_with('%') {
@@ -2001,7 +2149,65 @@ fn render_node_content(
 ) {
     let node = &ctx.nodes[idx];
     match node.tag.as_str() {
-        "svg" | "g" | "a" | "switch" => {
+        "svg" => {
+            let mut svg_style = style;
+            if depth > 0 {
+                let x = node.attr("x").and_then(parse_svg_length).unwrap_or(0.0);
+                let y = node.attr("y").and_then(parse_svg_length).unwrap_or(0.0);
+                if x != 0.0 || y != 0.0 {
+                    svg_style.transform = svg_style.transform.mul(Transform2D {
+                        e: x,
+                        f: y,
+                        ..Transform2D::IDENTITY
+                    });
+                }
+                if let Some((vb_x, vb_y, vb_w, vb_h)) =
+                    node.attr("viewBox").and_then(parse_view_box)
+                    && vb_w > 0.0
+                    && vb_h > 0.0
+                {
+                    let target_w = node
+                        .attr("width")
+                        .and_then(parse_svg_length)
+                        .filter(|&v| v > 0.0);
+                    let target_h = node
+                        .attr("height")
+                        .and_then(parse_svg_length)
+                        .filter(|&v| v > 0.0);
+                    if let (Some(w), Some(h)) = (target_w, target_h) {
+                        let s = (w / vb_w).min(h / vb_h);
+                        let ox = (w - vb_w * s) * 0.5 - vb_x * s;
+                        let oy = (h - vb_h * s) * 0.5 - vb_y * s;
+                        svg_style.transform = svg_style.transform.mul(Transform2D {
+                            a: s,
+                            b: 0.0,
+                            c: 0.0,
+                            d: s,
+                            e: ox,
+                            f: oy,
+                        });
+                    } else if vb_x != 0.0 || vb_y != 0.0 {
+                        svg_style.transform = svg_style.transform.mul(Transform2D {
+                            e: -vb_x,
+                            f: -vb_y,
+                            ..Transform2D::IDENTITY
+                        });
+                    }
+                }
+            }
+            for &child in &node.children {
+                render_node(
+                    ctx,
+                    child,
+                    &svg_style,
+                    current_color,
+                    canvas,
+                    depth + 1,
+                    use_depth,
+                );
+            }
+        }
+        "g" | "a" | "switch" => {
             for &child in &node.children {
                 render_node(
                     ctx,
@@ -2024,10 +2230,10 @@ fn render_node_content(
             }
         }
         "rect" => {
-            let x = node.attr("x").and_then(parse_svg_length).unwrap_or(0.0);
-            let y = node.attr("y").and_then(parse_svg_length).unwrap_or(0.0);
-            let w = node.attr("width").and_then(parse_svg_length).unwrap_or(0.0);
-            let h = node.attr("height").and_then(parse_svg_length).unwrap_or(0.0);
+            let x = node.attr("x").and_then(|v| parse_svg_length_pct(v, ctx.vb_w)).unwrap_or(0.0);
+            let y = node.attr("y").and_then(|v| parse_svg_length_pct(v, ctx.vb_h)).unwrap_or(0.0);
+            let w = node.attr("width").and_then(|v| parse_svg_length_pct(v, ctx.vb_w)).unwrap_or(0.0);
+            let h = node.attr("height").and_then(|v| parse_svg_length_pct(v, ctx.vb_h)).unwrap_or(0.0);
             if w > 0.0 && h > 0.0 {
                 let rx_attr = node.attr("rx").and_then(parse_svg_length);
                 let ry_attr = node.attr("ry").and_then(parse_svg_length);
@@ -3207,7 +3413,7 @@ fn make_disc(cx: f32, cy: f32, r: f32) -> Subpath {
     let steps = ((r * 3.0).ceil() as usize).clamp(8, 24);
     let mut pts = Vec::with_capacity(steps);
     for i in 0..steps {
-        let a = (i as f32 / steps as f32) * TAU;
+        let a = -(i as f32 / steps as f32) * TAU;
         let (sa, ca) = a.sin_cos();
         pts.push((cx + r * ca, cy + r * sa));
     }

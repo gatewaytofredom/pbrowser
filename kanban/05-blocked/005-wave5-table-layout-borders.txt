@@ -1,0 +1,31 @@
+ID: 005
+TITLE: Wave 5 - Table layout, collapsed borders, and vertical-align
+PRIORITY: P2
+AREA: layout
+STATUS: blocked
+CLAIMED_BY: lead-agent
+DEPENDS_ON: 004
+CREATED: 2026-12-02
+UPDATED: 2026-12-02
+
+GOAL:
+Execute Wave 5 of RENDERING_CORRECTNESS_PLAN.md:
+- Table column sizing, colspan/rowspan distribution, border-collapse conflict resolution
+- Table captions and cell vertical-align (top/middle/bottom/baseline)
+
+CONTEXT / FILES:
+- RENDERING_CORRECTNESS_PLAN.md
+- crates/layout/src/table.rs
+
+ACCEPTANCE CRITERIA:
+- [x] Measurable progression on wpt-css2/tables/ and mozilla/tables/
+- [ ] 0 unintended regressions across external suites and sites
+- [x] cargo test --workspace --quiet passes
+
+NOTES:
+- None yet.
+- [2026-12-02 04:49] Claimed by lead-agent
+- [2026-12-02 04:53] Implemented CSS 2.1 17.5.2.1 table-layout: fixed (previously unparsed): css TableLayoutFixed prop + table flag; table.rs captures <col>/<colgroup> widths (ParsedTable.col_specs), fixed_layout_column_widths (col widths, then first-row cell widths incl. padding/border, % of table width; unspecified columns share remainder; table widens to sum of columns); applies only when table width is definite. Verified: wpt-css2/tables 95/363 (26.2%) -> 133/363 (36.6%); fixed-table-layout failures 66 -> 28. Whole suites vs expectations: progressions wpt-css2 809, css-modern 124, mozilla 69, ladybird 115. Regressions 13 = 12 known + 1 new: css-overflow/text-overflow-024 (ellipsis on a ::before table-cell; passed accidentally when the table was auto-wide; pseudo elements have no text-overflow storage - separate pre-existing gap). NOT done: anonymous table wrapping of sibling table-internal boxes in a block parent (117 table-anonymous-objects failures, ~51 without JS), border-collapse conflict resolution, vertical-align baseline cluster (8). cargo test --workspace 291 passed 0 failed (new test fixed_table_layout_uses_col_and_first_row_widths); release build ok; sites 24/24; wikipedia 7/7. Expectations NOT updated.
+- [2026-12-02 05:01] Reopened as blocked: fixed layout landed (tables 95->133/363) but anonymous table wrapping of sibling table-internal boxes (117 failures) and collapsed-border conflict resolution are unimplemented; also text-overflow on ::before cells (pseudo elements lack text-overflow storage) causes regression css-overflow/text-overflow-024.
+
+- [2026-12-02] Update: text-overflow on ::before/::after text now implemented (PseudoElementStyle.text_wrap, pseudo.rs ellipsis); css-overflow/text-overflow-024 passes again. Remaining blockers: anonymous-table wrapping, collapsed-border conflicts.

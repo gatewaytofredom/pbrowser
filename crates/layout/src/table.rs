@@ -7,24 +7,67 @@
 
 use core_arena::{NodeId, NodeKind, TagId};
 use css::{
-    BorderCollapse, BoxStyle, Display, Position, VerticalAlign, Visibility,
+    BorderCollapse, BoxSizing, BoxStyle, Display, Overflow, Position, VerticalAlign, Visibility,
 };
 
-use crate::block::layout_block_children_with_abs;
+use crate::block::layout_block_children_with_abs_and_slices;
 use crate::display_list::DrawCmd;
 use crate::fc::{
-    BoxEdges, FormattingContext, IntrinsicSizes, LayoutConstraints, LayoutContext, LayoutOutput,
-    apply_opacity, dispatch_layout, dispatch_measure_intrinsic, layout_abspos_child,
-    resolve_content_width,
+    BoxEdges, ClosedClipState, DeferredFixedEntry, DeferredFixedTarget, FlattenedItem,
+    FormattingContext, IntrinsicSizes, LayoutConstraints, LayoutContext, LayoutOutput,
+    MAX_LAYOUT_DEPTH, apply_opacity, apply_sticky_offset, apply_subtree_opacity,
+    begin_container_clip, clamp_intrinsic_sizes, clamp_rects_to_clip, close_container_clip_layout,
+    collect_flattened_items, dispatch_layout, dispatch_measure_intrinsic, end_container_clip,
+    layout_abspos_child, layout_deferred_fixed_entry, resolve_content_width,
+    resolve_definite_content_height, resolve_final_content_height, sort_clipped_stacking_context,
+    sort_display_list_by_stacking, stacking_key, translate_layout_range, translate_subrange,
+    update_closed_clip_height_and_clamp,
 };
+use crate::pseudo::{
+    is_pseudo_rendered, layout_pseudo_box, measure_pseudo_intrinsic, pseudo_stacking_key,
+};
+
+/// For a floated element wrapped in an anonymous table cell (CSS 2.1 §17.2.1), returns the
+/// margin-box x and the shrink-to-fit border-box width (§10.3.5) that place it against the
+/// cell's left or right edge. Non-floats keep the cell's full width: `(cell_x, None)`.
+fn anonymous_cell_float_box(
+    ctx: &LayoutContext<'_>,
+    node: NodeId,
+    cell_x: f32,
+    cell_w: f32,
+) -> (f32, Option<f32>) {
+    let style = ctx.styles.box_style(node);
+    if style.float == css::Float::None {
+        return (cell_x, None);
+    }
+    let edges = BoxEdges::resolve(style, cell_w);
+    let margins = edges.margin_left + edges.margin_right;
+    let border_w = match resolve_content_width(style, &edges, cell_w) {
+        Some(content_w) => content_w + edges.horizontal_pb(),
+        None => {
+            let intr = dispatch_measure_intrinsic(ctx, node);
+            // Intrinsic sizes include margins; the available border-box width excludes them.
+            let avail = (cell_w - margins).max(0.0);
+            (intr.max_content - margins).min(avail).max(intr.min_content - margins).max(0.0)
+        }
+    };
+    let x = if style.float == css::Float::Right { cell_x + cell_w - border_w - margins } else { cell_x };
+    (x, Some(border_w))
+}
 
 /// Table formatting context implementation.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct TableFC;
 
+#[derive(Copy, Clone, Debug)]
+enum TableCellContent {
+    Node(NodeId),
+    Pseudo { owner: NodeId, is_before: bool },
+}
+
 #[derive(Clone, Debug)]
 struct TableCellInfo {
-    node: NodeId,
+    content: TableCellContent,
     col_start: usize,
     colspan: usize,
     rowspan: usize,
@@ -45,9 +88,698 @@ struct ColGroupInfo {
 
 struct ParsedTable {
     captions: Vec<NodeId>,
+    /// `width` of each `<col>` (or childless `<colgroup>`): `(start_col, span, width)`.
+    col_specs: Vec<(usize, usize, css::CompactLength)>,
     colgroups: Vec<ColGroupInfo>,
     rows: Vec<TableRowInfo>,
     num_cols: usize,
+}
+
+struct LaidCell {
+    node: Option<NodeId>,
+    is_explicit_cell: bool,
+    box_slot: usize,
+    bg_idx: Option<usize>,
+    border_idx: Option<usize>,
+    outline_idx: Option<usize>,
+    cell_cmd_start: usize,
+    content_cmd_start: usize,
+    content_cmd_end: usize,
+    content_box_start: usize,
+    content_box_end: usize,
+    cell_x: f32,
+    cell_w: f32,
+    natural_h: f32,
+    valign: VerticalAlign,
+    establishes_cb: bool,
+    has_transform: bool,
+    cell_is_sc: bool,
+    cell_opacity: u8,
+    cell_sc_key: (i8, i32),
+    cell_order: usize,
+    border: [f32; 4],
+    abs_children: Vec<(NodeId, f32, f32, usize)>,
+    cell_local_slices: Vec<(usize, usize, i8, i32, usize)>,
+    sc_deferred: Vec<DeferredFixedEntry>,
+    clip_info: Option<ClosedClipState>,
+}
+
+struct PendingRowspanCell {
+    lc: LaidCell,
+    end_row: usize,
+    start_y: f32,
+}
+
+fn shift_laid_cell(c: &mut LaidCell, cut: usize, delta: usize) {
+    if c.cell_cmd_start >= cut {
+        c.cell_cmd_start -= delta;
+    }
+    if let Some(idx) = &mut c.bg_idx
+        && *idx >= cut
+    {
+        *idx -= delta;
+    }
+    if let Some(idx) = &mut c.border_idx
+        && *idx >= cut
+    {
+        *idx -= delta;
+    }
+    if let Some(idx) = &mut c.outline_idx
+        && *idx >= cut
+    {
+        *idx -= delta;
+    }
+    if let Some(ci) = &mut c.clip_info {
+        if ci.clip_cmd_idx >= cut {
+            ci.clip_cmd_idx -= delta;
+        }
+        if ci.clip_pop_idx >= cut {
+            ci.clip_pop_idx -= delta;
+        }
+    }
+    if c.content_cmd_start >= cut {
+        c.content_cmd_start -= delta;
+    }
+    if c.content_cmd_end >= cut {
+        c.content_cmd_end -= delta;
+    }
+    for (s, e, _, _, _) in &mut c.cell_local_slices {
+        if *s >= cut {
+            *s -= delta;
+            *e -= delta;
+        }
+    }
+}
+
+fn shift_table_command_indices(
+    cut: usize,
+    delta: usize,
+    table_paint_slices: &mut [(usize, usize, i8, i32, usize)],
+    laid_cells: &mut std::collections::VecDeque<(LaidCell, usize)>,
+    pending_rowspans: &mut [PendingRowspanCell],
+) {
+    if delta == 0 {
+        return;
+    }
+    for (s, e, _, _, _) in table_paint_slices.iter_mut() {
+        if *s >= cut {
+            *s -= delta;
+            *e -= delta;
+        }
+    }
+    for (c, _) in laid_cells.iter_mut() {
+        shift_laid_cell(c, cut, delta);
+    }
+    for p in pending_rowspans.iter_mut() {
+        shift_laid_cell(&mut p.lc, cut, delta);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_table_cell(
+    ctx: &mut LayoutContext<'_>,
+    mut lc: LaidCell,
+    cell_y: f32,
+    cell_h: f32,
+    prev_cb: [f32; 4],
+    active_fixed_cb: Option<[f32; 4]>,
+    est_table_cb: [f32; 4],
+    table_establishes_cb: bool,
+    table_has_transform: bool,
+    table_paint_slices: &mut Vec<(usize, usize, i8, i32, usize)>,
+    table_contained_abs: &mut Vec<(NodeId, f32, f32, usize)>,
+    table_escaping_abs: &mut Vec<(NodeId, f32, f32, bool, usize)>,
+    laid_cells: &mut std::collections::VecDeque<(LaidCell, usize)>,
+    pending_rowspans: &mut [PendingRowspanCell],
+) {
+    if let Some(cell_node) = lc.node
+        && lc.is_explicit_cell
+    {
+        let cell_rect = [lc.cell_x, cell_y, lc.cell_w, cell_h];
+        ctx.arena.rects[lc.box_slot] = cell_rect;
+        ctx.arena.record_node_rect(cell_node, cell_rect);
+    }
+
+    if let Some(idx) = lc.bg_idx
+        && let DrawCmd::FillRect { rect, .. } = &mut ctx.arena.display_list[idx]
+    {
+        rect[3] = cell_h;
+    }
+    if let Some(idx) = lc.border_idx
+        && let DrawCmd::BorderRect { rect, .. } = &mut ctx.arena.display_list[idx]
+    {
+        rect[3] = cell_h;
+    }
+    if let Some(idx) = lc.outline_idx
+        && let DrawCmd::OutlineRect { rect, .. } = &mut ctx.arena.display_list[idx]
+    {
+        rect[3] = cell_h;
+    }
+
+    let extra_v = (cell_h - lc.natural_h).max(0.0);
+    let dy = match lc.valign {
+        VerticalAlign::Top => 0.0,
+        VerticalAlign::Bottom => extra_v,
+        VerticalAlign::Middle | VerticalAlign::Baseline => extra_v * 0.5,
+        _ => 0.0,
+    };
+    if dy > 0.5 {
+        translate_subrange(
+            &mut ctx.arena,
+            lc.content_box_start..lc.content_box_end,
+            lc.content_cmd_start..lc.content_cmd_end,
+            0.0,
+            dy,
+        );
+        for df in &mut lc.sc_deferred {
+            df.static_pos.1 += dy;
+        }
+    }
+
+    let static_dy = if dy > 0.5 { dy } else { 0.0 };
+    let cell_cb = [
+        lc.cell_x + lc.border[BoxStyle::LEFT],
+        cell_y + lc.border[BoxStyle::TOP],
+        (lc.cell_w - lc.border[BoxStyle::LEFT] - lc.border[BoxStyle::RIGHT]).max(0.0),
+        (cell_h - lc.border[BoxStyle::TOP] - lc.border[BoxStyle::BOTTOM]).max(0.0),
+    ];
+
+    let eff_clip_opt = lc.clip_info.as_ref().map(|ci| {
+        let pad_h = (cell_h - lc.border[BoxStyle::TOP] - lc.border[BoxStyle::BOTTOM]).max(0.0);
+        update_closed_clip_height_and_clamp(
+            ctx,
+            ci,
+            pad_h,
+            lc.content_box_start..lc.content_box_end,
+        )
+    });
+
+    let td_translate = lc
+        .node
+        .filter(|_| lc.has_transform)
+        .and_then(|cell_node| ctx.styles.transform(cell_node))
+        .map(|t| {
+            (
+                t.translate_x.resolve_or_zero(lc.cell_w),
+                t.translate_y.resolve_or_zero(cell_h),
+            )
+        })
+        .filter(|&(dx, dy)| dx.abs() > 0.01 || dy.abs() > 0.01);
+
+    if lc.cell_is_sc {
+        if lc.cell_opacity == 0 {
+            let old_end = lc
+                .clip_info
+                .as_ref()
+                .map(|ci| ci.clip_pop_idx + 1)
+                .unwrap_or(lc.content_cmd_end);
+            if old_end > lc.cell_cmd_start {
+                let old_len = old_end - lc.cell_cmd_start;
+                ctx.arena.display_list.drain(lc.cell_cmd_start..old_end);
+                shift_table_command_indices(
+                    old_end,
+                    old_len,
+                    table_paint_slices,
+                    laid_cells,
+                    pending_rowspans,
+                );
+            }
+            if let Some((tx, ty)) = td_translate
+                && lc.is_explicit_cell
+            {
+                translate_subrange(&mut ctx.arena, lc.box_slot..lc.content_box_end, 0..0, tx, ty);
+            }
+            return;
+        }
+
+        ctx.stacking_frames.push(lc.sc_deferred);
+        let abs_base = ctx.arena.display_list.len();
+        let abs_box_start = ctx.arena.rects.len();
+        let mut clipped_abs_slices: Vec<(usize, usize, i8, i32, usize)> = Vec::new();
+        let mut unclipped_slices: Vec<(usize, usize, i8, i32, usize)> = Vec::new();
+        for (abs_child, sx, sy, order) in lc.abs_children {
+            let c_pos = ctx.styles.box_style(abs_child).position;
+            let c_is_fixed = c_pos == Position::Fixed;
+            if lc.establishes_cb && (!c_is_fixed || lc.has_transform) {
+                let saved_cb = ctx.containing_block;
+                let saved_fcb = ctx.fixed_cb;
+                ctx.containing_block = cell_cb;
+                if lc.has_transform {
+                    ctx.fixed_cb = Some(cell_cb);
+                }
+                let child_box_start = ctx.arena.rects.len();
+                let abs_start = ctx.arena.display_list.len();
+                layout_abspos_child(ctx, abs_child, cell_cb, (sx, sy + static_dy));
+                let abs_end = ctx.arena.display_list.len();
+                let child_box_end = ctx.arena.rects.len();
+                if let Some(ec) = eff_clip_opt {
+                    clamp_rects_to_clip(&mut ctx.arena, child_box_start..child_box_end, ec);
+                }
+                if abs_end > abs_start {
+                    let (layer, z) = stacking_key(ctx, abs_child, false);
+                    clipped_abs_slices.push((abs_start, abs_end, layer, z, order));
+                }
+                ctx.containing_block = saved_cb;
+                ctx.fixed_cb = saved_fcb;
+            } else if c_is_fixed {
+                if let Some(fcb) = active_fixed_cb {
+                    let saved_cb = ctx.containing_block;
+                    let saved_fcb = ctx.fixed_cb;
+                    ctx.containing_block = fcb;
+                    ctx.fixed_cb = Some(fcb);
+                    let abs_start = ctx.arena.display_list.len();
+                    layout_abspos_child(ctx, abs_child, fcb, (sx, sy + static_dy));
+                    let abs_end = ctx.arena.display_list.len();
+                    if abs_end > abs_start {
+                        let (layer, z) = stacking_key(ctx, abs_child, false);
+                        unclipped_slices.push((abs_start, abs_end, layer, z, order));
+                    }
+                    ctx.containing_block = saved_cb;
+                    ctx.fixed_cb = saved_fcb;
+                } else {
+                    let (layer, z_index) = stacking_key(ctx, abs_child, false);
+                    ctx.push_deferred_fixed(DeferredFixedEntry {
+                        target: DeferredFixedTarget::Node(abs_child),
+                        static_pos: (sx, sy + static_dy),
+                        layer,
+                        z_index,
+                        order,
+                    });
+                }
+            } else {
+                let cb = if table_establishes_cb {
+                    est_table_cb
+                } else {
+                    prev_cb
+                };
+                let saved_cb = ctx.containing_block;
+                let saved_fcb = ctx.fixed_cb;
+                ctx.containing_block = cb;
+                ctx.fixed_cb = active_fixed_cb;
+                let abs_start = ctx.arena.display_list.len();
+                layout_abspos_child(ctx, abs_child, cb, (sx, sy + static_dy));
+                let abs_end = ctx.arena.display_list.len();
+                if abs_end > abs_start {
+                    let (layer, z) = stacking_key(ctx, abs_child, false);
+                    unclipped_slices.push((abs_start, abs_end, layer, z, order));
+                }
+                ctx.containing_block = saved_cb;
+                ctx.fixed_cb = saved_fcb;
+            }
+        }
+        let cell_sc_deferred = ctx.pop_stacking_scope();
+        for df in cell_sc_deferred {
+            layout_deferred_fixed_entry(ctx, df, &mut unclipped_slices);
+        }
+        let abs_end = ctx.arena.display_list.len();
+        let abs_box_end = ctx.arena.rects.len();
+
+        if lc.cell_opacity < 255 {
+            if lc.content_cmd_end > lc.content_cmd_start {
+                apply_subtree_opacity(
+                    &mut ctx.arena.display_list[lc.content_cmd_start..lc.content_cmd_end],
+                    lc.cell_opacity,
+                );
+            }
+            if abs_end > abs_base {
+                apply_subtree_opacity(
+                    &mut ctx.arena.display_list[abs_base..abs_end],
+                    lc.cell_opacity,
+                );
+            }
+        }
+
+        let final_range = if let Some(mut ci) = lc.clip_info {
+            if abs_end == abs_base {
+                if lc.cell_local_slices.len() > 1
+                    && lc
+                        .cell_local_slices
+                        .windows(2)
+                        .any(|w| (w[0].2, w[0].3, w[0].4) > (w[1].2, w[1].3, w[1].4))
+                {
+                    lc.cell_local_slices
+                        .sort_by_key(|&(_, _, layer, z, order)| (layer, z, order));
+                    let old_content_len = lc.content_cmd_end - lc.content_cmd_start;
+                    let mut reordered = Vec::with_capacity(old_content_len);
+                    for &(s, e, _, _, _) in &lc.cell_local_slices {
+                        if e > s {
+                            reordered.extend(ctx.arena.display_list[s..e].iter().cloned());
+                        }
+                    }
+                    let new_content_len = reordered.len();
+                    ctx.arena
+                        .display_list
+                        .splice(lc.content_cmd_start..lc.content_cmd_end, reordered);
+                    if old_content_len > new_content_len {
+                        let diff = old_content_len - new_content_len;
+                        shift_table_command_indices(
+                            lc.content_cmd_end,
+                            diff,
+                            table_paint_slices,
+                            laid_cells,
+                            pending_rowspans,
+                        );
+                        lc.content_cmd_end -= diff;
+                        ci.clip_pop_idx -= diff;
+                    }
+                }
+                lc.cell_cmd_start..(ci.clip_pop_idx + 1)
+            } else {
+                let old_cell_end = ci.clip_pop_idx + 1;
+                let mut buf =
+                    Vec::with_capacity((old_cell_end - lc.cell_cmd_start) + (abs_end - abs_base));
+                if ci.clip_cmd_idx > lc.cell_cmd_start {
+                    buf.extend(
+                        ctx.arena.display_list[lc.cell_cmd_start..ci.clip_cmd_idx]
+                            .iter()
+                            .cloned(),
+                    );
+                }
+                let rel_clip_cmd_idx = buf.len();
+                buf.push(ctx.arena.display_list[ci.clip_cmd_idx].clone());
+                let rel_children_cmd_start = buf.len();
+                if lc.content_cmd_end > lc.content_cmd_start {
+                    buf.extend(
+                        ctx.arena.display_list[lc.content_cmd_start..lc.content_cmd_end]
+                            .iter()
+                            .cloned(),
+                    );
+                }
+                let mut rel_clipped_slices = Vec::with_capacity(
+                    lc.cell_local_slices.len() + clipped_abs_slices.len(),
+                );
+                for &(s, e, layer, z, order) in &lc.cell_local_slices {
+                    if e > s {
+                        rel_clipped_slices.push((
+                            rel_children_cmd_start + (s - lc.content_cmd_start),
+                            rel_children_cmd_start + (e - lc.content_cmd_start),
+                            layer,
+                            z,
+                            order,
+                        ));
+                    }
+                }
+                for &(s, e, layer, z, order) in &clipped_abs_slices {
+                    if e > s {
+                        let ns = buf.len();
+                        buf.extend(ctx.arena.display_list[s..e].iter().cloned());
+                        let ne = buf.len();
+                        rel_clipped_slices.push((ns, ne, layer, z, order));
+                    }
+                }
+                let rel_clip_pop_idx = buf.len();
+                buf.push(ctx.arena.display_list[ci.clip_pop_idx].clone());
+                let mut rel_unclipped_slices = Vec::with_capacity(unclipped_slices.len());
+                for &(s, e, layer, z, order) in &unclipped_slices {
+                    if e > s {
+                        let ns = buf.len();
+                        buf.extend(ctx.arena.display_list[s..e].iter().cloned());
+                        let ne = buf.len();
+                        rel_unclipped_slices.push((ns, ne, layer, z, order));
+                    }
+                }
+
+                ctx.arena.display_list.truncate(abs_base);
+                let old_len = old_cell_end - lc.cell_cmd_start;
+                if old_len > 0 {
+                    ctx.arena.display_list.drain(lc.cell_cmd_start..old_cell_end);
+                    shift_table_command_indices(
+                        old_cell_end,
+                        old_len,
+                        table_paint_slices,
+                        laid_cells,
+                        pending_rowspans,
+                    );
+                }
+                let final_start = ctx.arena.display_list.len();
+                ctx.arena.display_list.extend(buf);
+                for (s, e, ..) in &mut rel_clipped_slices {
+                    *s += final_start;
+                    *e += final_start;
+                }
+                for (s, e, ..) in &mut rel_unclipped_slices {
+                    *s += final_start;
+                    *e += final_start;
+                }
+                sort_clipped_stacking_context(
+                    &mut ctx.arena.display_list,
+                    final_start + rel_clip_cmd_idx,
+                    final_start + rel_children_cmd_start,
+                    final_start + rel_clip_pop_idx,
+                    &rel_clipped_slices,
+                    &rel_unclipped_slices,
+                );
+                let final_end = ctx.arena.display_list.len();
+                final_start..final_end
+            }
+        } else if abs_end == abs_base {
+            if lc.cell_local_slices.len() > 1
+                && lc
+                    .cell_local_slices
+                    .windows(2)
+                    .any(|w| (w[0].2, w[0].3, w[0].4) > (w[1].2, w[1].3, w[1].4))
+            {
+                lc.cell_local_slices
+                    .sort_by_key(|&(_, _, layer, z, order)| (layer, z, order));
+                let old_content_len = lc.content_cmd_end - lc.content_cmd_start;
+                let mut reordered = Vec::with_capacity(old_content_len);
+                for &(s, e, _, _, _) in &lc.cell_local_slices {
+                    if e > s {
+                        reordered.extend(ctx.arena.display_list[s..e].iter().cloned());
+                    }
+                }
+                let new_content_len = reordered.len();
+                ctx.arena
+                    .display_list
+                    .splice(lc.content_cmd_start..lc.content_cmd_end, reordered);
+                if old_content_len > new_content_len {
+                    let diff = old_content_len - new_content_len;
+                    shift_table_command_indices(
+                        lc.content_cmd_end,
+                        diff,
+                        table_paint_slices,
+                        laid_cells,
+                        pending_rowspans,
+                    );
+                    lc.content_cmd_end -= diff;
+                }
+            }
+            lc.cell_cmd_start..lc.content_cmd_end
+        } else {
+            let mut interior_slices = Vec::with_capacity(
+                lc.cell_local_slices.len() + clipped_abs_slices.len() + unclipped_slices.len(),
+            );
+            interior_slices.extend(lc.cell_local_slices);
+            interior_slices.extend(clipped_abs_slices);
+            interior_slices.extend(unclipped_slices);
+            interior_slices.sort_by_key(|&(_, _, layer, z, order)| (layer, z, order));
+
+            let header_len = lc.content_cmd_start - lc.cell_cmd_start;
+            let mut assembled = Vec::with_capacity(
+                header_len + (lc.content_cmd_end - lc.content_cmd_start) + (abs_end - abs_base),
+            );
+            if header_len > 0 {
+                assembled.extend(
+                    ctx.arena.display_list[lc.cell_cmd_start..lc.content_cmd_start]
+                        .iter()
+                        .cloned(),
+                );
+            }
+            for &(s, e, _, _, _) in &interior_slices {
+                if e > s {
+                    assembled.extend(ctx.arena.display_list[s..e].iter().cloned());
+                }
+            }
+
+            ctx.arena.display_list.truncate(abs_base);
+            let old_len = lc.content_cmd_end - lc.cell_cmd_start;
+            if old_len > 0 {
+                ctx.arena
+                    .display_list
+                    .drain(lc.cell_cmd_start..lc.content_cmd_end);
+                shift_table_command_indices(
+                    lc.content_cmd_end,
+                    old_len,
+                    table_paint_slices,
+                    laid_cells,
+                    pending_rowspans,
+                );
+            }
+            let final_start = ctx.arena.display_list.len();
+            ctx.arena.display_list.extend(assembled);
+            let final_end = ctx.arena.display_list.len();
+            final_start..final_end
+        };
+
+        if let Some((tx, ty)) = td_translate {
+            if final_range.end > final_range.start {
+                translate_subrange(
+                    &mut ctx.arena,
+                    lc.box_slot..lc.content_box_end,
+                    final_range.clone(),
+                    tx,
+                    ty,
+                );
+            } else if lc.is_explicit_cell {
+                translate_subrange(&mut ctx.arena, lc.box_slot..lc.content_box_end, 0..0, tx, ty);
+            }
+            if abs_box_end > abs_box_start {
+                translate_subrange(&mut ctx.arena, abs_box_start..abs_box_end, 0..0, tx, ty);
+            }
+        }
+
+        if final_range.end > final_range.start {
+            table_paint_slices.push((
+                final_range.start,
+                final_range.end,
+                lc.cell_sc_key.0,
+                lc.cell_sc_key.1,
+                lc.cell_order,
+            ));
+        }
+        return;
+    }
+
+    if let Some(ci) = lc.clip_info {
+        let abs_base = ctx.arena.display_list.len();
+        let mut clipped_slices: Vec<(usize, usize, i8, i32, usize)> = lc
+            .cell_local_slices
+            .drain(..)
+            .map(|(s, e, layer, z, order)| {
+                let (el, ez) = if (layer, z) == (0, 0) {
+                    lc.cell_sc_key
+                } else {
+                    (layer, z)
+                };
+                (s, e, el, ez, order)
+            })
+            .collect();
+        let mut has_clipped_abs = false;
+        for (abs_child, sx, sy, order) in lc.abs_children {
+            let c_pos = ctx.styles.box_style(abs_child).position;
+            let c_is_fixed = c_pos == Position::Fixed;
+            if lc.establishes_cb && (!c_is_fixed || lc.has_transform) {
+                let saved_cb = ctx.containing_block;
+                let saved_fcb = ctx.fixed_cb;
+                ctx.containing_block = cell_cb;
+                let child_box_start = ctx.arena.rects.len();
+                let abs_start = ctx.arena.display_list.len();
+                layout_abspos_child(ctx, abs_child, cell_cb, (sx, sy + static_dy));
+                let abs_end = ctx.arena.display_list.len();
+                let child_box_end = ctx.arena.rects.len();
+                if let Some(ec) = eff_clip_opt {
+                    clamp_rects_to_clip(&mut ctx.arena, child_box_start..child_box_end, ec);
+                }
+                if abs_end > abs_start {
+                    let (layer, z) = stacking_key(ctx, abs_child, false);
+                    clipped_slices.push((abs_start, abs_end, layer, z, order));
+                    has_clipped_abs = true;
+                }
+                ctx.containing_block = saved_cb;
+                ctx.fixed_cb = saved_fcb;
+            } else if table_establishes_cb && (!c_is_fixed || table_has_transform) {
+                table_contained_abs.push((abs_child, sx, sy + static_dy, order));
+            } else {
+                table_escaping_abs.push((abs_child, sx, sy + static_dy, c_is_fixed, order));
+            }
+        }
+
+        let old_clip_end = ci.clip_pop_idx + 1;
+        if clipped_slices.is_empty() {
+            let old_len = old_clip_end - ci.clip_cmd_idx;
+            if old_len > 0 {
+                ctx.arena.display_list.drain(ci.clip_cmd_idx..old_clip_end);
+                shift_table_command_indices(
+                    old_clip_end,
+                    old_len,
+                    table_paint_slices,
+                    laid_cells,
+                    pending_rowspans,
+                );
+            }
+        } else {
+            let all_same_key_in_order = !has_clipped_abs
+                && clipped_slices
+                    .windows(2)
+                    .all(|w| (w[0].2, w[0].3) == (w[1].2, w[1].3) && w[0].4 <= w[1].4);
+            if all_same_key_in_order {
+                let (_, _, layer, z, first_order) = clipped_slices[0];
+                table_paint_slices.push((ci.clip_cmd_idx, old_clip_end, layer, z, first_order));
+            } else {
+                clipped_slices.sort_by_key(|&(_, _, layer, z, order)| (layer, z, order));
+                let push_cmd = ctx.arena.display_list[ci.clip_cmd_idx].clone();
+                let pop_cmd = ctx.arena.display_list[ci.clip_pop_idx].clone();
+                let mut runs: Vec<(Vec<DrawCmd>, i8, i32, usize)> = Vec::new();
+                for &(s, e, layer, z, order) in &clipped_slices {
+                    if e <= s {
+                        continue;
+                    }
+                    if let Some((buf, prev_l, prev_z, _)) = runs.last_mut()
+                        && *prev_l == layer
+                        && *prev_z == z
+                    {
+                        buf.extend(ctx.arena.display_list[s..e].iter().cloned());
+                    } else {
+                        let mut buf = Vec::with_capacity((e - s) + 2);
+                        buf.push(push_cmd.clone());
+                        buf.extend(ctx.arena.display_list[s..e].iter().cloned());
+                        runs.push((buf, layer, z, order));
+                    }
+                }
+                for (buf, _, _, _) in &mut runs {
+                    buf.push(pop_cmd.clone());
+                }
+
+                ctx.arena.display_list.truncate(abs_base);
+                let old_len = old_clip_end - ci.clip_cmd_idx;
+                if old_len > 0 {
+                    ctx.arena.display_list.drain(ci.clip_cmd_idx..old_clip_end);
+                    shift_table_command_indices(
+                        old_clip_end,
+                        old_len,
+                        table_paint_slices,
+                        laid_cells,
+                        pending_rowspans,
+                    );
+                }
+                for (buf, layer, z, order) in runs {
+                    let run_start = ctx.arena.display_list.len();
+                    ctx.arena.display_list.extend(buf);
+                    let run_end = ctx.arena.display_list.len();
+                    table_paint_slices.push((run_start, run_end, layer, z, order));
+                }
+            }
+        }
+        return;
+    }
+
+    if !lc.abs_children.is_empty() {
+        for (abs_child, sx, sy, order) in lc.abs_children {
+            let c_pos = ctx.styles.box_style(abs_child).position;
+            let c_is_fixed = c_pos == Position::Fixed;
+            if lc.establishes_cb && (!c_is_fixed || lc.has_transform) {
+                let saved_cb = ctx.containing_block;
+                let saved_fcb = ctx.fixed_cb;
+                ctx.containing_block = cell_cb;
+                if c_is_fixed && lc.has_transform {
+                    ctx.fixed_cb = Some(cell_cb);
+                }
+                let abs_start = ctx.arena.display_list.len();
+                layout_abspos_child(ctx, abs_child, cell_cb, (sx, sy + static_dy));
+                let abs_end = ctx.arena.display_list.len();
+                if abs_end > abs_start {
+                    let (layer, z) = stacking_key(ctx, abs_child, false);
+                    table_paint_slices.push((abs_start, abs_end, layer, z, order));
+                }
+                ctx.containing_block = saved_cb;
+                ctx.fixed_cb = saved_fcb;
+            } else if table_establishes_cb && (!c_is_fixed || table_has_transform) {
+                table_contained_abs.push((abs_child, sx, sy + static_dy, order));
+            } else {
+                table_escaping_abs.push((abs_child, sx, sy + static_dy, c_is_fixed, order));
+            }
+        }
+    }
 }
 
 impl FormattingContext for TableFC {
@@ -60,7 +792,7 @@ impl FormattingContext for TableFC {
         let forced_w = ctx.forced_border_width.take();
         let _forced_h = ctx.forced_border_height.take();
 
-        let style = *ctx.styles.box_style(node);
+        let style = ctx.effective_box_style(node);
         let inh = *ctx.styles.inherited(node);
         let edges = BoxEdges::resolve(&style, constraints.available_width);
 
@@ -96,7 +828,17 @@ impl FormattingContext for TableFC {
         let (col_min, col_max, col_pct) = compute_column_metrics(ctx, &parsed);
         let total_h_spacing = spacing * (parsed.num_cols as f32 + 1.0);
         let sum_min: f32 = col_min.iter().sum();
-        let sum_max: f32 = col_max.iter().sum();
+        let mut sum_max: f32 = col_max.iter().sum();
+        // CSS Tables 3 §3: a caption widens an auto-width table only up to its own
+        // min-content width; its max-content width never does.
+        let caption_min_w = parsed
+            .captions
+            .iter()
+            .map(|&cap| dispatch_measure_intrinsic(ctx, cap).min_content)
+            .fold(0.0f32, f32::max);
+        if caption_min_w > sum_max + total_h_spacing {
+            sum_max = caption_min_w - total_h_spacing;
+        }
 
         // 2. Resolve table outer width and horizontal position (including `margin: 0 auto`).
         let avail_for_table =
@@ -106,16 +848,58 @@ impl FormattingContext for TableFC {
         } else {
             resolve_content_width(&style, &edges, constraints.available_width)
         };
+        let max_c = style
+            .max_width
+            .resolve(constraints.available_width)
+            .map(|raw| match style.box_sizing {
+                BoxSizing::ContentBox => raw,
+                BoxSizing::BorderBox => (raw - edges.horizontal_pb()).max(0.0),
+            })
+            .map(|v| v.max(0.0));
+        let should_clip_table = ctx.should_clip(node);
+        let clip_x_hidden = matches!(style.overflow, Overflow::Hidden)
+            || matches!(style.overflow_x(), Overflow::Hidden);
 
-        let inner_target_w = if let Some(cw) = explicit_content_w {
-            cw.max(sum_min + total_h_spacing)
-        } else {
-            let max_inner = (avail_for_table - edges.horizontal_pb()).max(0.0);
-            let preferred = sum_max + total_h_spacing;
-            if preferred <= max_inner {
-                preferred
+        let max_inner = (avail_for_table - edges.horizontal_pb()).max(0.0);
+        let capped_max_inner = max_c.map(|mc| max_inner.min(mc)).unwrap_or(max_inner);
+        // Fixed layout applies only when the table has a definite width (CSS 2.1 §17.5.2.1).
+        let fixed_layout = style.is_table_layout_fixed() && explicit_content_w.is_some();
+        let fixed_specs = fixed_layout.then(|| {
+            let cw = explicit_content_w.unwrap_or(0.0);
+            fixed_layout_column_widths(ctx, &parsed, (cw - total_h_spacing).max(0.0))
+        });
+        let (inner_target_w, col_target_w, scale_cols) = if let Some((_, used)) = &fixed_specs {
+            let cw = explicit_content_w.unwrap_or(0.0);
+            let w = cw.max(used + total_h_spacing);
+            (w, w, false)
+        } else if let Some(cw) = explicit_content_w {
+            let clamped_cw = max_c.map(|mc| cw.min(mc)).unwrap_or(cw);
+            if should_clip_table || max_c.is_some_and(|mc| mc < sum_min + total_h_spacing) {
+                let col_w = if clip_x_hidden || max_c.is_some() {
+                    clamped_cw
+                } else {
+                    clamped_cw.max(sum_min + total_h_spacing)
+                };
+                (clamped_cw, col_w, clip_x_hidden || max_c.is_some())
             } else {
-                max_inner.max(sum_min + total_h_spacing)
+                let w = clamped_cw.max(sum_min + total_h_spacing);
+                (w, w, false)
+            }
+        } else {
+            let preferred = sum_max + total_h_spacing;
+            if preferred <= capped_max_inner {
+                (preferred, preferred, false)
+            } else if should_clip_table || max_c.is_some_and(|mc| mc < sum_min + total_h_spacing) {
+                let box_w = capped_max_inner.max(0.0);
+                let col_w = if clip_x_hidden || max_c.is_some() {
+                    box_w
+                } else {
+                    box_w.max(sum_min + total_h_spacing)
+                };
+                (box_w, col_w, clip_x_hidden || max_c.is_some())
+            } else {
+                let w = capped_max_inner.max(sum_min + total_h_spacing);
+                (w, w, false)
             }
         };
 
@@ -139,10 +923,19 @@ impl FormattingContext for TableFC {
             constraints.x + edges.margin_left
         };
 
+        let rect_start = ctx.arena.rects.len();
+        let cmd_start = ctx.arena.display_list.len();
+        let creates_sc = ctx.enter_stacking_scope(node, &style);
+        let df_start = ctx.deferred_fixed_len();
         let mut cur_y = constraints.y;
 
         // 3. Lay out any `<caption>` elements above the table grid.
-        for &cap in &parsed.captions {
+        let table_caption_bottom = style.caption_side_bottom();
+        for &cap in parsed
+            .captions
+            .iter()
+            .filter(|&&c| !(table_caption_bottom || ctx.styles.box_style(c).caption_side_bottom()))
+        {
             let cap_out = dispatch_layout(
                 ctx,
                 cap,
@@ -158,12 +951,32 @@ impl FormattingContext for TableFC {
 
         let table_top_y = cur_y;
 
-        // 4. Resolve concrete column widths to fill `inner_target_w - total_h_spacing`.
-        let cols_avail = (inner_target_w - total_h_spacing).max(0.0);
-        let col_widths = resolve_column_widths(&col_min, &col_max, &col_pct, cols_avail);
+        // 4. Resolve concrete column widths to fill `col_target_w - total_h_spacing`.
+        let cols_avail = (col_target_w - total_h_spacing).max(0.0);
+        let col_widths = if let Some((spec, used)) = &fixed_specs {
+            let unset = spec.iter().filter(|w| w.is_none()).count();
+            let share = if unset > 0 {
+                ((cols_avail - used).max(0.0)) / unset as f32
+            } else {
+                0.0
+            };
+            let mut w: Vec<f32> = spec.iter().map(|s| s.unwrap_or(share)).collect();
+            // Specified columns absorb any surplus proportionally when every column is set.
+            if unset == 0 && *used > 0.0 && cols_avail > *used {
+                let extra = cols_avail - used;
+                for c in &mut w {
+                    *c += extra * (*c / used);
+                }
+            }
+            w
+        } else {
+            resolve_column_widths(&col_min, &col_max, &col_pct, cols_avail, scale_cols)
+        };
 
-        // 5. Reserve display list slots for table background and border.
-        let bg_idx = if inh.visibility == Visibility::Visible && !style.background_color.is_transparent()
+        // 5. Reserve display list slots for table background, border, and clip.
+        let bg_idx = if inh.visibility == Visibility::Visible
+            && style.opacity > 0
+            && !style.background_color.is_transparent()
         {
             let idx = ctx.arena.display_list.len();
             ctx.arena.display_list.push(DrawCmd::FillRect {
@@ -177,6 +990,7 @@ impl FormattingContext for TableFC {
         };
 
         let border_idx = if inh.visibility == Visibility::Visible
+            && style.opacity > 0
             && style.has_visible_border()
             && !style.border_color.is_transparent()
         {
@@ -197,6 +1011,19 @@ impl FormattingContext for TableFC {
         } else {
             None
         };
+
+        let child_rect_start = ctx.arena.rects.len();
+        let clip_state = begin_container_clip(
+            ctx,
+            node,
+            &style,
+            &edges,
+            [border_x, table_top_y, border_w, 0.0],
+            None,
+            child_rect_start,
+        );
+        let children_cmd_start = ctx.arena.display_list.len();
+        let mut table_paint_slices: Vec<(usize, usize, i8, i32, usize)> = Vec::new();
 
         // Precompute column X offsets inside table content area.
         let content_x = border_x + edges.left_inset();
@@ -222,12 +1049,36 @@ impl FormattingContext for TableFC {
                     ctx.arena.display_list.push(DrawCmd::FillRect {
                         rect: [cg_x, rows_start_y, cg_w, 0.0],
                         color: apply_opacity(cg.style.background_color, cg.style.opacity),
-                        border_radius: 0,
+                        border_radius: [0; 4],
                     });
+                    let order = ctx.alloc_stack_order();
+                    table_paint_slices.push((idx, idx + 1, 0, 0, order));
                     cg_bg_indices.push(idx);
                 }
             }
         }
+
+        let prev_cb = ctx.containing_block;
+        let prev_fixed_cb = ctx.fixed_cb;
+        let table_establishes_cb = style.establishes_containing_block() || style.has_transform();
+        let est_table_h =
+            resolve_definite_content_height(&style, &edges, constraints.available_height)
+                .map(|ch| ch + edges.padding[BoxStyle::TOP] + edges.padding[BoxStyle::BOTTOM])
+                .unwrap_or(prev_cb[3]);
+        let est_table_cb = [
+            border_x + edges.border[BoxStyle::LEFT],
+            table_top_y + edges.border[BoxStyle::TOP],
+            (border_w - edges.border[BoxStyle::LEFT] - edges.border[BoxStyle::RIGHT]).max(0.0),
+            est_table_h,
+        ];
+        if style.has_transform() {
+            ctx.fixed_cb = Some(est_table_cb);
+        }
+        let active_fixed_cb = ctx.fixed_cb;
+        let mut table_contained_abs: Vec<(NodeId, f32, f32, usize)> = Vec::new();
+        let mut table_escaping_abs: Vec<(NodeId, f32, f32, bool, usize)> = Vec::new();
+
+        let mut pending_rowspans: Vec<PendingRowspanCell> = Vec::new();
 
         for (row_idx, row) in parsed.rows.iter().enumerate() {
             let row_style = row
@@ -248,53 +1099,69 @@ impl FormattingContext for TableFC {
                 ctx.arena.display_list.push(DrawCmd::FillRect {
                     rect: [content_x, row_y, inner_target_w, 0.0],
                     color: apply_opacity(row_style.background_color, row_style.opacity),
-                    border_radius: 0,
+                    border_radius: [0; 4],
                 });
+                let order = ctx.alloc_stack_order();
+                table_paint_slices.push((idx, idx + 1, 0, 0, order));
                 Some(idx)
             } else {
                 None
             };
 
             let mut row_h = row_style.height.to_px_raw().unwrap_or(0.0);
-
-            // Track each cell's display list range & reserved bg/border so we can stretch all
-            // cells in the row to the uniform `row_h` and apply vertical alignment!
-            struct LaidCell {
-                node: NodeId,
-                is_explicit_cell: bool,
-                box_slot: usize,
-                bg_idx: Option<usize>,
-                border_idx: Option<usize>,
-                content_cmd_start: usize,
-                content_cmd_end: usize,
-                content_box_start: usize,
-                content_box_end: usize,
-                cell_x: f32,
-                cell_w: f32,
-                natural_h: f32,
-                valign: VerticalAlign,
-                establishes_cb: bool,
-                border: [f32; 4],
-                abs_children: Vec<(NodeId, f32, f32)>,
-            }
-
-            let mut laid_cells: Vec<LaidCell> = Vec::with_capacity(row.cells.len());
+            let mut laid_cells: std::collections::VecDeque<(LaidCell, usize)> =
+                std::collections::VecDeque::with_capacity(row.cells.len());
 
             for (cell_idx, cell) in row.cells.iter().enumerate() {
-                let c_style = *ctx.styles.box_style(cell.node);
-                let c_inh = *ctx.styles.inherited(cell.node);
+                let (c_style, c_inh, is_explicit_cell, node_opt, pseudo_opt) = match cell.content {
+                    TableCellContent::Node(n) => (
+                        *ctx.styles.box_style(n),
+                        *ctx.styles.inherited(n),
+                        is_table_cell(ctx, n),
+                        Some(n),
+                        None,
+                    ),
+                    TableCellContent::Pseudo { owner, is_before } => {
+                        let p = if is_before {
+                            ctx.styles.before(owner).cloned()
+                        } else {
+                            ctx.styles.after(owner).cloned()
+                        };
+                        let Some(pseudo) = p else {
+                            continue;
+                        };
+                        (pseudo.box_style, pseudo.inherited, false, None, Some(pseudo))
+                    }
+                };
+                let cell_is_sc = node_opt.filter(|_| is_explicit_cell).is_some_and(|cell_node| {
+                    c_style.has_transform()
+                        || c_style.opacity < 255
+                        || (c_style.position != Position::Static
+                            && ctx.styles.z_index(cell_node).is_some())
+                        || matches!(c_style.position, Position::Fixed | Position::Sticky)
+                });
+                let cell_sc_key = node_opt
+                    .filter(|_| is_explicit_cell)
+                    .map(|n| stacking_key(ctx, n, false))
+                    .unwrap_or((0, 0));
+                let cell_order = ctx.alloc_stack_order();
+                let cell_cmd_start = ctx.arena.display_list.len();
                 let c_edges = BoxEdges::resolve(&c_style, inner_target_w);
-                let is_explicit_cell = is_table_cell(ctx, cell.node);
 
                 let c_end = (cell.col_start + cell.colspan).min(parsed.num_cols);
                 let cell_x = col_x[cell.col_start];
                 let cell_w: f32 = col_widths[cell.col_start..c_end].iter().sum::<f32>()
                     + spacing * ((c_end - cell.col_start).saturating_sub(1) as f32);
 
+                let end_row = (row_idx + cell.rowspan.saturating_sub(1))
+                    .min(parsed.rows.len().saturating_sub(1));
+
                 let box_slot = ctx.arena.rects.len();
-                if is_explicit_cell {
+                if let Some(cell_node) = node_opt
+                    && is_explicit_cell
+                {
                     ctx.arena.rects.push([cell_x, row_y, cell_w, 0.0]);
-                    ctx.arena.node_ids.push(cell.node);
+                    ctx.arena.node_ids.push(cell_node);
                 }
 
                 let c_bg_idx = if is_explicit_cell
@@ -342,7 +1209,7 @@ impl FormattingContext for TableFC {
                                     c_widths[BoxStyle::TOP] = cg.style.border_top_px();
                                     c_styles[BoxStyle::TOP] = cg.style.border_style[BoxStyle::TOP];
                                 }
-                                if row_idx + 1 == parsed.rows.len()
+                                if end_row + 1 == parsed.rows.len()
                                     && cg.style.border_bottom_px() > c_widths[BoxStyle::BOTTOM]
                                 {
                                     c_widths[BoxStyle::BOTTOM] = cg.style.border_bottom_px();
@@ -378,43 +1245,43 @@ impl FormattingContext for TableFC {
                                 }
                             }
                         }
-                        if cell_idx > 0 {
-                            let prev_bs = ctx.styles.box_style(row.cells[cell_idx - 1].node).border_style;
-                            if prev_bs[BoxStyle::RIGHT] == css::BorderStyle::Hidden {
-                                c_styles[BoxStyle::LEFT] = css::BorderStyle::None;
-                                c_widths[BoxStyle::LEFT] = 0.0;
-                            }
+                        if cell_idx > 0
+                            && let Some(prev_bs) =
+                                cell_box_style(ctx, row.cells[cell_idx - 1].content)
+                            && prev_bs.border_style[BoxStyle::RIGHT] == css::BorderStyle::Hidden
+                        {
+                            c_styles[BoxStyle::LEFT] = css::BorderStyle::None;
+                            c_widths[BoxStyle::LEFT] = 0.0;
                         }
-                        if cell_idx + 1 < row.cells.len() {
-                            let next_bs = ctx.styles.box_style(row.cells[cell_idx + 1].node).border_style;
-                            if next_bs[BoxStyle::LEFT] == css::BorderStyle::Hidden {
-                                c_styles[BoxStyle::RIGHT] = css::BorderStyle::None;
-                                c_widths[BoxStyle::RIGHT] = 0.0;
-                            }
+                        if cell_idx + 1 < row.cells.len()
+                            && let Some(next_bs) =
+                                cell_box_style(ctx, row.cells[cell_idx + 1].content)
+                            && next_bs.border_style[BoxStyle::LEFT] == css::BorderStyle::Hidden
+                        {
+                            c_styles[BoxStyle::RIGHT] = css::BorderStyle::None;
+                            c_widths[BoxStyle::RIGHT] = 0.0;
                         }
                         if row_idx > 0
                             && let Some(above) = parsed.rows[row_idx - 1]
                                 .cells
                                 .iter()
                                 .find(|c| c.col_start == cell.col_start)
+                            && let Some(above_bs) = cell_box_style(ctx, above.content)
+                            && above_bs.border_style[BoxStyle::BOTTOM] == css::BorderStyle::Hidden
                         {
-                            let above_bs = ctx.styles.box_style(above.node).border_style;
-                            if above_bs[BoxStyle::BOTTOM] == css::BorderStyle::Hidden {
-                                c_styles[BoxStyle::TOP] = css::BorderStyle::None;
-                                c_widths[BoxStyle::TOP] = 0.0;
-                            }
+                            c_styles[BoxStyle::TOP] = css::BorderStyle::None;
+                            c_widths[BoxStyle::TOP] = 0.0;
                         }
-                        if row_idx + 1 < parsed.rows.len()
-                            && let Some(below) = parsed.rows[row_idx + 1]
+                        if end_row + 1 < parsed.rows.len()
+                            && let Some(below) = parsed.rows[end_row + 1]
                                 .cells
                                 .iter()
                                 .find(|c| c.col_start == cell.col_start)
+                            && let Some(below_bs) = cell_box_style(ctx, below.content)
+                            && below_bs.border_style[BoxStyle::TOP] == css::BorderStyle::Hidden
                         {
-                            let below_bs = ctx.styles.box_style(below.node).border_style;
-                            if below_bs[BoxStyle::TOP] == css::BorderStyle::Hidden {
-                                c_styles[BoxStyle::BOTTOM] = css::BorderStyle::None;
-                                c_widths[BoxStyle::BOTTOM] = 0.0;
-                            }
+                            c_styles[BoxStyle::BOTTOM] = css::BorderStyle::None;
+                            c_widths[BoxStyle::BOTTOM] = 0.0;
                         }
                         for side in 0..4 {
                             if c_styles[side] == css::BorderStyle::Hidden {
@@ -436,41 +1303,178 @@ impl FormattingContext for TableFC {
                     None
                 };
 
-                let content_cmd_start = ctx.arena.display_list.len();
-                let content_box_start = ctx.arena.rects.len();
-
-                let mut cell_abs_children: Vec<(NodeId, f32, f32)> = Vec::new();
-                let natural_h = if is_explicit_cell {
-                    let inner_w = (cell_w - c_edges.horizontal_pb()).max(0.0);
-                    let cell_content_y = row_y + c_edges.top_inset();
-                    let cell_children: Vec<NodeId> = ctx.dom.children(cell.node).collect();
-                    let saved_cell_floats = std::mem::take(&mut ctx.active_floats);
-                    let raw_inner_h = layout_block_children_with_abs(
-                        ctx,
-                        &cell_children,
-                        cell_x + c_edges.left_inset(),
-                        cell_content_y,
-                        inner_w,
-                        None,
-                        c_inh.text_align,
-                        &mut cell_abs_children,
-                    );
-                    // Table cells establish an independent BFC and expand to contain floats (CSS 2.1 §10.6.7).
-                    let mut max_float_bottom = cell_content_y + raw_inner_h;
-                    for af in &ctx.active_floats {
-                        max_float_bottom = max_float_bottom.max(af.bottom);
+                let c_outline_idx = if let Some(cell_node) = node_opt
+                    && is_explicit_cell
+                    && c_inh.visibility == Visibility::Visible
+                    && c_style.opacity > 0
+                {
+                    let outline = ctx.styles.outline(cell_node);
+                    if outline.is_visible() && !outline.color.is_transparent() {
+                        let color = apply_opacity(outline.color, c_style.opacity);
+                        if color.a > 0 {
+                            let idx = ctx.arena.display_list.len();
+                            ctx.arena.display_list.push(DrawCmd::OutlineRect {
+                                rect: [cell_x, row_y, cell_w, 0.0],
+                                width: outline.width,
+                                style: outline.style,
+                                color,
+                                offset: outline.offset,
+                                border_radius: c_style.border_radius,
+                            });
+                            Some(idx)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
                     }
-                    let inner_h = (max_float_bottom - cell_content_y).max(0.0);
-                    ctx.active_floats = saved_cell_floats;
-
-                    let explicit_cell_h = c_style.height.to_px_raw().unwrap_or(0.0);
-                    (inner_h + c_edges.vertical_pb()).max(explicit_cell_h)
                 } else {
-                    // Anonymous table-cell wrapping a non-cell element (CSS 2.1 §17.2.1).
-                    let saved_cell_floats = std::mem::take(&mut ctx.active_floats);
-                    let out = dispatch_layout(
+                    None
+                };
+
+                if !cell_is_sc {
+                    if let Some(idx) = c_bg_idx {
+                        let order = ctx.alloc_stack_order();
+                        table_paint_slices.push((
+                            idx,
+                            idx + 1,
+                            cell_sc_key.0,
+                            cell_sc_key.1,
+                            order,
+                        ));
+                    }
+                    if let Some(idx) = c_border_idx {
+                        let order = ctx.alloc_stack_order();
+                        table_paint_slices.push((
+                            idx,
+                            idx + 1,
+                            cell_sc_key.0,
+                            cell_sc_key.1,
+                            order,
+                        ));
+                    }
+                    if let Some(idx) = c_outline_idx {
+                        let order = ctx.alloc_stack_order();
+                        table_paint_slices.push((
+                            idx,
+                            idx + 1,
+                            cell_sc_key.0,
+                            cell_sc_key.1,
+                            order,
+                        ));
+                    }
+                }
+
+                let content_box_start = ctx.arena.rects.len();
+                let clip_state = node_opt.filter(|_| is_explicit_cell).and_then(|cell_node| {
+                    let definite_cell_h = resolve_definite_content_height(&c_style, &c_edges, None);
+                    begin_container_clip(
                         ctx,
-                        cell.node,
+                        cell_node,
+                        &c_style,
+                        &c_edges,
+                        [cell_x, row_y, cell_w, 0.0],
+                        definite_cell_h,
+                        content_box_start,
+                    )
+                });
+                let content_cmd_start = ctx.arena.display_list.len();
+
+                let mut cell_abs_children: Vec<(NodeId, f32, f32, usize)> = Vec::new();
+                let mut cell_local_slices: Vec<(usize, usize, i8, i32, usize)> = Vec::new();
+                let mut cell_sc_deferred: Vec<DeferredFixedEntry> = Vec::new();
+                let natural_h = if let Some(cell_node) = node_opt {
+                    if is_explicit_cell {
+                        let inner_w = (cell_w - c_edges.horizontal_pb()).max(0.0);
+                        let cell_content_y = row_y + c_edges.top_inset();
+                        let cell_children: Vec<NodeId> = ctx.dom.children(cell_node).collect();
+                        let saved_cell_floats = std::mem::take(&mut ctx.active_floats);
+                        let saved_cell_fcb = ctx.fixed_cb;
+                        if cell_is_sc {
+                            let entered = ctx.enter_stacking_scope(cell_node, &c_style);
+                            debug_assert!(entered);
+                            if c_style.has_transform() {
+                                let est_h = resolve_definite_content_height(&c_style, &c_edges, None)
+                                    .map(|ch| {
+                                        ch + c_edges.padding[BoxStyle::TOP]
+                                            + c_edges.padding[BoxStyle::BOTTOM]
+                                    })
+                                    .unwrap_or(prev_cb[3]);
+                                ctx.fixed_cb = Some([
+                                    cell_x + c_edges.border[BoxStyle::LEFT],
+                                    row_y + c_edges.border[BoxStyle::TOP],
+                                    (cell_w
+                                        - c_edges.border[BoxStyle::LEFT]
+                                        - c_edges.border[BoxStyle::RIGHT])
+                                        .max(0.0),
+                                    est_h,
+                                ]);
+                            }
+                        }
+                        let slice_dst = if !cell_is_sc
+                            && cell_sc_key == (0, 0)
+                            && clip_state.is_none()
+                        {
+                            &mut table_paint_slices
+                        } else {
+                            &mut cell_local_slices
+                        };
+                        let raw_inner_h = layout_block_children_with_abs_and_slices(
+                            ctx,
+                            &cell_children,
+                            cell_x + c_edges.left_inset(),
+                            cell_content_y,
+                            inner_w,
+                            None,
+                            c_inh.text_align,
+                            &mut cell_abs_children,
+                            slice_dst,
+                        );
+                        if cell_is_sc {
+                            ctx.fixed_cb = saved_cell_fcb;
+                            cell_sc_deferred = ctx.pop_stacking_scope();
+                        }
+                        // Table cells establish an independent BFC and expand to contain floats (CSS 2.1 §10.6.7).
+                        let mut max_float_bottom = cell_content_y + raw_inner_h;
+                        for af in &ctx.active_floats {
+                            max_float_bottom = max_float_bottom.max(af.bottom);
+                        }
+                        let inner_h = (max_float_bottom - cell_content_y).max(0.0);
+                        ctx.active_floats = saved_cell_floats;
+
+                        let explicit_cell_h = c_style.height.to_px_raw().unwrap_or(0.0);
+                        (inner_h + c_edges.vertical_pb()).max(explicit_cell_h)
+                    } else {
+                        // Anonymous table-cell wrapping a non-cell element (CSS 2.1 §17.2.1).
+                        let saved_cell_floats = std::mem::take(&mut ctx.active_floats);
+                        let (float_x, float_w) = anonymous_cell_float_box(ctx, cell_node, cell_x, cell_w);
+                        ctx.forced_border_width = float_w;
+                        let out = dispatch_layout(
+                            ctx,
+                            cell_node,
+                            LayoutConstraints {
+                                x: float_x,
+                                y: row_y,
+                                available_width: float_w.map_or(cell_w, |w| {
+                                    let e = BoxEdges::resolve(ctx.styles.box_style(cell_node), cell_w);
+                                    w + e.margin_left + e.margin_right
+                                }),
+                                available_height: None,
+                            },
+                        );
+                        ctx.active_floats = saved_cell_floats;
+                        let c_end = ctx.arena.display_list.len();
+                        if c_end > content_cmd_start {
+                            let (layer, z) = stacking_key(ctx, cell_node, false);
+                            table_paint_slices.push((content_cmd_start, c_end, layer, z, cell_order));
+                        }
+                        (out.border_box[3] + out.margin_top + out.margin_bottom).max(0.0)
+                    }
+                } else if let Some(pseudo) = pseudo_opt {
+                    let saved_cell_floats = std::mem::take(&mut ctx.active_floats);
+                    let out = layout_pseudo_box(
+                        ctx,
+                        &pseudo,
                         LayoutConstraints {
                             x: cell_x,
                             y: row_y,
@@ -479,37 +1483,78 @@ impl FormattingContext for TableFC {
                         },
                     );
                     ctx.active_floats = saved_cell_floats;
+                    let c_end = ctx.arena.display_list.len();
+                    if c_end > content_cmd_start {
+                        let (layer, z) = pseudo_stacking_key(&pseudo, false);
+                        table_paint_slices.push((content_cmd_start, c_end, layer, z, cell_order));
+                    }
                     (out.border_box[3] + out.margin_top + out.margin_bottom).max(0.0)
+                } else {
+                    0.0
                 };
 
                 let content_cmd_end = ctx.arena.display_list.len();
                 let content_box_end = ctx.arena.rects.len();
-
-                // Only contribute full height to single-row cells (multi-row spans don't inflate row 1 unnecessarily).
-                if cell.rowspan <= 1 {
-                    row_h = row_h.max(natural_h);
-                } else {
-                    row_h = row_h.max(natural_h / cell.rowspan as f32);
+                let clip_info =
+                    clip_state.map(|cs| close_container_clip_layout(ctx, cs, cell_x + cell_w));
+                if !cell_is_sc && cell_sc_key != (0, 0) && clip_info.is_none() {
+                    for (s, e, layer, z, order) in cell_local_slices.drain(..) {
+                        let (eff_layer, eff_z) = if (layer, z) == (0, 0) {
+                            cell_sc_key
+                        } else {
+                            (layer, z)
+                        };
+                        table_paint_slices.push((s, e, eff_layer, eff_z, order));
+                    }
                 }
 
-                laid_cells.push(LaidCell {
-                    node: cell.node,
-                    is_explicit_cell,
-                    box_slot,
-                    bg_idx: c_bg_idx,
-                    border_idx: c_border_idx,
-                    content_cmd_start,
-                    content_cmd_end,
-                    content_box_start,
-                    content_box_end,
-                    cell_x,
-                    cell_w,
-                    natural_h,
-                    valign: c_style.vertical_align,
-                    establishes_cb: is_explicit_cell && c_style.establishes_containing_block(),
-                    border: c_edges.border,
-                    abs_children: cell_abs_children,
-                });
+                let eff_span = end_row - row_idx + 1;
+                if eff_span <= 1 {
+                    row_h = row_h.max(natural_h);
+                } else {
+                    row_h = row_h.max(natural_h / eff_span as f32);
+                }
+
+                laid_cells.push_back((
+                    LaidCell {
+                        node: node_opt,
+                        is_explicit_cell,
+                        box_slot,
+                        bg_idx: c_bg_idx,
+                        border_idx: c_border_idx,
+                        outline_idx: c_outline_idx,
+                        cell_cmd_start,
+                        content_cmd_start,
+                        content_cmd_end,
+                        content_box_start,
+                        content_box_end,
+                        cell_x,
+                        cell_w,
+                        natural_h,
+                        valign: c_style.vertical_align,
+                        establishes_cb: is_explicit_cell
+                            && (c_style.establishes_containing_block() || c_style.has_transform()),
+                        has_transform: is_explicit_cell && c_style.has_transform(),
+                        cell_is_sc,
+                        cell_opacity: c_style.opacity,
+                        cell_sc_key,
+                        cell_order,
+                        border: c_edges.border,
+                        abs_children: cell_abs_children,
+                        cell_local_slices,
+                        sc_deferred: cell_sc_deferred,
+                        clip_info,
+                    },
+                    end_row,
+                ));
+            }
+
+            // Expand the final spanned row `row_idx` to absorb any `rowspan > 1` deficit.
+            for p in pending_rowspans.iter().filter(|p| p.end_row == row_idx) {
+                let span_h_so_far = (row_y + row_h) - p.start_y;
+                if p.lc.natural_h > span_h_so_far {
+                    row_h += p.lc.natural_h - span_h_so_far;
+                }
             }
 
             // Patch row background height.
@@ -523,78 +1568,62 @@ impl FormattingContext for TableFC {
                     .record_node_rect(row_node, [content_x, row_y, inner_target_w, row_h]);
             }
 
-            // Patch all cell heights to uniform `row_h` and apply vertical alignment offset.
-            for lc in laid_cells {
-                if lc.is_explicit_cell {
-                    let cell_rect = [lc.cell_x, row_y, lc.cell_w, row_h];
-                    ctx.arena.rects[lc.box_slot] = cell_rect;
-                    ctx.arena.record_node_rect(lc.node, cell_rect);
-                }
-
-                if let Some(idx) = lc.bg_idx
-                    && let DrawCmd::FillRect { rect, .. } = &mut ctx.arena.display_list[idx]
-                {
-                    rect[3] = row_h;
-                }
-                if let Some(idx) = lc.border_idx
-                    && let DrawCmd::BorderRect { rect, .. } = &mut ctx.arena.display_list[idx]
-                {
-                    rect[3] = row_h;
-                }
-
-                let extra_v = (row_h - lc.natural_h).max(0.0);
-                let dy = match lc.valign {
-                    VerticalAlign::Top => 0.0,
-                    VerticalAlign::Bottom => extra_v,
-                    VerticalAlign::Middle | VerticalAlign::Baseline => extra_v * 0.5,
-                    _ => 0.0,
-                };
-                if dy > 0.5 {
-                    shift_draw_cmds(
-                        &mut ctx.arena.display_list[lc.content_cmd_start..lc.content_cmd_end],
-                        dy,
+            while let Some((lc, end_row)) = laid_cells.pop_front() {
+                if end_row > row_idx {
+                    pending_rowspans.push(PendingRowspanCell {
+                        lc,
+                        end_row,
+                        start_y: row_y,
+                    });
+                } else {
+                    finalize_table_cell(
+                        ctx,
+                        lc,
+                        row_y,
+                        row_h,
+                        prev_cb,
+                        active_fixed_cb,
+                        est_table_cb,
+                        table_establishes_cb,
+                        style.has_transform(),
+                        &mut table_paint_slices,
+                        &mut table_contained_abs,
+                        &mut table_escaping_abs,
+                        &mut laid_cells,
+                        &mut pending_rowspans,
                     );
-                    for r in &mut ctx.arena.rects[lc.content_box_start..lc.content_box_end] {
-                        r[1] += dy;
-                    }
                 }
+            }
 
-                if !lc.abs_children.is_empty() {
-                    let prev_cb = ctx.containing_block;
-                    let cell_cb = if lc.establishes_cb {
-                        [
-                            lc.cell_x + lc.border[BoxStyle::LEFT],
-                            row_y + lc.border[BoxStyle::TOP],
-                            (lc.cell_w - lc.border[BoxStyle::LEFT] - lc.border[BoxStyle::RIGHT])
-                                .max(0.0),
-                            (row_h - lc.border[BoxStyle::TOP] - lc.border[BoxStyle::BOTTOM])
-                                .max(0.0),
-                        ]
-                    } else {
-                        prev_cb
-                    };
-                    ctx.containing_block = cell_cb;
-                    let static_dy = if dy > 0.5 { dy } else { 0.0 };
-                    for (abs_child, sx, sy) in lc.abs_children {
-                        let c_pos = ctx.styles.box_style(abs_child).position;
-                        let cb = if c_pos == Position::Fixed {
-                            [
-                                0.0,
-                                0.0,
-                                ctx.arena.viewport_width,
-                                ctx.arena.viewport_height,
-                            ]
-                        } else {
-                            cell_cb
-                        };
-                        layout_abspos_child(ctx, abs_child, cb, (sx, sy + static_dy));
-                    }
-                    ctx.containing_block = prev_cb;
+            let mut idx = 0;
+            while idx < pending_rowspans.len() {
+                if pending_rowspans[idx].end_row == row_idx {
+                    let p = pending_rowspans.swap_remove(idx);
+                    let total_spanned_h = (row_y + row_h) - p.start_y;
+                    finalize_table_cell(
+                        ctx,
+                        p.lc,
+                        p.start_y,
+                        total_spanned_h,
+                        prev_cb,
+                        active_fixed_cb,
+                        est_table_cb,
+                        table_establishes_cb,
+                        style.has_transform(),
+                        &mut table_paint_slices,
+                        &mut table_contained_abs,
+                        &mut table_escaping_abs,
+                        &mut laid_cells,
+                        &mut pending_rowspans,
+                    );
+                } else {
+                    idx += 1;
                 }
             }
 
             row_y += row_h + spacing;
         }
+        ctx.fixed_cb = prev_fixed_cb;
 
         let cg_total_h = (row_y - rows_start_y - spacing).max(0.0);
         for idx in cg_bg_indices {
@@ -602,7 +1631,49 @@ impl FormattingContext for TableFC {
                 rect[3] = cg_total_h;
             }
         }
-        let table_border_h = (row_y - table_top_y + edges.padding[2] + edges.border[2]).max(0.0);
+        let auto_table_h = (row_y - table_top_y + edges.padding[2] + edges.border[2]).max(0.0);
+        // CSS 2.1 §17.5.3: a table's `height` (incl. the `height` attribute) is a *minimum*; rows
+        // taller than it grow the table instead of overflowing it onto following content.
+        let auto_content_h = (auto_table_h - edges.vertical_pb()).max(0.0);
+        let final_content_h = resolve_final_content_height(
+            auto_content_h,
+            &style,
+            &edges,
+            constraints.available_height,
+        )
+        .max(auto_content_h);
+        let table_border_h = final_content_h + edges.vertical_pb();
+        let table_cb = [
+            border_x + edges.border[BoxStyle::LEFT],
+            table_top_y + edges.border[BoxStyle::TOP],
+            (border_w - edges.border[BoxStyle::LEFT] - edges.border[BoxStyle::RIGHT]).max(0.0),
+            (table_border_h - edges.border[BoxStyle::TOP] - edges.border[BoxStyle::BOTTOM])
+                .max(0.0),
+        ];
+        if !table_contained_abs.is_empty() {
+            ctx.containing_block = table_cb;
+            if style.has_transform() {
+                ctx.fixed_cb = Some(table_cb);
+            }
+            for (abs_child, sx, sy, order) in table_contained_abs {
+                let (layer, z) = stacking_key(ctx, abs_child, false);
+                let abs_start = ctx.arena.display_list.len();
+                layout_abspos_child(ctx, abs_child, table_cb, (sx, sy));
+                let abs_end = ctx.arena.display_list.len();
+                if abs_end > abs_start {
+                    table_paint_slices.push((abs_start, abs_end, layer, z, order));
+                }
+            }
+            ctx.containing_block = prev_cb;
+            ctx.fixed_cb = prev_fixed_cb;
+        }
+        if !creates_sc {
+            sort_display_list_by_stacking(
+                &mut ctx.arena.display_list,
+                children_cmd_start,
+                &mut table_paint_slices,
+            );
+        }
         if let Some(idx) = bg_idx
             && let DrawCmd::FillRect { rect, .. } = &mut ctx.arena.display_list[idx]
         {
@@ -614,19 +1685,208 @@ impl FormattingContext for TableFC {
             rect[3] = table_border_h;
         }
 
+        let mut bottom_captions_h = 0.0f32;
+        {
+            let mut cap_y = table_top_y + table_border_h;
+            for &cap in parsed
+                .captions
+                .iter()
+                .filter(|&&c| table_caption_bottom || ctx.styles.box_style(c).caption_side_bottom())
+            {
+                let cap_out = dispatch_layout(
+                    ctx,
+                    cap,
+                    LayoutConstraints {
+                        x: border_x,
+                        y: cap_y,
+                        available_width: border_w,
+                        available_height: None,
+                    },
+                );
+                cap_y = cap_out.border_box[1] + cap_out.border_box[3];
+            }
+            bottom_captions_h += cap_y - (table_top_y + table_border_h);
+        }
         let total_border_box = [
             border_x,
             constraints.y,
             border_w,
-            (table_top_y - constraints.y) + table_border_h,
+            (table_top_y - constraints.y) + table_border_h + bottom_captions_h,
         ];
-        ctx.arena.record_node_rect(node, total_border_box);
-        ctx.arena.content_width = ctx.arena.content_width.max(border_x + border_w);
+        let table_box_for_clip = [border_x, table_top_y, border_w, table_border_h];
+        let clip_info =
+            clip_state.map(|state| end_container_clip(ctx, state, &edges, table_box_for_clip));
+        ctx.containing_block = prev_cb;
+        ctx.fixed_cb = prev_fixed_cb;
+
+        // Apply `position: relative` / `position: sticky` visual offset on `<table>` before
+        // laying out escaping fixed/abspos elements.
+        let mut final_border_box = total_border_box;
+        let mut rel_dx = 0.0f32;
+        let mut rel_dy = 0.0f32;
+        if style.position == Position::Relative {
+            let inset = ctx.styles.inset_style(node);
+            if !inset.is_all_auto() {
+                let dx = inset
+                    .left()
+                    .resolve(constraints.available_width)
+                    .or_else(|| {
+                        inset
+                            .right()
+                            .resolve(constraints.available_width)
+                            .map(|r| -r)
+                    })
+                    .unwrap_or(0.0);
+                let dy = inset
+                    .top()
+                    .resolve(constraints.available_height.unwrap_or(0.0))
+                    .or_else(|| {
+                        inset
+                            .bottom()
+                            .resolve(constraints.available_height.unwrap_or(0.0))
+                            .map(|b| -b)
+                    })
+                    .unwrap_or(0.0);
+                if dx != 0.0 || dy != 0.0 {
+                    translate_layout_range(&mut ctx.arena, rect_start, cmd_start, dx, dy);
+                    ctx.shift_deferred_fixed_static_pos(df_start, dx, dy);
+                    final_border_box[0] += dx;
+                    final_border_box[1] += dy;
+                    rel_dx = dx;
+                    rel_dy = dy;
+                }
+            }
+        } else if style.position == Position::Sticky {
+            let (dx, dy) =
+                apply_sticky_offset(ctx, node, rect_start, cmd_start, &mut final_border_box);
+            ctx.shift_deferred_fixed_static_pos(df_start, dx, dy);
+            rel_dx = dx;
+            rel_dy = dy;
+        }
+
+        let mut local_escaping_abs = Vec::new();
+        for (abs_child, sx, sy, c_is_fixed, order) in table_escaping_abs {
+            let shifted_pos = (sx + rel_dx, sy + rel_dy);
+            if c_is_fixed && prev_fixed_cb.is_none() {
+                let (layer, z_index) = stacking_key(ctx, abs_child, false);
+                ctx.push_deferred_fixed(DeferredFixedEntry {
+                    target: DeferredFixedTarget::Node(abs_child),
+                    static_pos: shifted_pos,
+                    layer,
+                    z_index,
+                    order,
+                });
+            } else {
+                local_escaping_abs.push((abs_child, shifted_pos.0, shifted_pos.1, c_is_fixed, order));
+            }
+        }
+
+        let viewport_cb = [0.0, 0.0, ctx.arena.viewport_width, ctx.arena.viewport_height];
+        if creates_sc {
+            let sc_deferred = ctx.pop_stacking_scope();
+            if let Some((clip_cmd_idx, clip_pop_idx)) = clip_info {
+                let mut esc_slices = Vec::new();
+                if !local_escaping_abs.is_empty() || !sc_deferred.is_empty() {
+                    ctx.containing_block = prev_cb;
+                    ctx.fixed_cb = prev_fixed_cb;
+                    for (abs_child, sx, sy, c_is_fixed, order) in local_escaping_abs {
+                        let cb = if c_is_fixed {
+                            prev_fixed_cb.unwrap_or(viewport_cb)
+                        } else {
+                            prev_cb
+                        };
+                        let (layer, z) = stacking_key(ctx, abs_child, false);
+                        let abs_start = ctx.arena.display_list.len();
+                        layout_abspos_child(ctx, abs_child, cb, (sx, sy));
+                        let abs_end = ctx.arena.display_list.len();
+                        if abs_end > abs_start {
+                            esc_slices.push((abs_start, abs_end, layer, z, order));
+                        }
+                    }
+                    for df in sc_deferred {
+                        layout_deferred_fixed_entry(ctx, df, &mut esc_slices);
+                    }
+                }
+                sort_clipped_stacking_context(
+                    &mut ctx.arena.display_list,
+                    clip_cmd_idx,
+                    children_cmd_start,
+                    clip_pop_idx,
+                    &table_paint_slices,
+                    &esc_slices,
+                );
+                if style.opacity > 0 && style.opacity < 255 {
+                    apply_subtree_opacity(&mut ctx.arena.display_list[clip_cmd_idx..], style.opacity);
+                }
+            } else {
+                if !local_escaping_abs.is_empty() || !sc_deferred.is_empty() {
+                    ctx.containing_block = prev_cb;
+                    ctx.fixed_cb = prev_fixed_cb;
+                    for (abs_child, sx, sy, c_is_fixed, order) in local_escaping_abs {
+                        let cb = if c_is_fixed {
+                            prev_fixed_cb.unwrap_or(viewport_cb)
+                        } else {
+                            prev_cb
+                        };
+                        let (layer, z) = stacking_key(ctx, abs_child, false);
+                        let abs_start = ctx.arena.display_list.len();
+                        layout_abspos_child(ctx, abs_child, cb, (sx, sy));
+                        let abs_end = ctx.arena.display_list.len();
+                        if abs_end > abs_start {
+                            table_paint_slices.push((abs_start, abs_end, layer, z, order));
+                        }
+                    }
+                    for df in sc_deferred {
+                        layout_deferred_fixed_entry(ctx, df, &mut table_paint_slices);
+                    }
+                }
+                sort_display_list_by_stacking(
+                    &mut ctx.arena.display_list,
+                    children_cmd_start,
+                    &mut table_paint_slices,
+                );
+                if style.opacity > 0 && style.opacity < 255 {
+                    apply_subtree_opacity(
+                        &mut ctx.arena.display_list[children_cmd_start..],
+                        style.opacity,
+                    );
+                }
+            }
+        } else if !local_escaping_abs.is_empty() {
+            let esc_cmd_start = ctx.arena.display_list.len();
+            let mut esc_slices = Vec::new();
+            ctx.containing_block = prev_cb;
+            ctx.fixed_cb = prev_fixed_cb;
+            for (abs_child, sx, sy, c_is_fixed, order) in local_escaping_abs {
+                let cb = if c_is_fixed {
+                    prev_fixed_cb.unwrap_or(viewport_cb)
+                } else {
+                    prev_cb
+                };
+                let (layer, z) = stacking_key(ctx, abs_child, false);
+                let abs_start = ctx.arena.display_list.len();
+                layout_abspos_child(ctx, abs_child, cb, (sx, sy));
+                let abs_end = ctx.arena.display_list.len();
+                if abs_end > abs_start {
+                    esc_slices.push((abs_start, abs_end, layer, z, order));
+                }
+            }
+            sort_display_list_by_stacking(&mut ctx.arena.display_list, esc_cmd_start, &mut esc_slices);
+        }
+        ctx.containing_block = prev_cb;
+        ctx.fixed_cb = prev_fixed_cb;
+        if style.opacity == 0 {
+            ctx.arena.display_list.truncate(cmd_start);
+        } else {
+            ctx.emit_outline(node, final_border_box);
+        }
+        ctx.arena.record_node_rect(node, final_border_box);
+        ctx.update_content_width(final_border_box[0] + final_border_box[2]);
 
         ctx.active_floats = saved_floats;
 
         LayoutOutput {
-            border_box: total_border_box,
+            border_box: final_border_box,
             margin_top: edges.margin_top,
             margin_bottom: edges.margin_bottom,
         }
@@ -640,10 +1900,15 @@ impl FormattingContext for TableFC {
         let inh = ctx.styles.inherited(node);
         let edges = BoxEdges::resolve(style, 0.0);
         if let Some(px_w) = style.width.to_px_raw() {
-            let outer = px_w + edges.margin_left + edges.margin_right;
+            let cw = match style.box_sizing {
+                BoxSizing::ContentBox => px_w,
+                BoxSizing::BorderBox => (px_w - edges.horizontal_pb()).max(0.0),
+            };
+            let clamped = clamp_intrinsic_sizes(cw, cw, style, &edges);
+            let m = edges.horizontal_pb() + edges.margin_left + edges.margin_right;
             return IntrinsicSizes {
-                min_content: outer,
-                max_content: outer,
+                min_content: (clamped.min_content + m).max(0.0),
+                max_content: (clamped.max_content + m).max(0.0),
             };
         }
 
@@ -655,11 +1920,17 @@ impl FormattingContext for TableFC {
         let parsed = collect_table_structure(ctx, node);
         let (col_min, col_max, _) = compute_column_metrics(ctx, &parsed);
         let h_sp = spacing * (parsed.num_cols as f32 + 1.0);
-        let extra = edges.horizontal_pb() + edges.margin_left + edges.margin_right + h_sp;
+        let clamped = clamp_intrinsic_sizes(
+            col_min.iter().sum::<f32>() + h_sp,
+            col_max.iter().sum::<f32>() + h_sp,
+            style,
+            &edges,
+        );
+        let extra = edges.horizontal_pb() + edges.margin_left + edges.margin_right;
 
         IntrinsicSizes {
-            min_content: col_min.iter().sum::<f32>() + extra,
-            max_content: col_max.iter().sum::<f32>() + extra,
+            min_content: (clamped.min_content + extra).max(0.0),
+            max_content: (clamped.max_content + extra).max(0.0),
         }
     }
 }
@@ -687,7 +1958,7 @@ fn has_centering_ancestor(ctx: &LayoutContext<'_>, node: NodeId) -> bool {
 
 enum RawTableRow {
     Explicit(NodeId),
-    Anonymous(Vec<NodeId>),
+    Anonymous(Vec<TableCellContent>),
 }
 
 fn is_table_cell(ctx: &LayoutContext<'_>, node: NodeId) -> bool {
@@ -695,9 +1966,59 @@ fn is_table_cell(ctx: &LayoutContext<'_>, node: NodeId) -> bool {
         || ctx.styles.box_style(node).display == Display::TableCell
 }
 
+fn cell_box_style(ctx: &LayoutContext<'_>, content: TableCellContent) -> Option<BoxStyle> {
+    match content {
+        TableCellContent::Node(n) => Some(*ctx.styles.box_style(n)),
+        TableCellContent::Pseudo { owner, is_before } => {
+            let p = if is_before {
+                ctx.styles.before(owner)
+            } else {
+                ctx.styles.after(owner)
+            };
+            p.map(|ps| ps.box_style)
+        }
+    }
+}
+
+fn collect_table_level_items(
+    ctx: &LayoutContext<'_>,
+    parent: NodeId,
+    out: &mut Vec<FlattenedItem>,
+    depth: u32,
+) {
+    if depth >= MAX_LAYOUT_DEPTH {
+        return;
+    }
+    for child in ctx.dom.children(parent) {
+        if ctx.dom.kind(child) != NodeKind::Element {
+            continue;
+        }
+        let tag = ctx.dom.tag(child);
+        if tag != TagId::Colgroup && tag != TagId::Col && ctx.is_not_rendered(child) {
+            continue;
+        }
+        if ctx.styles.box_style(child).is_contents() {
+            if let Some(before) = ctx.styles.before(child)
+                && is_pseudo_rendered(before)
+            {
+                out.push(FlattenedItem::PseudoBefore(child));
+            }
+            collect_table_level_items(ctx, child, out, depth + 1);
+            if let Some(after) = ctx.styles.after(child)
+                && is_pseudo_rendered(after)
+            {
+                out.push(FlattenedItem::PseudoAfter(child));
+            }
+        } else {
+            out.push(FlattenedItem::Node(child));
+        }
+    }
+}
+
 fn collect_table_structure(ctx: &LayoutContext<'_>, table: NodeId) -> ParsedTable {
     let mut captions = Vec::new();
     let mut colgroups = Vec::new();
+    let mut col_specs: Vec<(usize, usize, css::CompactLength)> = Vec::new();
     let mut head_rows: Vec<RawTableRow> = Vec::new();
     let mut body_rows: Vec<RawTableRow> = Vec::new();
     let mut foot_rows: Vec<RawTableRow> = Vec::new();
@@ -707,30 +2028,53 @@ fn collect_table_structure(ctx: &LayoutContext<'_>, table: NodeId) -> ParsedTabl
         body_rows.push(RawTableRow::Explicit(table));
     } else {
         let mut col_cursor = 0usize;
-        let mut anon_cells: Vec<NodeId> = Vec::new();
-        let flush_anon = |anon: &mut Vec<NodeId>, out: &mut Vec<RawTableRow>| {
+        let mut anon_cells: Vec<TableCellContent> = Vec::new();
+        let flush_anon = |anon: &mut Vec<TableCellContent>, out: &mut Vec<RawTableRow>| {
             if !anon.is_empty() {
                 out.push(RawTableRow::Anonymous(std::mem::take(anon)));
             }
         };
 
-        for child in ctx.dom.children(table) {
-            if ctx.dom.kind(child) != NodeKind::Element {
-                continue;
-            }
+        let mut table_items = Vec::new();
+        collect_table_level_items(ctx, table, &mut table_items, 0);
+        for item in table_items {
+            let child = match item {
+                FlattenedItem::PseudoBefore(owner) => {
+                    if let Some(bp) = ctx.styles.before(owner)
+                        && is_pseudo_rendered(bp)
+                        && !bp.box_style.is_out_of_flow_positioned()
+                    {
+                        anon_cells.push(TableCellContent::Pseudo {
+                            owner,
+                            is_before: true,
+                        });
+                    }
+                    continue;
+                }
+                FlattenedItem::PseudoAfter(owner) => {
+                    if let Some(ap) = ctx.styles.after(owner)
+                        && is_pseudo_rendered(ap)
+                        && !ap.box_style.is_out_of_flow_positioned()
+                    {
+                        anon_cells.push(TableCellContent::Pseudo {
+                            owner,
+                            is_before: false,
+                        });
+                    }
+                    continue;
+                }
+                FlattenedItem::Node(c) => c,
+            };
             let tag = ctx.dom.tag(child);
-            if tag != TagId::Colgroup && tag != TagId::Col && ctx.is_not_rendered(child) {
-                continue;
-            }
             let c_style = ctx.styles.box_style(child);
             let disp = c_style.display;
             if is_table_cell(ctx, child) {
-                anon_cells.push(child);
+                anon_cells.push(TableCellContent::Node(child));
                 continue;
             }
             flush_anon(&mut anon_cells, &mut body_rows);
             match tag {
-                TagId::Caption => captions.push(child),
+                _ if tag == TagId::Caption || c_style.is_table_caption() => captions.push(child),
                 TagId::Colgroup => {
                     let mut cols_in_group = 0;
                     for gc in ctx.dom.children(child) {
@@ -741,6 +2085,11 @@ fn collect_table_structure(ctx: &LayoutContext<'_>, table: NodeId) -> ParsedTabl
                                 .and_then(|s| s.parse::<usize>().ok())
                                 .unwrap_or(1)
                                 .max(1);
+                            col_specs.push((
+                                col_cursor + cols_in_group,
+                                span,
+                                ctx.styles.box_style(gc).width,
+                            ));
                             cols_in_group += span;
                         }
                     }
@@ -751,6 +2100,11 @@ fn collect_table_structure(ctx: &LayoutContext<'_>, table: NodeId) -> ParsedTabl
                             .and_then(|s| s.parse::<usize>().ok())
                             .unwrap_or(1)
                             .max(1);
+                    }
+                    if ctx.dom.children(child).all(|gc| {
+                        !(ctx.dom.kind(gc) == NodeKind::Element && ctx.dom.tag(gc) == TagId::Col)
+                    }) {
+                        col_specs.push((col_cursor, cols_in_group, c_style.width));
                     }
                     colgroups.push(ColGroupInfo {
                         start_col: col_cursor,
@@ -766,6 +2120,7 @@ fn collect_table_structure(ctx: &LayoutContext<'_>, table: NodeId) -> ParsedTabl
                         .and_then(|s| s.parse::<usize>().ok())
                         .unwrap_or(1)
                         .max(1);
+                    col_specs.push((col_cursor, span, c_style.width));
                     colgroups.push(ColGroupInfo {
                         start_col: col_cursor,
                         num_cols: span,
@@ -787,7 +2142,9 @@ fn collect_table_structure(ctx: &LayoutContext<'_>, table: NodeId) -> ParsedTabl
                     collect_rows_from(ctx, child, &mut body_rows)
                 }
                 _ if disp == Display::TableRow => body_rows.push(RawTableRow::Explicit(child)),
-                _ if !c_style.is_out_of_flow_positioned() => anon_cells.push(child),
+                _ if !c_style.is_out_of_flow_positioned() => {
+                    anon_cells.push(TableCellContent::Node(child));
+                }
                 _ => {}
             }
         }
@@ -808,35 +2165,93 @@ fn collect_table_structure(ctx: &LayoutContext<'_>, table: NodeId) -> ParsedTabl
         let mut cells = Vec::new();
         let mut col = 0usize;
 
-        let (row_node_opt, cell_candidates): (Option<NodeId>, Vec<NodeId>) = match raw_row {
-            RawTableRow::Explicit(row_node) => (Some(row_node), ctx.dom.children(row_node).collect()),
+        let (row_node_opt, cell_candidates): (Option<NodeId>, Vec<TableCellContent>) = match raw_row
+        {
+            RawTableRow::Explicit(row_node) => {
+                let mut flat = Vec::new();
+                collect_flattened_items(ctx, row_node, &mut flat, 0);
+                let mut candidates = Vec::with_capacity(flat.len() + 2);
+                if let Some(bp) = ctx.styles.before(row_node)
+                    && is_pseudo_rendered(bp)
+                    && !bp.box_style.is_out_of_flow_positioned()
+                {
+                    candidates.push(TableCellContent::Pseudo {
+                        owner: row_node,
+                        is_before: true,
+                    });
+                }
+                for item in flat {
+                    match item {
+                        FlattenedItem::Node(n) => candidates.push(TableCellContent::Node(n)),
+                        FlattenedItem::PseudoBefore(owner) => {
+                            if let Some(bp) = ctx.styles.before(owner)
+                                && is_pseudo_rendered(bp)
+                                && !bp.box_style.is_out_of_flow_positioned()
+                            {
+                                candidates.push(TableCellContent::Pseudo {
+                                    owner,
+                                    is_before: true,
+                                });
+                            }
+                        }
+                        FlattenedItem::PseudoAfter(owner) => {
+                            if let Some(ap) = ctx.styles.after(owner)
+                                && is_pseudo_rendered(ap)
+                                && !ap.box_style.is_out_of_flow_positioned()
+                            {
+                                candidates.push(TableCellContent::Pseudo {
+                                    owner,
+                                    is_before: false,
+                                });
+                            }
+                        }
+                    }
+                }
+                if let Some(ap) = ctx.styles.after(row_node)
+                    && is_pseudo_rendered(ap)
+                    && !ap.box_style.is_out_of_flow_positioned()
+                {
+                    candidates.push(TableCellContent::Pseudo {
+                        owner: row_node,
+                        is_before: false,
+                    });
+                }
+                (Some(row_node), candidates)
+            }
             RawTableRow::Anonymous(direct_cells) => (None, direct_cells),
         };
 
-        for cell_node in cell_candidates {
-            if ctx.is_not_rendered(cell_node) || ctx.dom.kind(cell_node) != NodeKind::Element {
-                continue;
-            }
-            if ctx.styles.box_style(cell_node).is_out_of_flow_positioned() {
-                continue;
-            }
+        for content in cell_candidates {
+            let (colspan, rowspan) = match content {
+                TableCellContent::Node(cell_node) => {
+                    if ctx.is_not_rendered(cell_node)
+                        || ctx.dom.kind(cell_node) != NodeKind::Element
+                    {
+                        continue;
+                    }
+                    if ctx.styles.box_style(cell_node).is_out_of_flow_positioned() {
+                        continue;
+                    }
+                    let cs = ctx
+                        .dom
+                        .attr_colspan(cell_node)
+                        .and_then(|s| s.trim().parse::<usize>().ok())
+                        .unwrap_or(1)
+                        .clamp(1, 64);
+                    let rs = ctx
+                        .dom
+                        .attr_rowspan(cell_node)
+                        .and_then(|s| s.trim().parse::<usize>().ok())
+                        .unwrap_or(1)
+                        .clamp(1, 64);
+                    (cs, rs)
+                }
+                TableCellContent::Pseudo { .. } => (1, 1),
+            };
 
             while col < occupied.len() && occupied[col] > 0 {
                 col += 1;
             }
-
-            let colspan = ctx
-                .dom
-                .attr_colspan(cell_node)
-                .and_then(|s| s.trim().parse::<usize>().ok())
-                .unwrap_or(1)
-                .clamp(1, 64);
-            let rowspan = ctx
-                .dom
-                .attr_rowspan(cell_node)
-                .and_then(|s| s.trim().parse::<usize>().ok())
-                .unwrap_or(1)
-                .clamp(1, 64);
 
             let end_col = col + colspan;
             if occupied.len() < end_col {
@@ -849,7 +2264,7 @@ fn collect_table_structure(ctx: &LayoutContext<'_>, table: NodeId) -> ParsedTabl
             }
 
             cells.push(TableCellInfo {
-                node: cell_node,
+                content,
                 col_start: col,
                 colspan,
                 rowspan,
@@ -871,6 +2286,7 @@ fn collect_table_structure(ctx: &LayoutContext<'_>, table: NodeId) -> ParsedTabl
 
     ParsedTable {
         captions,
+        col_specs,
         colgroups,
         rows,
         num_cols,
@@ -878,13 +2294,42 @@ fn collect_table_structure(ctx: &LayoutContext<'_>, table: NodeId) -> ParsedTabl
 }
 
 fn collect_rows_from(ctx: &LayoutContext<'_>, group: NodeId, out: &mut Vec<RawTableRow>) {
-    let mut anon_cells: Vec<NodeId> = Vec::new();
-    for child in ctx.dom.children(group) {
+    let mut anon_cells: Vec<TableCellContent> = Vec::new();
+    let mut flat = Vec::new();
+    collect_flattened_items(ctx, group, &mut flat, 0);
+    for item in flat {
+        let child = match item {
+            FlattenedItem::PseudoBefore(owner) => {
+                if let Some(bp) = ctx.styles.before(owner)
+                    && is_pseudo_rendered(bp)
+                    && !bp.box_style.is_out_of_flow_positioned()
+                {
+                    anon_cells.push(TableCellContent::Pseudo {
+                        owner,
+                        is_before: true,
+                    });
+                }
+                continue;
+            }
+            FlattenedItem::PseudoAfter(owner) => {
+                if let Some(ap) = ctx.styles.after(owner)
+                    && is_pseudo_rendered(ap)
+                    && !ap.box_style.is_out_of_flow_positioned()
+                {
+                    anon_cells.push(TableCellContent::Pseudo {
+                        owner,
+                        is_before: false,
+                    });
+                }
+                continue;
+            }
+            FlattenedItem::Node(c) => c,
+        };
         if ctx.is_not_rendered(child) || ctx.dom.kind(child) != NodeKind::Element {
             continue;
         }
         if is_table_cell(ctx, child) {
-            anon_cells.push(child);
+            anon_cells.push(TableCellContent::Node(child));
             continue;
         }
         if !anon_cells.is_empty() {
@@ -897,6 +2342,32 @@ fn collect_rows_from(ctx: &LayoutContext<'_>, group: NodeId, out: &mut Vec<RawTa
     }
     if !anon_cells.is_empty() {
         out.push(RawTableRow::Anonymous(anon_cells));
+    }
+}
+
+fn measure_cell_intrinsic(
+    ctx: &LayoutContext<'_>,
+    content: TableCellContent,
+) -> (Option<f32>, IntrinsicSizes) {
+    match content {
+        TableCellContent::Node(n) => {
+            let pct = ctx.styles.box_style(n).width.to_percent_raw();
+            (pct, dispatch_measure_intrinsic(ctx, n))
+        }
+        TableCellContent::Pseudo { owner, is_before } => {
+            let p = if is_before {
+                ctx.styles.before(owner)
+            } else {
+                ctx.styles.after(owner)
+            };
+            match p {
+                Some(ps) => (
+                    ps.box_style.width.to_percent_raw(),
+                    measure_pseudo_intrinsic(ctx, ps),
+                ),
+                None => (None, IntrinsicSizes::default()),
+            }
+        }
     }
 }
 
@@ -916,11 +2387,10 @@ fn compute_column_metrics(
                 continue;
             }
             let c = cell.col_start;
-            let style = ctx.styles.box_style(cell.node);
-            if let Some(pct) = style.width.to_percent_raw() {
+            let (pct_opt, intr) = measure_cell_intrinsic(ctx, cell.content);
+            if let Some(pct) = pct_opt {
                 col_pct[c] = Some(col_pct[c].unwrap_or(0.0).max(pct.clamp(0.0, 100.0)));
             }
-            let intr = dispatch_measure_intrinsic(ctx, cell.node);
             col_min[c] = col_min[c].max(intr.min_content);
             col_max[c] = col_max[c].max(intr.max_content);
         }
@@ -938,7 +2408,7 @@ fn compute_column_metrics(
             if span == 0 {
                 continue;
             }
-            let intr = dispatch_measure_intrinsic(ctx, cell.node);
+            let (_, intr) = measure_cell_intrinsic(ctx, cell.content);
             let cur_min: f32 = col_min[start..end].iter().sum();
             if intr.min_content > cur_min {
                 let extra = (intr.min_content - cur_min) / span as f32;
@@ -965,11 +2435,54 @@ fn compute_column_metrics(
     (col_min, col_max, col_pct)
 }
 
+/// CSS 2.1 §17.5.2.1 fixed table layout: column widths from `<col>` / first-row cell `width`s;
+/// columns without one share the remaining table width equally. Percentages resolve against
+/// `table_w` (the sum of columns, excluding spacing).
+fn fixed_layout_column_widths(
+    ctx: &LayoutContext<'_>,
+    parsed: &ParsedTable,
+    table_w: f32,
+) -> (Vec<Option<f32>>, f32) {
+    let n = parsed.num_cols;
+    let mut spec: Vec<Option<f32>> = vec![None; n];
+    let resolve = |l: css::CompactLength| -> Option<f32> {
+        l.to_px_raw().or_else(|| l.to_percent_raw().map(|p| table_w * p / 100.0))
+    };
+    for &(start, span, w) in &parsed.col_specs {
+        if let Some(px) = resolve(w) {
+            for c in start..(start + span).min(n) {
+                spec[c] = Some(px.max(0.0));
+            }
+        }
+    }
+    if let Some(first) = parsed.rows.first() {
+        for cell in &first.cells {
+            let TableCellContent::Node(node) = cell.content else { continue };
+            let cs = ctx.styles.box_style(node);
+            let Some(w) = resolve(cs.width) else { continue };
+            let pb = BoxEdges::resolve(cs, table_w).horizontal_pb();
+            let total = match cs.box_sizing {
+                BoxSizing::ContentBox => w + pb,
+                BoxSizing::BorderBox => w.max(pb),
+            };
+            let span = cell.colspan.max(1);
+            for c in cell.col_start..(cell.col_start + span).min(n) {
+                if spec[c].is_none() {
+                    spec[c] = Some(total / span as f32);
+                }
+            }
+        }
+    }
+    let used: f32 = spec.iter().flatten().sum();
+    (spec, used)
+}
+
 fn resolve_column_widths(
     col_min: &[f32],
     col_max: &[f32],
     col_pct: &[Option<f32>],
     avail: f32,
+    scale_when_constrained: bool,
 ) -> Vec<f32> {
     let n = col_min.len();
     if n == 0 {
@@ -991,6 +2504,10 @@ fn resolve_column_widths(
     if avail <= sum_min || sum_min <= 0.0 && sum_max <= 0.0 {
         if sum_min <= 0.0 && avail > 0.0 {
             return vec![avail / n as f32; n];
+        }
+        if scale_when_constrained && sum_min > 0.0 && avail >= 0.0 {
+            let scale = avail / sum_min;
+            return col_min.iter().map(|&m| m * scale).collect();
         }
         return col_min.to_vec();
     }
@@ -1019,12 +2536,22 @@ fn resolve_column_widths(
         .collect()
 }
 
+#[allow(dead_code)]
 fn shift_draw_cmds(cmds: &mut [DrawCmd], dy: f32) {
+    let mut fixed_depth: u32 = 0;
     for cmd in cmds {
         match cmd {
+            DrawCmd::PushFixedLayer => {
+                fixed_depth += 1;
+            }
+            DrawCmd::PopFixedLayer => {
+                fixed_depth = fixed_depth.saturating_sub(1);
+            }
+            _ if fixed_depth > 0 => {}
             DrawCmd::FillRect { rect, .. }
             | DrawCmd::BackgroundImage { rect, .. }
             | DrawCmd::BorderRect { rect, .. }
+            | DrawCmd::OutlineRect { rect, .. }
             | DrawCmd::DrawImage { rect, .. }
             | DrawCmd::DrawSvg { rect, .. }
             | DrawCmd::PushClip { rect }

@@ -6,11 +6,17 @@ use compat_audit::{
     CorpusAudit, audit_page, render_json_report, render_markdown_report,
 };
 use net::NetClient;
-use paint::{GlyphCache, save_png};
+use paint::{
+    ClipRect, Framebuffer, GlyphCache, PaintOptions, PaintProfile, ScaledImageCache,
+    paint_display_list_profiled, save_png,
+};
 
 use crate::pipeline::{load_url, load_url_cached, render_to_framebuffer};
 use crate::prefetch::PrefetchCache;
-use crate::reftest::{REFTEST_DEFAULT_HEIGHT, REFTEST_DEFAULT_WIDTH, run_reftest_suite};
+use crate::reftest::{
+    REFTEST_DEFAULT_HEIGHT, REFTEST_DEFAULT_WIDTH, ReftestOptions, run_reftest_suite,
+    run_reftest_worker,
+};
 use crate::template::{TemplateEngine, format_debug_report};
 
 pub const DEFAULT_WIDTH: u32 = 1280;
@@ -30,6 +36,13 @@ pub enum CliMode {
         url: String,
         width: u32,
         height: u32,
+    },
+    ProfileScroll {
+        url: String,
+        width: u32,
+        height: u32,
+        step_px: f32,
+        no_blit: bool,
     },
     Audit {
         url: String,
@@ -52,9 +65,12 @@ pub enum CliMode {
     },
     Reftest {
         dir: PathBuf,
+        opts: ReftestOptions,
+    },
+    /// Internal: one isolated reftest worker process (driven over stdin/stdout by `--reftest`).
+    ReftestWorker {
         width: u32,
         height: u32,
-        filter: Option<String>,
         save_diffs: Option<PathBuf>,
     },
     Window {
@@ -101,9 +117,17 @@ where
     let mut debug_template = std::env::var_os("PBROWSER_DEBUG_TEMPLATE").is_some();
     let mut screenshot: Option<(String, PathBuf)> = None;
     let mut bench_url: Option<String> = None;
+    let mut profile_scroll_url: Option<String> = None;
+    let mut step_px: f32 = 120.0;
+    let mut no_blit = false;
     let mut bench_template_urls: Vec<String> = Vec::new();
     let mut reftest_dir: Option<PathBuf> = None;
     let mut reftest_filter: Option<String> = None;
+    let mut reftest_worker = false;
+    let mut expectations: Option<PathBuf> = None;
+    let mut update_expectations = false;
+    let mut jobs: usize = 0;
+    let mut timeout_ms: u64 = 0;
     let mut audit_url: Option<String> = None;
     let mut audit_corpus: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
@@ -158,6 +182,24 @@ where
                     .ok_or_else(|| "--reftest requires <dir>".to_string())?;
                 reftest_dir = Some(PathBuf::from(dir));
             }
+            "--reftest-worker" => reftest_worker = true,
+            "--update-expectations" => update_expectations = true,
+            "--expectations" => {
+                let p = iter
+                    .next()
+                    .ok_or_else(|| "--expectations requires <file>".to_string())?;
+                expectations = Some(PathBuf::from(p));
+            }
+            "--jobs" | "-j" => {
+                let v = iter.next().ok_or_else(|| "--jobs requires <n>".to_string())?;
+                jobs = v.parse().map_err(|_| format!("invalid --jobs value: {v}"))?;
+            }
+            "--timeout-ms" => {
+                let v = iter
+                    .next()
+                    .ok_or_else(|| "--timeout-ms requires <ms>".to_string())?;
+                timeout_ms = v.parse().map_err(|_| format!("invalid --timeout-ms value: {v}"))?;
+            }
             "--filter" => {
                 let f = iter
                     .next()
@@ -178,6 +220,24 @@ where
                     .next()
                     .ok_or_else(|| "--bench requires <url>".to_string())?;
                 bench_url = Some(normalize_url(&url));
+            }
+            "--profile-scroll" => {
+                let url = iter
+                    .next()
+                    .ok_or_else(|| "--profile-scroll requires <url>".to_string())?;
+                profile_scroll_url = Some(normalize_url(&url));
+            }
+            "--step-px" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "--step-px requires a pixel value".to_string())?;
+                step_px = val
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid --step-px value: {val}"))?
+                    .clamp(1.0, 4096.0);
+            }
+            "--no-blit" => {
+                no_blit = true;
             }
             "--audit" => {
                 let url = iter
@@ -216,18 +276,35 @@ where
         }
     }
 
-    if let Some(dir) = reftest_dir {
-        let (rw, rh) = if explicit_size {
-            (width, height)
-        } else {
-            (REFTEST_DEFAULT_WIDTH, REFTEST_DEFAULT_HEIGHT)
-        };
-        return Ok(CliMode::Reftest {
-            dir,
+    let (rw, rh) = if explicit_size {
+        (width, height)
+    } else {
+        (REFTEST_DEFAULT_WIDTH, REFTEST_DEFAULT_HEIGHT)
+    };
+    if reftest_worker {
+        return Ok(CliMode::ReftestWorker {
             width: rw,
             height: rh,
-            filter: reftest_filter,
             save_diffs: out_path,
+        });
+    }
+    if let Some(dir) = reftest_dir {
+        if update_expectations && expectations.is_none() {
+            return Err("--update-expectations requires --expectations <file>".into());
+        }
+        return Ok(CliMode::Reftest {
+            dir,
+            opts: ReftestOptions {
+                width: rw,
+                height: rh,
+                filter: reftest_filter,
+                save_diffs: out_path,
+                json_out: json_path,
+                expectations,
+                update_expectations,
+                jobs,
+                timeout_ms,
+            },
         });
     }
     if !bench_template_urls.is_empty() {
@@ -245,6 +322,15 @@ where
             width,
             height,
             full_page,
+        });
+    }
+    if let Some(url) = profile_scroll_url {
+        return Ok(CliMode::ProfileScroll {
+            url,
+            width,
+            height,
+            step_px,
+            no_blit,
         });
     }
     if let Some(url) = bench_url {
@@ -285,8 +371,10 @@ pub fn print_usage() {
          \tpbrowser [URL] [--width PX] [--height PX] [--debug-prefetch] [--debug-template]\n\
          \tpbrowser --screenshot <URL> <OUT.PNG> [--width PX] [--height PX] [--full-page]\n\
          \tpbrowser --bench <URL> [--width PX] [--height PX]\n\
+         \tpbrowser --profile-scroll <URL> [--width PX] [--height PX] [--step-px PX] [--no-blit]\n\
          \tpbrowser --bench-template <URL1> <URL2> [URL3 ...] [--width PX] [--height PX]\n\
-         \tpbrowser --reftest <DIR> [--filter SUBSTR] [--out DIFF_DIR] [--width PX] [--height PX]\n\
+         \tpbrowser --reftest <DIR> [--filter SUBSTR] [--out DIFF_DIR] [--json RESULTS.JSON]\n\
+         \t         [--expectations FILE [--update-expectations]] [--jobs N] [--timeout-ms MS]\n\
          \tpbrowser --audit <URL> [--out REPORT.MD] [--json REPORT.JSON] [--width PX] [--height PX]\n\
          \tpbrowser --audit-corpus <CORPUS.TXT> [--out REPORT.MD] [--json REPORT.JSON] [--width PX] [--height PX]\n"
     );
@@ -340,14 +428,304 @@ pub fn run_bench(url: &str, width: u32, height: u32) -> Result<(), String> {
     Ok(())
 }
 
-pub fn run_reftest(
-    dir: &std::path::Path,
+pub fn run_profile_scroll(
+    url: &str,
     width: u32,
     height: u32,
-    filter: Option<&str>,
+    step_px: f32,
+    no_blit: bool,
+) -> Result<(), String> {
+    let client = NetClient::new();
+    let page = load_url(&client, url, width, height)?;
+    let fonts = layout::FontSet::global();
+    let mut glyph_cache = GlyphCache::new();
+    let mut scaled_images = ScaledImageCache::new();
+    let mut fb = Framebuffer::new(width, height, [255, 255, 255, 255]);
+    let vp_clip = ClipRect::new(0, 0, width as i32, height as i32);
+
+    let fixed_bounds = paint::fixed_layer_bounds(&page.layout, width as f32);
+    let has_fixed_layers = !fixed_bounds.is_empty();
+    let can_scroll_blit = !no_blit;
+    let max_scroll = (page.layout.content_height - height as f32).max(0.0);
+
+    // Build scroll sequence: initial frame (0.0), top -> bottom, bottom -> top.
+    let mut steps: Vec<(&'static str, f32)> = Vec::new();
+    steps.push(("init", 0.0));
+    if max_scroll > 0.0 {
+        let mut y = step_px;
+        while y < max_scroll {
+            steps.push(("down", y));
+            y += step_px;
+        }
+        steps.push(("down", max_scroll));
+        let mut y = (max_scroll - step_px).max(0.0);
+        while y > 0.0 {
+            steps.push(("up", y));
+            y -= step_px;
+        }
+        steps.push(("up", 0.0));
+    } else {
+        steps.push(("idle", 0.0));
+    }
+
+    #[derive(Clone)]
+    struct FrameSample {
+        idx: usize,
+        dir: &'static str,
+        scroll_y: f32,
+        ms: f64,
+        blitted: bool,
+        slow_cmds: Vec<paint::SlowCmdSample>,
+    }
+
+    let mut samples: Vec<FrameSample> = Vec::with_capacity(steps.len());
+    let mut agg_profile = PaintProfile::default();
+    let mut last_sy: Option<f32> = None;
+    let mut blit_mismatches = 0usize;
+
+    for (idx, (dir, raw_sy)) in steps.iter().enumerate() {
+        let cur_sy = raw_sy.round();
+        let mut frame_prof = PaintProfile::default();
+        let t0 = std::time::Instant::now();
+        let mut blitted = false;
+
+        if can_scroll_blit && let Some(prev_sy) = last_sy {
+            let delta = cur_sy as i32 - prev_sy as i32;
+            if delta != 0 && delta.abs() < height as i32 {
+                fb.scroll_vertical(vp_clip, delta);
+                let strip_clip = if delta > 0 {
+                    ClipRect::new(0, vp_clip.y1 - delta, width as i32, vp_clip.y1)
+                } else {
+                    ClipRect::new(0, vp_clip.y0, width as i32, vp_clip.y0 - delta)
+                };
+                paint_display_list_profiled(
+                    &mut fb,
+                    &page.layout,
+                    fonts,
+                    &page.resources.images,
+                    &mut glyph_cache,
+                    &mut scaled_images,
+                    PaintOptions {
+                        scroll_x: 0.0,
+                        scroll_y: cur_sy,
+                        viewport_offset_x: 0.0,
+                        viewport_offset_y: 0.0,
+                        viewport_clip: Some(strip_clip),
+                        focused_rect: None,
+                    },
+                    &mut frame_prof,
+                );
+                for region in paint::fixed_repaint_regions(&fixed_bounds, delta, 0, vp_clip) {
+                    paint_display_list_profiled(
+                        &mut fb,
+                        &page.layout,
+                        fonts,
+                        &page.resources.images,
+                        &mut glyph_cache,
+                        &mut scaled_images,
+                        PaintOptions {
+                            scroll_x: 0.0,
+                            scroll_y: cur_sy,
+                            viewport_offset_x: 0.0,
+                            viewport_offset_y: 0.0,
+                            viewport_clip: Some(region),
+                            focused_rect: None,
+                        },
+                        &mut frame_prof,
+                    );
+                }
+                blitted = true;
+            }
+        }
+
+        if !blitted {
+            paint_display_list_profiled(
+                &mut fb,
+                &page.layout,
+                fonts,
+                &page.resources.images,
+                &mut glyph_cache,
+                &mut scaled_images,
+                PaintOptions {
+                    scroll_x: 0.0,
+                    scroll_y: cur_sy,
+                    viewport_offset_x: 0.0,
+                    viewport_offset_y: 0.0,
+                    viewport_clip: Some(vp_clip),
+                    focused_rect: None,
+                },
+                &mut frame_prof,
+            );
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        last_sy = if can_scroll_blit { Some(cur_sy) } else { None };
+
+        // `PBROWSER_VERIFY_BLIT=1`: every frame must equal a from-scratch repaint with chunk
+        // skipping disabled (covers both scroll-blit and off-screen skipping).
+        if std::env::var_os("PBROWSER_VERIFY_BLIT").is_some() {
+            paint::set_chunk_skipping(false);
+            let mut reference = Framebuffer::new(width, height, [255, 255, 255, 255]);
+            paint_display_list_profiled(
+                &mut reference,
+                &page.layout,
+                fonts,
+                &page.resources.images,
+                &mut glyph_cache,
+                &mut scaled_images,
+                PaintOptions {
+                    scroll_x: 0.0,
+                    scroll_y: cur_sy,
+                    viewport_offset_x: 0.0,
+                    viewport_offset_y: 0.0,
+                    viewport_clip: Some(vp_clip),
+                    focused_rect: None,
+                },
+                &mut PaintProfile::default(),
+            );
+            paint::set_chunk_skipping(true);
+            if reference.pixels != fb.pixels {
+                blit_mismatches += 1;
+                let w = width as usize;
+                let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+                for (i, (a, b)) in reference.pixels.iter().zip(&fb.pixels).enumerate() {
+                    if a != b {
+                        let (x, y) = (i % w, i / w);
+                        (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+                    }
+                }
+                eprintln!(
+                    "blit mismatch at scroll_y={cur_sy} (frame {idx}) diff bbox x={x0}..{x1} y={y0}..{y1}"
+                );
+            }
+        }
+
+        if idx > 0 {
+            agg_profile.merge(&frame_prof);
+            samples.push(FrameSample {
+                idx,
+                dir,
+                scroll_y: cur_sy,
+                ms: elapsed_ms,
+                blitted,
+                slow_cmds: frame_prof.slow_cmds,
+            });
+        } else {
+            println!(
+                "init_frame_ms={:.3} (cold cache) | url={} | parse={}us style={}us layout={}us | content_height={:.0} | display_cmds={} | has_fixed_layers={} | scroll_blit={}",
+                elapsed_ms,
+                page.resources.final_url,
+                page.timings.parse_us,
+                page.timings.style_us,
+                page.timings.layout_us,
+                page.layout.content_height,
+                page.layout.display_list.len(),
+                has_fixed_layers,
+                can_scroll_blit,
+            );
+        }
+    }
+
+    let mut times: Vec<f64> = samples.iter().map(|s| s.ms).collect();
+    times.sort_by(|a, b| a.total_cmp(b));
+    let n = times.len().max(1);
+    let total_ms: f64 = times.iter().sum();
+    let avg_ms = total_ms / n as f64;
+    let p50 = times[n / 2];
+    let p95 = times[((n as f64 * 0.95) as usize).min(n - 1)];
+    let p99 = times[((n as f64 * 0.99) as usize).min(n - 1)];
+    let max_ms = *times.last().unwrap_or(&0.0);
+    let over_16 = times.iter().filter(|&&t| t > 16.667).count();
+    let over_33 = times.iter().filter(|&&t| t > 33.333).count();
+
+    println!(
+        "scroll_frames={} total_ms={:.2} avg_ms={:.3} p50_ms={:.3} p95_ms={:.3} p99_ms={:.3} max_ms={:.3} over_16ms={} over_33ms={}",
+        samples.len(),
+        total_ms,
+        avg_ms,
+        p50,
+        p95,
+        p99,
+        max_ms,
+        over_16,
+        over_33,
+    );
+
+    println!("\n--- Command Breakdown (across {} scroll frames) ---", samples.len());
+    println!(
+        "{:<18} {:>10} {:>10} {:>10} {:>10}",
+        "Command", "Calls", "Culled", "Total(ms)", "Max(ms)"
+    );
+    let rows: [(&str, &paint::CmdStats); 11] = [
+        ("FillRect", &agg_profile.fill_rect),
+        ("BackgroundImage", &agg_profile.background_image),
+        ("BorderRect", &agg_profile.border_rect),
+        ("DrawText", &agg_profile.draw_text),
+        ("DrawSvg", &agg_profile.draw_svg),
+        ("DrawImage", &agg_profile.draw_image),
+        ("DrawLine", &agg_profile.draw_line),
+        ("OutlineRect", &agg_profile.outline_rect),
+        ("PushClip/Meta", &agg_profile.push_clip),
+        ("PushRoundedClip", &agg_profile.push_rounded_clip),
+        ("PopRoundedClip", &agg_profile.pop_rounded_clip),
+    ];
+    println!(
+        "{:<18} {:>10} {:>10} {:>10.2} {:>10}",
+        "CanvasClear",
+        samples.len(),
+        0,
+        agg_profile.canvas_clear_ns as f64 / 1e6,
+        "-"
+    );
+    for (name, st) in rows {
+        if st.count > 0 {
+            println!(
+                "{:<18} {:>10} {:>10} {:>10.2} {:>10.3}",
+                name,
+                st.count,
+                st.culled,
+                st.total_ns as f64 / 1e6,
+                st.max_ns as f64 / 1e6
+            );
+        }
+    }
+
+    if std::env::var_os("PBROWSER_VERIFY_BLIT").is_some() {
+        println!("blit_verify: mismatches={blit_mismatches}");
+        if blit_mismatches > 0 {
+            return Err(format!("{blit_mismatches} scroll-blit frame(s) differ from a full repaint"));
+        }
+    }
+
+    samples.sort_by(|a, b| b.ms.total_cmp(&a.ms));
+    println!("\n--- Top 10 Slowest Scroll Frames ---");
+    for s in samples.iter().take(10) {
+        println!(
+            "frame={:<4} dir={:<4} scroll_y={:<7.0} ms={:<8.3} blit={}",
+            s.idx, s.dir, s.scroll_y, s.ms, s.blitted
+        );
+        let mut cmds = s.slow_cmds.clone();
+        cmds.sort_by(|a, b| b.us.total_cmp(&a.us));
+        for c in cmds.iter().take(4) {
+            println!(
+                "    slow_cmd={} us={:.1} rect=[{:.0},{:.0},{:.0},{:.0}] {}",
+                c.kind, c.us, c.rect[0], c.rect[1], c.rect[2], c.rect[3], c.detail
+            );
+        }
+    }
+
+    Ok(())
+}
+
+pub fn run_reftest(dir: &std::path::Path, opts: &ReftestOptions) -> Result<(), String> {
+    run_reftest_suite(dir, opts)
+}
+
+pub fn run_reftest_worker_mode(
+    width: u32,
+    height: u32,
     save_diffs: Option<&std::path::Path>,
 ) -> Result<(), String> {
-    run_reftest_suite(dir, width, height, filter, save_diffs)
+    run_reftest_worker(width, height, save_diffs)
 }
 
 pub fn run_bench_template(urls: &[String], width: u32, height: u32) -> Result<(), String> {

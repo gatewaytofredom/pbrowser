@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use css::parser::parse_complex_selector;
+use css::parser::{ComplexSelector, PseudoClass, parse_complex_selector};
 use css::properties::{PropertyValue, expand_declaration};
 
 /// CSS compatibility telemetry extracted from stylesheets + inline `style="..."` attributes.
@@ -180,15 +180,31 @@ fn scan_stylesheet(src: &str, out: &mut CssAudit, scratch: &mut Vec<PropertyValu
 
 fn normalize_at_rule(name: &str) -> Option<&'static str> {
     match name {
-        "media" | "supports" | "layer" | "charset" | "namespace" => None,
+        "media" | "supports" | "layer" | "charset" | "namespace" | "import" => None,
         "keyframes" | "-webkit-keyframes" | "-moz-keyframes" => Some("css:at:@keyframes"),
         "font-face" => Some("css:at:@font-face"),
-        "import" => Some("css:at:@import"),
         "container" => Some("css:at:@container"),
         "property" => Some("css:at:@property"),
         "page" => Some("css:at:@page"),
         _ => Some("css:at:@other"),
     }
+}
+
+fn pseudo_list_has_unsupported(pseudos: &[PseudoClass]) -> bool {
+    pseudos.iter().any(|p| match p {
+        PseudoClass::Unsupported => true,
+        PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list) => {
+            list.iter().any(selector_has_unsupported_pseudo)
+        }
+        PseudoClass::Has(list) => list.iter().any(|(_, s)| selector_has_unsupported_pseudo(s)),
+        _ => false,
+    })
+}
+
+fn selector_has_unsupported_pseudo(sel: &ComplexSelector) -> bool {
+    sel.parts
+        .iter()
+        .any(|part| pseudo_list_has_unsupported(&part.pseudos))
 }
 
 fn audit_selector_list(header: &str, out: &mut CssAudit) {
@@ -199,51 +215,43 @@ fn audit_selector_list(header: &str, out: &mut CssAudit) {
         }
         out.total_selectors += 1;
 
-        // Always detect pseudo-elements and modern functional pseudo-classes even if partially parsed
         let lower = sel.to_ascii_lowercase();
         let mut classified = false;
 
-        if lower.contains("::before") || lower.contains(":before") {
-            *out.feature_hits.entry("css:sel:::before".to_string()).or_insert(0) += 1;
-            classified = true;
-        }
-        if lower.contains("::after") || lower.contains(":after") {
-            *out.feature_hits.entry("css:sel:::after".to_string()).or_insert(0) += 1;
-            classified = true;
-        }
         if lower.contains("::placeholder") {
-            *out.feature_hits.entry("css:sel:::placeholder".to_string()).or_insert(0) += 1;
+            *out.feature_hits
+                .entry("css:sel:::placeholder".to_string())
+                .or_insert(0) += 1;
             classified = true;
         }
         if lower.contains("::selection") {
-            *out.feature_hits.entry("css:sel:::selection".to_string()).or_insert(0) += 1;
-            classified = true;
-        }
-        if lower.contains(":has(") {
-            *out.feature_hits.entry("css:sel::has()".to_string()).or_insert(0) += 1;
-            classified = true;
-        }
-        if lower.contains(":focus-within") || lower.contains(":focus-visible") {
-            *out.feature_hits.entry("css:sel::focus-visible/within".to_string()).or_insert(0) += 1;
-            classified = true;
-        }
-        if lower.contains(":enabled") {
-            *out.feature_hits.entry("css:sel::enabled".to_string()).or_insert(0) += 1;
+            *out.feature_hits
+                .entry("css:sel:::selection".to_string())
+                .or_insert(0) += 1;
             classified = true;
         }
 
         // Ground-truth check against `pbrowser`'s own selector parser
-        if parse_complex_selector(sel).is_none() {
+        let parsed = parse_complex_selector(sel);
+        if parsed.as_ref().is_none_or(selector_has_unsupported_pseudo) {
             out.unsupported_selectors += 1;
             if !classified {
                 if sel.contains('~') {
-                    *out.feature_hits.entry("css:sel:combinator-~".to_string()).or_insert(0) += 1;
+                    *out.feature_hits
+                        .entry("css:sel:combinator-~".to_string())
+                        .or_insert(0) += 1;
                 } else if sel.contains('+') {
-                    *out.feature_hits.entry("css:sel:combinator-+".to_string()).or_insert(0) += 1;
+                    *out.feature_hits
+                        .entry("css:sel:combinator-+".to_string())
+                        .or_insert(0) += 1;
                 } else if sel.contains('[') {
-                    *out.feature_hits.entry("css:sel:attr-[...]".to_string()).or_insert(0) += 1;
+                    *out.feature_hits
+                        .entry("css:sel:attr-[...]".to_string())
+                        .or_insert(0) += 1;
                 } else {
-                    *out.feature_hits.entry("css:sel:other-unsupported".to_string()).or_insert(0) += 1;
+                    *out.feature_hits
+                        .entry("css:sel:other-unsupported".to_string())
+                        .or_insert(0) += 1;
                 }
             }
         }
@@ -286,12 +294,10 @@ fn scan_declarations(block: &str, out: &mut CssAudit, scratch: &mut Vec<Property
             || val_lower.contains("min(")
             || val_lower.contains("max(")
             || val_lower.contains("clamp(");
-        let uses_gradient = val_lower.contains("linear-gradient(")
-            || val_lower.contains("radial-gradient(")
-            || val_lower.contains("conic-gradient(");
-
-        if uses_gradient {
-            *out.feature_hits.entry("css:val:gradient()".to_string()).or_insert(0) += 1;
+        if val_lower.contains("conic-gradient(") {
+            *out.feature_hits
+                .entry("css:val:conic-gradient()".to_string())
+                .or_insert(0) += 1;
         }
 
         // Check against `pbrowser`'s real declaration expander!
@@ -299,38 +305,24 @@ fn scan_declarations(block: &str, out: &mut CssAudit, scratch: &mut Vec<Property
         expand_declaration(&name, val_no_imp, scratch);
 
         if !scratch.is_empty() {
-            // Even if `expand_declaration` accepted `display` or `position`, check if it's a layout mode
-            // that `pbrowser` maps to fallback or doesn't fully support yet.
-            if name == "display" {
-                match val_lower.as_str() {
-                    "grid" | "inline-grid" => {
-                        *out.feature_hits.entry("css:display:grid".to_string()).or_insert(0) += 1;
-                        out.unsupported_declarations += 1;
-                        continue;
-                    }
-                    "contents" | "flow-root" => {
-                        *out.feature_hits
-                            .entry(format!("css:display:{val_lower}"))
-                            .or_insert(0) += 1;
-                        out.unsupported_declarations += 1;
-                        continue;
-                    }
-                    _ => {}
-                }
-            } else if name == "position" {
-                match val_lower.as_str() {
-                    "sticky" | "-webkit-sticky" => {
-                        *out.feature_hits.entry("css:position:sticky".to_string()).or_insert(0) += 1;
-                        out.unsupported_declarations += 1;
-                        continue;
-                    }
-                    "fixed" => {
-                        *out.feature_hits.entry("css:position:fixed".to_string()).or_insert(0) += 1;
-                        out.unsupported_declarations += 1;
-                        continue;
-                    }
-                    _ => {}
-                }
+            // `display: flow-root` currently maps to `Display::Block` in stylesheets without establishing a BFC.
+            if name == "display" && val_lower == "flow-root" {
+                *out.feature_hits
+                    .entry("css:display:flow-root".to_string())
+                    .or_insert(0) += 1;
+                out.unsupported_declarations += 1;
+                continue;
+            }
+            // These 5 properties parse in `expand_declaration` but are cascade/paint no-ops.
+            if matches!(
+                name.as_str(),
+                "quotes" | "text-underline-offset" | "isolation" | "mix-blend-mode" | "backdrop-filter"
+            ) {
+                *out.feature_hits
+                    .entry(group_css_property(&name))
+                    .or_insert(0) += 1;
+                out.unsupported_declarations += 1;
+                continue;
             }
             out.supported_declarations += 1;
         } else if (uses_var || uses_calc) && is_supported_property_name(&name) {
@@ -388,7 +380,11 @@ fn is_supported_property_name(name: &str) -> bool {
             | "min-height"
             | "max-height"
             | "inline-size"
+            | "min-inline-size"
+            | "max-inline-size"
             | "block-size"
+            | "min-block-size"
+            | "max-block-size"
             | "margin"
             | "margin-top"
             | "margin-right"
@@ -416,25 +412,49 @@ fn is_supported_property_name(name: &str) -> bool {
             | "border-right"
             | "border-bottom"
             | "border-left"
+            | "border-block"
+            | "border-block-start"
+            | "border-block-end"
+            | "border-inline"
+            | "border-inline-start"
+            | "border-inline-end"
             | "border-width"
             | "border-top-width"
             | "border-right-width"
             | "border-bottom-width"
             | "border-left-width"
+            | "border-block-start-width"
+            | "border-block-end-width"
+            | "border-inline-start-width"
+            | "border-inline-end-width"
             | "border-style"
             | "border-top-style"
             | "border-right-style"
             | "border-bottom-style"
             | "border-left-style"
+            | "border-block-start-style"
+            | "border-block-end-style"
+            | "border-inline-start-style"
+            | "border-inline-end-style"
             | "border-color"
             | "border-top-color"
             | "border-right-color"
             | "border-bottom-color"
             | "border-left-color"
+            | "border-block-color"
+            | "border-block-start-color"
+            | "border-block-end-color"
+            | "border-inline-color"
+            | "border-inline-start-color"
+            | "border-inline-end-color"
             | "border-radius"
             | "color"
             | "background-color"
             | "background"
+            | "background-image"
+            | "background-size"
+            | "background-position"
+            | "background-repeat"
             | "font"
             | "font-size"
             | "font-weight"
@@ -444,7 +464,14 @@ fn is_supported_property_name(name: &str) -> bool {
             | "text-align"
             | "text-decoration"
             | "text-decoration-line"
+            | "text-overflow"
+            | "overflow-wrap"
+            | "word-wrap"
+            | "word-break"
             | "white-space"
+            | "text-transform"
+            | "text-indent"
+            | "letter-spacing"
             | "vertical-align"
             | "list-style"
             | "list-style-type"
@@ -459,6 +486,7 @@ fn is_supported_property_name(name: &str) -> bool {
             | "content"
             | "box-sizing"
             | "position"
+            | "z-index"
             | "opacity"
             | "flex"
             | "flex-direction"
@@ -469,15 +497,54 @@ fn is_supported_property_name(name: &str) -> bool {
             | "flex-basis"
             | "justify-content"
             | "align-items"
+            | "align-self"
+            | "justify-self"
+            | "justify-items"
+            | "align-content"
+            | "place-items"
+            | "place-content"
+            | "place-self"
             | "gap"
             | "row-gap"
             | "column-gap"
+            | "grid-template"
+            | "grid-template-columns"
+            | "grid-template-rows"
+            | "grid-template-areas"
+            | "grid-area"
+            | "grid-column"
+            | "grid-column-start"
+            | "grid-column-end"
+            | "grid-row"
+            | "grid-row-start"
+            | "grid-row-end"
+            | "grid-gap"
+            | "grid-row-gap"
+            | "grid-column-gap"
             | "top"
             | "right"
             | "bottom"
             | "left"
             | "inset"
+            | "inset-inline"
+            | "inset-inline-start"
+            | "inset-inline-end"
+            | "inset-block"
+            | "inset-block-start"
+            | "inset-block-end"
+            | "outline"
+            | "outline-width"
+            | "outline-style"
+            | "outline-color"
+            | "outline-offset"
+            | "cursor"
+            | "color-scheme"
+            | "transform"
+            | "-webkit-transform"
             | "clip"
+            | "clip-path"
+            | "mask-image"
+            | "-webkit-mask-image"
     )
 }
 

@@ -296,6 +296,76 @@ pub fn composite_isolated_group(
     }
 }
 
+/// Separable box blur of radius `r` over `rect = [x0, y0, x1, y1]` (edges clamp to the rect).
+/// Uses sliding-window sums, so cost is independent of `r`; results equal a direct
+/// per-pixel average (`sum / count` in integer arithmetic).
+fn box_blur_region(fb: &mut Framebuffer, rect: [i32; 4], r: i32) {
+    let [x0, y0, x1, y1] = rect;
+    let (rw, rh) = ((x1 - x0) as usize, (y1 - y0) as usize);
+    let stride = fb.width as usize;
+    let channels = |p: u32| [(p >> 16) & 0xFF, (p >> 8) & 0xFF, p & 0xFF];
+    let average = |sum: [u32; 3], count: u32| {
+        pack_rgb((sum[0] / count) as u8, (sum[1] / count) as u8, (sum[2] / count) as u8)
+    };
+
+    // Horizontal pass: fb -> temp.
+    let mut temp = vec![0u32; rw * rh];
+    for py in y0..y1 {
+        let row = &fb.pixels[(py as usize) * stride + x0 as usize..][..rw];
+        let out = &mut temp[((py - y0) as usize) * rw..][..rw];
+        let mut sum = [0u32; 3];
+        // Window for column 0 is [0, min(r, rw-1)].
+        for p in &row[..(r as usize).min(rw - 1) + 1] {
+            let c = channels(*p);
+            (sum[0], sum[1], sum[2]) = (sum[0] + c[0], sum[1] + c[1], sum[2] + c[2]);
+        }
+        for (i, o) in out.iter_mut().enumerate() {
+            let (lo, hi) = ((i as i32 - r).max(0), (i as i32 + r).min(rw as i32 - 1));
+            *o = average(sum, (hi - lo + 1) as u32);
+            // Slide to column i + 1.
+            if i as i32 + r + 1 <= rw as i32 - 1 {
+                let c = channels(row[i + r as usize + 1]);
+                (sum[0], sum[1], sum[2]) = (sum[0] + c[0], sum[1] + c[1], sum[2] + c[2]);
+            }
+            if i as i32 - r >= 0 {
+                let c = channels(row[i - r as usize]);
+                (sum[0], sum[1], sum[2]) = (sum[0] - c[0], sum[1] - c[1], sum[2] - c[2]);
+            }
+        }
+    }
+
+    // Vertical pass: temp -> fb, one running sum per column.
+    let mut sums = vec![[0u32; 3]; rw];
+    for ky in 0..(r as usize).min(rh - 1) + 1 {
+        for (col, s) in sums.iter_mut().enumerate() {
+            let c = channels(temp[ky * rw + col]);
+            (s[0], s[1], s[2]) = (s[0] + c[0], s[1] + c[1], s[2] + c[2]);
+        }
+    }
+    for i in 0..rh {
+        let (lo, hi) = ((i as i32 - r).max(0), (i as i32 + r).min(rh as i32 - 1));
+        let count = (hi - lo + 1) as u32;
+        let dst = &mut fb.pixels[((y0 as usize) + i) * stride + x0 as usize..][..rw];
+        for (d, s) in dst.iter_mut().zip(&sums) {
+            *d = average(*s, count);
+        }
+        if i as i32 + r + 1 <= rh as i32 - 1 {
+            let add = (i + r as usize + 1) * rw;
+            for (col, s) in sums.iter_mut().enumerate() {
+                let c = channels(temp[add + col]);
+                (s[0], s[1], s[2]) = (s[0] + c[0], s[1] + c[1], s[2] + c[2]);
+            }
+        }
+        if i as i32 - r >= 0 {
+            let sub = (i - r as usize) * rw;
+            for (col, s) in sums.iter_mut().enumerate() {
+                let c = channels(temp[sub + col]);
+                (s[0], s[1], s[2]) = (s[0] - c[0], s[1] - c[1], s[2] - c[2]);
+            }
+        }
+    }
+}
+
 /// Apply `backdrop-filter` operations to the region `rect ∩ clip` of `fb`.
 pub fn apply_backdrop_filters(
     fb: &mut Framebuffer,
@@ -326,47 +396,7 @@ pub fn apply_backdrop_filters(
                 if r <= 0 {
                     continue;
                 }
-                let rw = (x1 - x0) as usize;
-                let rh = (y1 - y0) as usize;
-                let mut temp = vec![0u32; rw * rh];
-                // Horizontal box pass
-                for py in y0..y1 {
-                    let row = (py as usize) * stride;
-                    let trow = ((py - y0) as usize) * rw;
-                    for px in x0..x1 {
-                        let kx0 = (px - r).max(x0);
-                        let kx1 = (px + r).min(x1 - 1);
-                        let count = (kx1 - kx0 + 1) as u32;
-                        let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
-                        for kx in kx0..=kx1 {
-                            let p = fb.pixels[row + kx as usize];
-                            sr += (p >> 16) & 0xFF;
-                            sg += (p >> 8) & 0xFF;
-                            sb += p & 0xFF;
-                        }
-                        temp[trow + (px - x0) as usize] =
-                            pack_rgb((sr / count) as u8, (sg / count) as u8, (sb / count) as u8);
-                    }
-                }
-                // Vertical box pass
-                for py in y0..y1 {
-                    let row = (py as usize) * stride;
-                    let ky0 = (py - r).max(y0);
-                    let ky1 = (py + r).min(y1 - 1);
-                    let count = (ky1 - ky0 + 1) as u32;
-                    for px in x0..x1 {
-                        let tx = (px - x0) as usize;
-                        let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
-                        for ky in ky0..=ky1 {
-                            let p = temp[((ky - y0) as usize) * rw + tx];
-                            sr += (p >> 16) & 0xFF;
-                            sg += (p >> 8) & 0xFF;
-                            sb += p & 0xFF;
-                        }
-                        fb.pixels[row + px as usize] =
-                            pack_rgb((sr / count) as u8, (sg / count) as u8, (sb / count) as u8);
-                    }
-                }
+                box_blur_region(fb, [x0, y0, x1, y1], r);
             }
             _ => {
                 for py in y0..y1 {
@@ -480,5 +510,77 @@ mod tests {
         let p = fb.pixels[3 * 8 + 3];
         let r = (p >> 16) & 0xFF;
         assert!(r > 0 && r < 255, "expected blurred value, got {r}");
+    }
+
+    /// Direct O(r) reference implementation the sliding-window blur must match exactly.
+    fn naive_blur(fb: &mut Framebuffer, [x0, y0, x1, y1]: [i32; 4], r: i32) {
+        let stride = fb.width as usize;
+        let (rw, rh) = ((x1 - x0) as usize, (y1 - y0) as usize);
+        let mut temp = vec![0u32; rw * rh];
+        let avg = |v: Vec<u32>| {
+            let n = v.len() as u32;
+            let s = v.iter().fold([0u32; 3], |a, p| {
+                [a[0] + ((p >> 16) & 0xFF), a[1] + ((p >> 8) & 0xFF), a[2] + (p & 0xFF)]
+            });
+            pack_rgb((s[0] / n) as u8, (s[1] / n) as u8, (s[2] / n) as u8)
+        };
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let v = ((px - r).max(x0)..=(px + r).min(x1 - 1))
+                    .map(|kx| fb.pixels[(py as usize) * stride + kx as usize])
+                    .collect();
+                temp[((py - y0) as usize) * rw + (px - x0) as usize] = avg(v);
+            }
+        }
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let v = ((py - r).max(y0)..=(py + r).min(y1 - 1))
+                    .map(|ky| temp[((ky - y0) as usize) * rw + (px - x0) as usize])
+                    .collect();
+                fb.pixels[(py as usize) * stride + px as usize] = avg(v);
+            }
+        }
+    }
+
+    #[test]
+    fn sliding_box_blur_matches_direct_average_exactly() {
+        for (w, h, r) in [(37u32, 29u32, 5), (8, 8, 12), (1, 9, 3), (20, 1, 32), (64, 48, 12)] {
+            let mut a = Framebuffer::new(w + 6, h + 4, [0, 0, 0, 255]);
+            let mut seed = 0x1234_5678u32;
+            for p in a.pixels.iter_mut() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *p = seed & 0x00FF_FFFF;
+            }
+            let mut b = a.clone();
+            let rect = [3, 2, 3 + w as i32, 2 + h as i32];
+            box_blur_region(&mut a, rect, r);
+            naive_blur(&mut b, rect, r);
+            assert_eq!(a.pixels, b.pixels, "w={w} h={h} r={r}");
+        }
+    }
+
+    /// `cargo test -p paint --release -- --ignored --nocapture blur_bench`
+    #[test]
+    #[ignore]
+    fn blur_bench() {
+        let (w, h) = (320u32, 240u32);
+        let mut base = Framebuffer::new(w, h, [0, 0, 0, 255]);
+        for (i, p) in base.pixels.iter_mut().enumerate() {
+            *p = (i as u32).wrapping_mul(2654435761) & 0x00FF_FFFF;
+        }
+        for r in [4, 12, 32] {
+            let time = |f: &dyn Fn(&mut Framebuffer)| {
+                let mut fb = base.clone();
+                let t0 = std::time::Instant::now();
+                for _ in 0..20 {
+                    f(&mut fb);
+                }
+                t0.elapsed().as_secs_f64() * 1000.0 / 20.0
+            };
+            let rect = [0, 0, w as i32, h as i32];
+            let naive = time(&|fb| naive_blur(fb, rect, r));
+            let sliding = time(&|fb| box_blur_region(fb, rect, r));
+            println!("blur {w}x{h} r={r}: naive {naive:.2} ms, sliding {sliding:.2} ms ({:.1}x)", naive / sliding);
+        }
     }
 }

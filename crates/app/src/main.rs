@@ -2,7 +2,7 @@ use std::process::ExitCode;
 
 use app::cli::{
     CliMode, parse_args, print_usage, run_audit, run_audit_corpus, run_bench, run_bench_template,
-    run_reftest, run_screenshot,
+    run_profile_scroll, run_reftest, run_reftest_worker_mode, run_screenshot,
 };
 use app::window::run_window;
 
@@ -29,6 +29,13 @@ fn main() -> ExitCode {
             full_page,
         } => run_screenshot(&url, &out_path, width, height, full_page),
         CliMode::Bench { url, width, height } => run_bench(&url, width, height),
+        CliMode::ProfileScroll {
+            url,
+            width,
+            height,
+            step_px,
+            no_blit,
+        } => run_profile_scroll(&url, width, height, step_px, no_blit),
         CliMode::Audit {
             url,
             out_path,
@@ -54,13 +61,12 @@ fn main() -> ExitCode {
             width,
             height,
         } => run_bench_template(&urls, width, height),
-        CliMode::Reftest {
-            dir,
+        CliMode::Reftest { dir, opts } => run_reftest(&dir, &opts),
+        CliMode::ReftestWorker {
             width,
             height,
-            filter,
             save_diffs,
-        } => run_reftest(&dir, width, height, filter.as_deref(), save_diffs.as_deref()),
+        } => run_reftest_worker_mode(width, height, save_diffs.as_deref()),
         CliMode::Window {
             url,
             width,

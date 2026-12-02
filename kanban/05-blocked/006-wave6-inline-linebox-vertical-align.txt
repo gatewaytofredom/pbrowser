@@ -1,0 +1,29 @@
+ID: 006
+TITLE: Wave 6 - Inline line boxes, vertical-align, and baseline alignment
+PRIORITY: P2
+AREA: layout
+STATUS: blocked
+CLAIMED_BY: lead-agent
+DEPENDS_ON: 004
+CREATED: 2026-12-02
+UPDATED: 2026-12-02
+
+GOAL:
+Execute Wave 6 of RENDERING_CORRECTNESS_PLAN.md:
+- CSS 2.1 §10.8 line-height, half-leading, strut, and inline-box vertical-align
+- Baseline alignment for inline-block, inline-table, and replaced elements
+
+CONTEXT / FILES:
+- RENDERING_CORRECTNESS_PLAN.md
+- crates/layout/src/inline.rs
+
+ACCEPTANCE CRITERIA:
+- [x] Measurable progression on wpt-css2/linebox/ and wpt-css2/visudet/
+- [ ] 0 unintended regressions across external suites and sites
+- [x] cargo test --workspace --quiet passes
+
+NOTES:
+- None yet.
+- [2026-12-02 04:53] Claimed by lead-agent
+- [2026-12-02 04:59] Root cause of the line-height cluster: UA-side minimum line height - inline.rs/pseudo.rs/block.rs clamped line-height to >= 1.15*font-size, cascade clamped numeric line-height to >= 0.8em and inherited ratio to [1.1,2.0], and place_and_paint_line forced 19.2px for 0-height lines. Removed all (CSS 2.1 10.8.1 allows line-height < content area and 0). Verified: wpt-css2/linebox 35/190 (18.4%) -> 84/190 (44.2%); visudet 5/36 -> 6/36. Suites vs expectations: progressions wpt-css2 809 -> 1041, css-modern 124 -> 132, mozilla 69 -> 74, ladybird 115 -> 140. Regressions 14 = 13 known + 1 new (CSS2/values/numbers-units-018: 1px text offset with Ahem 20px/1 + Times, passed only because the old clamp happened to hide it; needs baseline-aligned inline boxes with strut). NOT done: true strut + baseline alignment of mixed font-size inline boxes (line box height is max of item line-heights and glyphs are centred, not baseline-aligned), vertical-align (52 failures), inline-block-baseline (10). cargo test --workspace 292 passed 0 failed (new test line_height_below_normal_is_honoured_not_clamped); release build ok; sites 24/24; wikipedia 7/7. Expectations NOT updated (regressions != 0).
+- [2026-12-02 05:01] Reopened as blocked: line-height clamps removed (linebox 35->84/190) but remaining failures need a baseline-aligned inline box model with strut (inline.rs centres glyphs and uses max line-height), vertical-align (52) and inline-block baseline (10) - an inline layout rewrite, not an incremental fix.

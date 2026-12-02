@@ -6,3 +6,8 @@ CLAUDE.md
 *.ppm
 *.bmp
 .DS_Store
+
+# External reftest suites: imported trees are generated (tools/import_reftests.py);
+# only the pinned manifest is tracked.
+/tests/external/*
+!/tests/external/MANIFEST.md

@@ -2,8 +2,11 @@
 //! and styling telemetry (`StyleStats`).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use core_arena::NodeId;
+
+use crate::properties::GridLineSpec;
 
 /// RGBA color stored in 4 bytes (`#[repr(C)]`).
 #[repr(C)]
@@ -207,6 +210,7 @@ pub enum Display {
     InlineFlex = 12,
     Grid = 13,
     InlineGrid = 14,
+    Contents = 15,
 }
 
 #[repr(u8)]
@@ -216,6 +220,8 @@ pub enum FontFamily {
     Sans = 0,
     Serif = 1,
     Monospace = 2,
+    /// The Ahem test font (bundled), used by the W3C CSS test suites for exact glyph boxes.
+    Ahem = 3,
 }
 
 #[repr(u8)]
@@ -244,6 +250,17 @@ pub enum TextDecoration {
     Underline = 1,
     LineThrough = 2,
     Overline = 3,
+}
+
+/// CSS `text-transform` (inherited).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextTransform {
+    #[default]
+    None = 0,
+    Uppercase = 1,
+    Lowercase = 2,
+    Capitalize = 3,
 }
 
 #[repr(u8)]
@@ -420,6 +437,92 @@ pub enum AlignItems {
     Baseline = 4,
 }
 
+/// Computed CSS `align-content` property for flex and grid containers.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AlignContent {
+    #[default]
+    Normal = 0,
+    Stretch = 1,
+    FlexStart = 2,
+    FlexEnd = 3,
+    Center = 4,
+    SpaceBetween = 5,
+    SpaceAround = 6,
+    SpaceEvenly = 7,
+}
+
+/// Computed CSS `align-self` (and `justify-self`) item alignment override.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AlignSelf {
+    #[default]
+    Auto = 0,
+    Normal = 1,
+    Stretch = 2,
+    FlexStart = 3,
+    FlexEnd = 4,
+    Center = 5,
+    Baseline = 6,
+}
+
+impl AlignSelf {
+    /// Resolves `auto` against the parent container's `align-items` / `justify-items`.
+    #[inline]
+    pub const fn resolve(self, container: AlignItems) -> AlignItems {
+        match self {
+            AlignSelf::Auto => container,
+            AlignSelf::Normal | AlignSelf::Stretch => AlignItems::Stretch,
+            AlignSelf::FlexStart => AlignItems::FlexStart,
+            AlignSelf::FlexEnd => AlignItems::FlexEnd,
+            AlignSelf::Center => AlignItems::Center,
+            AlignSelf::Baseline => AlignItems::Baseline,
+        }
+    }
+}
+
+/// Computed CSS `justify-self` item alignment override.
+pub type JustifySelf = AlignSelf;
+
+/// Computed CSS `justify-items` alignment for grid/block containers.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum JustifyItems {
+    #[default]
+    Normal = 0,
+    Stretch = 1,
+    FlexStart = 2,
+    FlexEnd = 3,
+    Center = 4,
+    Baseline = 5,
+}
+
+impl JustifyItems {
+    /// Converts `JustifyItems` to the equivalent `AlignItems` value (`Normal` maps to `Stretch`).
+    #[inline]
+    pub const fn to_align_items(self) -> AlignItems {
+        match self {
+            JustifyItems::Normal | JustifyItems::Stretch => AlignItems::Stretch,
+            JustifyItems::FlexStart => AlignItems::FlexStart,
+            JustifyItems::FlexEnd => AlignItems::FlexEnd,
+            JustifyItems::Center => AlignItems::Center,
+            JustifyItems::Baseline => AlignItems::Baseline,
+        }
+    }
+}
+
+/// Sparse side-table entry for CSS Box Alignment Level 3 properties
+/// (`align-self`, `justify-self`, `justify-items`, `align-content`),
+/// keeping `BoxStyle <= 64` bytes.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct BoxAlignmentStyle {
+    pub align_self: AlignSelf,
+    pub justify_self: JustifySelf,
+    pub justify_items: JustifyItems,
+    pub align_content: AlignContent,
+}
+
 /// Flex container and flex item properties stored in a compact side-table on `StyleTable`
 /// so `BoxStyle` stays `<= 64` bytes.
 #[repr(C)]
@@ -533,6 +636,10 @@ pub enum GridTrack {
 pub struct GridStyle {
     pub template_columns: Vec<GridTrack>,
     pub template_rows: Vec<GridTrack>,
+    /// Named grid lines on container columns: `(line_name, 1-based line index)`.
+    pub col_line_names: Vec<(Arc<str>, u16)>,
+    /// Named grid lines on container rows: `(line_name, 1-based line index)`.
+    pub row_line_names: Vec<(Arc<str>, u16)>,
     /// Named grid template rows (`grid-template-areas`), where `"."` denotes an empty cell.
     pub template_areas: Vec<Vec<String>>,
     /// Named grid area (`grid-area: pageContent`) for a grid item.
@@ -541,6 +648,11 @@ pub struct GridStyle {
     pub column_end: Option<i16>,
     pub row_start: Option<i16>,
     pub row_end: Option<i16>,
+    /// Unresolved grid line placement specs (supports `Named` / `SpanNamed` alongside numeric).
+    pub column_start_spec: GridLineSpec,
+    pub column_end_spec: GridLineSpec,
+    pub row_start_spec: GridLineSpec,
+    pub row_end_spec: GridLineSpec,
     pub column_gap: f32,
     pub row_gap: f32,
 }
@@ -550,18 +662,24 @@ impl GridStyle {
     pub fn is_default(&self) -> bool {
         self.template_columns.is_empty()
             && self.template_rows.is_empty()
+            && self.col_line_names.is_empty()
+            && self.row_line_names.is_empty()
             && self.template_areas.is_empty()
             && self.area.is_none()
             && self.column_start.is_none()
             && self.column_end.is_none()
             && self.row_start.is_none()
             && self.row_end.is_none()
+            && self.column_start_spec == GridLineSpec::Auto
+            && self.column_end_spec == GridLineSpec::Auto
+            && self.row_start_spec == GridLineSpec::Auto
+            && self.row_end_spec == GridLineSpec::Auto
             && self.column_gap == 0.0
             && self.row_gap == 0.0
     }
 }
 
-/// Inherited CSS properties per DOM node (`<= 32` bytes; actual size: 24 bytes).
+/// Inherited CSS properties per DOM node (`<= 32` bytes; actual size: 32 bytes).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct InheritedStyle {
@@ -573,8 +691,12 @@ pub struct InheritedStyle {
     pub color: Color,
     /// Font weight (`100`..=`900`, `400` normal, `700` bold).
     pub font_weight: u16,
-    /// Table `border-spacing` in quarter-pixels (default `8` = `2.0px`).
+    /// Table `border-spacing` in quarter-pixels (initial `0`; UA sheet gives `<table>` `8` = `2.0px`).
     pub border_spacing_qpx: u16,
+    /// Computed `letter-spacing` in CSS pixels (`0.0` = `normal`; em already resolved).
+    pub letter_spacing: f32,
+    /// Computed `text-indent` (px with em resolved, or a percentage of the containing block width).
+    pub text_indent: CompactLength,
     pub font_family: FontFamily,
     pub font_style: FontStyle,
     pub text_align: TextAlign,
@@ -583,6 +705,7 @@ pub struct InheritedStyle {
     pub list_style_type: ListStyleType,
     pub visibility: Visibility,
     pub border_collapse: BorderCollapse,
+    pub text_transform: TextTransform,
 }
 
 impl Default for InheritedStyle {
@@ -592,7 +715,7 @@ impl Default for InheritedStyle {
             line_height: 19.2,
             color: Color::BLACK,
             font_weight: 400,
-            border_spacing_qpx: 8, // 2.0px browser default for tables
+            border_spacing_qpx: 0, // initial value; the UA `table` rule sets 2px
             font_family: FontFamily::Serif,
             font_style: FontStyle::Normal,
             text_align: TextAlign::Left,
@@ -601,6 +724,9 @@ impl Default for InheritedStyle {
             list_style_type: ListStyleType::Disc,
             visibility: Visibility::Visible,
             border_collapse: BorderCollapse::Separate,
+            letter_spacing: 0.0,
+            text_indent: CompactLength::ZERO,
+            text_transform: TextTransform::None,
         }
     }
 }
@@ -647,26 +773,33 @@ pub struct BoxStyle {
     pub float: Float,
     pub vertical_align: VerticalAlign,
     pub position: Position,
-    /// Uniform border radius in whole CSS pixels (clamped `0..=255`).
-    pub border_radius: u8,
+    /// Per-corner border radii in whole CSS pixels (clamped `0..=255`), order: top-left,
+    /// top-right, bottom-right, bottom-left.
+    pub border_radius: [u8; 4],
     /// Opacity in `0..=255` (`255` == `1.0`).
     pub opacity: u8,
     /// Compact bitflags (`FLAG_CLIPPED_SR_ONLY`, etc.).
     pub extra_flags: u8,
+    /// Extra stacking-context trigger bits (`STACK_*`): perspective, contain, clip-path, blend.
+    pub stack_flags: u16,
+    /// Table-related bits (`TABLE_*`): `display: table-caption`, `caption-side: bottom`.
+    pub table_flags: u8,
 }
 
 impl Default for BoxStyle {
     fn default() -> Self {
         Self {
             width: CompactLength::AUTO,
-            min_width: CompactLength::ZERO,
+            min_width: CompactLength::AUTO,
             max_width: CompactLength::NONE,
             height: CompactLength::AUTO,
-            min_height: CompactLength::ZERO,
+            min_height: CompactLength::AUTO,
             max_height: CompactLength::NONE,
             margin: [CompactLength::ZERO; 4],
             padding: [CompactLength::ZERO; 4],
-            border_width_qpx: [0; 4],
+            // CSS 2.1 §8.5.2: the initial `border-width` is `medium` (3px); the computed width is
+            // forced to 0 by `border_width_px` while the border style is `none`/`hidden`.
+            border_width_qpx: [12; 4],
             background_color: Color::TRANSPARENT,
             border_color: Color::BLACK,
             border_style: [BorderStyle::None; 4],
@@ -676,9 +809,11 @@ impl Default for BoxStyle {
             float: Float::None,
             vertical_align: VerticalAlign::Baseline,
             position: Position::Static,
-            border_radius: 0,
+            border_radius: [0; 4],
             opacity: 255,
             extra_flags: 0,
+            stack_flags: 0,
+            table_flags: 0,
         }
     }
 }
@@ -696,6 +831,21 @@ impl BoxStyle {
     const CLEAR_MASK: u8 = 0b11 << Self::CLEAR_SHIFT;
     /// Set when a non-`none` CSS `transform` is specified (creates a stacking context).
     pub const FLAG_HAS_TRANSFORM: u8 = 1 << 3;
+    /// `perspective != none`.
+    pub const STACK_PERSPECTIVE: u16 = 1 << 0;
+    /// `contain` includes `layout` or `paint`.
+    pub const STACK_CONTAIN: u16 = 1 << 1;
+    /// `clip-path != none`.
+    pub const STACK_CLIP_PATH: u16 = 1 << 2;
+    /// `isolation: isolate` or `mix-blend-mode != normal`.
+    pub const STACK_BLEND: u16 = 1 << 3;
+    pub const STACK_FILTER: u16 = 1 << 4;
+    pub const STACK_WILL_CHANGE: u16 = 1 << 5;
+    pub const STACK_MASK: u16 = 1 << 6;
+    pub const STACK_ANIMATION: u16 = 1 << 7;
+    pub const STACK_PRESERVE_3D: u16 = 1 << 8;
+    /// Multicol container (`column-count`/`column-width` not `auto`); not a stacking trigger.
+    pub const MULTICOL: u16 = 1 << 9;
     const OVERFLOW_X_SHIFT: u8 = 4;
     const OVERFLOW_X_MASK: u8 = 0b11 << Self::OVERFLOW_X_SHIFT;
     const OVERFLOW_Y_SHIFT: u8 = 6;
@@ -713,6 +863,79 @@ impl BoxStyle {
         } else {
             self.extra_flags &= !Self::FLAG_CLIPPED_SR_ONLY;
         }
+    }
+
+    pub const TABLE_CAPTION: u8 = 1 << 0;
+    pub const TABLE_CAPTION_BOTTOM: u8 = 1 << 1;
+    pub const DISPLAY_FLOW_ROOT: u8 = 1 << 2;
+    pub const TABLE_LAYOUT_FIXED: u8 = 1 << 3;
+
+    #[inline]
+    pub fn set_table_flag(&mut self, flag: u8, on: bool) {
+        if on {
+            self.table_flags |= flag;
+        } else {
+            self.table_flags &= !flag;
+        }
+    }
+
+    /// `display: table-caption` (the `<caption>` element is detected by tag instead).
+    #[inline]
+    pub const fn is_table_caption(&self) -> bool {
+        (self.table_flags & Self::TABLE_CAPTION) != 0
+    }
+
+    /// `display: flow-root` (a block box that establishes an independent block formatting context).
+    #[inline]
+    pub const fn is_flow_root(&self) -> bool {
+        (self.table_flags & Self::DISPLAY_FLOW_ROOT) != 0
+    }
+
+    /// `table-layout: fixed`.
+    #[inline]
+    pub const fn is_table_layout_fixed(&self) -> bool {
+        (self.table_flags & Self::TABLE_LAYOUT_FIXED) != 0
+    }
+
+    /// `caption-side: bottom`.
+    #[inline]
+    pub const fn caption_side_bottom(&self) -> bool {
+        (self.table_flags & Self::TABLE_CAPTION_BOTTOM) != 0
+    }
+
+    #[inline]
+    pub fn set_stack_flag(&mut self, flag: u16, on: bool) {
+        if on {
+            self.stack_flags |= flag;
+        } else {
+            self.stack_flags &= !flag;
+        }
+    }
+
+    /// Properties other than `transform`/`opacity`/positioning that force a stacking context:
+    /// `perspective`, `contain: layout|paint`, `clip-path`, `isolation: isolate`, `mix-blend-mode`.
+    #[inline]
+    pub const fn has_extra_stacking_trigger(&self) -> bool {
+        let mut f = self.stack_flags & !Self::MULTICOL;
+        // CSS Containment: `contain` does not apply to non-atomic inline boxes or
+        // internal table boxes, so it creates no stacking context there.
+        if matches!(
+            self.display,
+            Display::Inline
+                | Display::TableRow
+                | Display::TableRowGroup
+                | Display::TableHeaderGroup
+                | Display::TableFooterGroup
+        ) {
+            f &= !Self::STACK_CONTAIN;
+        }
+        f != 0
+    }
+
+    /// `true` for a multicol container (establishes an independent formatting context).
+    #[inline]
+    pub const fn is_multicol(&self) -> bool {
+        (self.stack_flags & Self::MULTICOL) != 0
     }
 
     #[inline]
@@ -885,6 +1108,11 @@ impl BoxStyle {
     pub const fn is_none(&self) -> bool {
         matches!(self.display, Display::None)
     }
+
+    #[inline]
+    pub const fn is_contents(&self) -> bool {
+        matches!(self.display, Display::Contents)
+    }
 }
 
 /// Viewport dimensions used for `@media` queries and `vw`/`vh` length resolution.
@@ -925,11 +1153,19 @@ impl StyleStats {
 }
 
 /// Computed style and generated text for a `::before` or `::after` pseudo-element.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PseudoElementStyle {
     pub content: String,
     pub inherited: InheritedStyle,
     pub box_style: BoxStyle,
+    /// `overflow-wrap` / `word-break` / `text-overflow` of the pseudo-element's own box.
+    pub text_wrap: TextWrapStyle,
+    pub insets: Option<InsetStyle>,
+    pub background: Option<BackgroundStyle>,
+    pub z_index: Option<i32>,
+    pub flex: Option<FlexStyle>,
+    pub box_alignment: Option<BoxAlignmentStyle>,
+    pub transform: Option<Transform2D>,
 }
 
 /// CSS `background-repeat` mode.
@@ -940,6 +1176,10 @@ pub enum BackgroundRepeat {
     RepeatX,
     RepeatY,
     NoRepeat,
+    /// `space`: whole tiles spread evenly across the positioning area with gaps.
+    Space,
+    /// `round`: tiles stretched to fit a whole number of copies across the positioning area.
+    Round,
 }
 
 /// Resolved CSS `background-size`.
@@ -1011,6 +1251,23 @@ pub struct BackgroundStyle {
     pub size: BackgroundSize,
     pub position: BackgroundPosition,
     pub repeat: BackgroundRepeat,
+    /// `background-clip: text` (glyph-masked backgrounds are not rasterized yet; painters
+    /// must not fill the whole box with the image layer when this is set).
+    pub clip_text: bool,
+    /// `background-origin` box (the positioning area for `background-position` / `-size`).
+    pub origin: BackgroundOrigin,
+    /// Inset `[top, right, bottom, left]` from the border box to the positioning area, derived by
+    /// the cascade from `origin` and the box's border and absolute padding widths.
+    pub origin_inset: [f32; 4],
+}
+
+/// Computed `background-origin` keyword.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum BackgroundOrigin {
+    BorderBox,
+    #[default]
+    PaddingBox,
+    ContentBox,
 }
 
 /// Computed CSS `quotes` property (sparse side-table, keeps `InheritedStyle <= 32` bytes).
@@ -1107,6 +1364,76 @@ pub struct CompositingStyle {
     pub backdrop_filter: BackdropFilter,
 }
 
+/// Computed CSS `overflow-wrap` / `word-wrap` property.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OverflowWrap {
+    #[default]
+    Normal = 0,
+    BreakWord = 1,
+    Anywhere = 2,
+}
+
+/// Computed CSS `word-break` property.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WordBreak {
+    #[default]
+    Normal = 0,
+    BreakAll = 1,
+    KeepAll = 2,
+    BreakWord = 3,
+}
+
+/// Computed CSS `text-overflow` property.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextOverflow {
+    #[default]
+    Clip = 0,
+    Ellipsis = 1,
+}
+
+/// Sparse side-table entry for `overflow-wrap`/`word-wrap`, `word-break`, and `text-overflow`
+/// (keeps `InheritedStyle <= 32` bytes and `BoxStyle <= 64` bytes).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TextWrapStyle {
+    pub overflow_wrap: OverflowWrap,
+    pub word_break: WordBreak,
+    pub text_overflow: TextOverflow,
+}
+
+/// Sparse side-table entry for CSS `outline` (`outline-width`, `outline-style`,
+/// `outline-color`, `outline-offset`), keeping `BoxStyle <= 64` bytes.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct OutlineStyleData {
+    pub width: f32,
+    pub style: BorderStyle,
+    pub color: Color,
+    pub offset: f32,
+}
+
+impl Default for OutlineStyleData {
+    fn default() -> Self {
+        Self {
+            width: 3.0,
+            style: BorderStyle::None,
+            color: Color::BLACK,
+            offset: 0.0,
+        }
+    }
+}
+
+impl OutlineStyleData {
+    /// Returns `true` when the outline has a visible style and positive width.
+    #[inline]
+    pub fn is_visible(&self) -> bool {
+        self.style.is_visible() && self.width > 0.0
+    }
+}
+
 /// Computed styles for every node in `DomArena`, indexed directly by `NodeId(u32)`.
 #[derive(Clone, Debug, Default)]
 pub struct StyleTable {
@@ -1138,7 +1465,17 @@ pub struct StyleTable {
     pub empty_cells: HashMap<NodeId, EmptyCells>,
     /// Sparse side-table for string `list-style-type` values (e.g. `"MMMM"`).
     pub list_style_strings: HashMap<NodeId, String>,
+    /// Sparse side-table for CSS Box Alignment Level 3 properties
+    /// (`align-self`, `justify-self`, `justify-items`, `align-content`).
+    pub box_alignments: HashMap<NodeId, BoxAlignmentStyle>,
+    /// Sparse side-table for text wrapping/overflow properties
+    /// (`overflow-wrap`, `word-break`, `text-overflow`).
+    pub text_wraps: HashMap<NodeId, TextWrapStyle>,
+    /// Sparse side-table for CSS `outline` (`width`, `style`, `color`, `offset`).
+    pub outlines: HashMap<NodeId, OutlineStyleData>,
     pub stats: StyleStats,
+    pub(crate) cursors: HashMap<NodeId, &'static str>,
+    pub(crate) color_schemes: HashMap<NodeId, &'static str>,
 }
 
 impl StyleTable {
@@ -1164,7 +1501,12 @@ impl StyleTable {
             compositing: HashMap::new(),
             empty_cells: HashMap::new(),
             list_style_strings: HashMap::new(),
+            box_alignments: HashMap::new(),
+            text_wraps: HashMap::new(),
+            outlines: HashMap::new(),
             stats,
+            cursors: HashMap::new(),
+            color_schemes: HashMap::new(),
         }
     }
 
@@ -1377,6 +1719,304 @@ impl StyleTable {
         self.backgrounds.get(&id)
     }
 
+    /// Returns the CSS Box Alignment properties for `id`, or defaults if unset.
+    #[inline]
+    pub fn box_alignment(&self, id: NodeId) -> BoxAlignmentStyle {
+        self.box_alignments.get(&id).copied().unwrap_or_default()
+    }
+
+    /// Stores non-default CSS Box Alignment properties for `id` in the sparse side-table.
+    #[inline]
+    pub fn set_box_alignment(&mut self, id: NodeId, align: BoxAlignmentStyle) {
+        if align == BoxAlignmentStyle::default() {
+            self.box_alignments.remove(&id);
+        } else {
+            self.box_alignments.insert(id, align);
+        }
+    }
+
+    /// Returns the `overflow-wrap`/`word-break`/`text-overflow` properties for `id`, or defaults if unset.
+    #[inline]
+    pub fn text_wrap(&self, id: NodeId) -> TextWrapStyle {
+        self.text_wraps.get(&id).copied().unwrap_or_default()
+    }
+
+    /// Stores non-default `overflow-wrap`/`word-break`/`text-overflow` properties for `id` in the sparse side-table.
+    #[inline]
+    pub fn set_text_wrap(&mut self, id: NodeId, tw: TextWrapStyle) {
+        if tw == TextWrapStyle::default() {
+            self.text_wraps.remove(&id);
+        } else {
+            self.text_wraps.insert(id, tw);
+        }
+    }
+
+    /// Returns the `outline` properties for `id`, or defaults if unset.
+    #[inline]
+    pub fn outline(&self, id: NodeId) -> OutlineStyleData {
+        self.outlines.get(&id).copied().unwrap_or_default()
+    }
+
+    /// Stores non-default `outline` properties for `id` in the sparse side-table.
+    #[inline]
+    pub fn set_outline(&mut self, id: NodeId, outline: OutlineStyleData) {
+        if outline == OutlineStyleData::default() {
+            self.outlines.remove(&id);
+        } else {
+            self.outlines.insert(id, outline);
+        }
+    }
+
+    /// Returns a CSSOM-serialized computed style value for `prop` (kebab-case or camelCase)
+    /// on node `id`, or an empty string if `id` is out of bounds or `prop` is unsupported.
+    pub fn get_computed_prop(&self, id: NodeId, prop: &str) -> String {
+        let idx = id.index();
+        if idx >= self.inherited.len() || idx >= self.box_style.len() {
+            return String::new();
+        }
+        let inh = &self.inherited[idx];
+        let bx = &self.box_style[idx];
+        let key = normalize_css_prop_name(prop);
+        match key.as_str() {
+            "display" => format_display(bx.display).to_string(),
+            "position" => format_position(bx.position).to_string(),
+            "visibility" => match inh.visibility {
+                Visibility::Visible => "visible",
+                Visibility::Hidden => "hidden",
+            }
+            .to_string(),
+            "color" => format_css_color(inh.color),
+            "background-color" => format_css_color(bx.background_color),
+            "border-color" => format_css_color(bx.border_color),
+            "opacity" => format_css_f32(bx.opacity as f32 / 255.0),
+            "z-index" => self
+                .z_index(id)
+                .map(|z| z.to_string())
+                .unwrap_or_else(|| "auto".to_string()),
+            "font-size" => format!("{}px", format_css_f32(inh.font_size)),
+            "line-height" => format!("{}px", format_css_f32(inh.line_height)),
+            "font-weight" => inh.font_weight.to_string(),
+            "font-family" => match inh.font_family {
+                FontFamily::Sans => "sans-serif",
+                FontFamily::Serif => "serif",
+                FontFamily::Monospace => "monospace",
+                FontFamily::Ahem => "Ahem",
+            }
+            .to_string(),
+            "font-style" => match inh.font_style {
+                FontStyle::Normal => "normal",
+                FontStyle::Italic => "italic",
+            }
+            .to_string(),
+            "text-align" => match inh.text_align {
+                TextAlign::Left => "left",
+                TextAlign::Right => "right",
+                TextAlign::Center => "center",
+                TextAlign::Justify => "justify",
+            }
+            .to_string(),
+            "text-decoration" | "text-decoration-line" => match inh.text_decoration {
+                TextDecoration::None => "none",
+                TextDecoration::Underline => "underline",
+                TextDecoration::LineThrough => "line-through",
+                TextDecoration::Overline => "overline",
+            }
+            .to_string(),
+            "white-space" => match inh.white_space {
+                WhiteSpace::Normal => "normal",
+                WhiteSpace::Pre => "pre",
+                WhiteSpace::NoWrap => "nowrap",
+                WhiteSpace::PreWrap => "pre-wrap",
+            }
+            .to_string(),
+            "text-transform" => match inh.text_transform {
+                TextTransform::None => "none",
+                TextTransform::Uppercase => "uppercase",
+                TextTransform::Lowercase => "lowercase",
+                TextTransform::Capitalize => "capitalize",
+            }
+            .to_string(),
+            "letter-spacing" => {
+                if inh.letter_spacing == 0.0 {
+                    "normal".to_string()
+                } else {
+                    format!("{}px", format_css_f32(inh.letter_spacing))
+                }
+            }
+            "text-indent" => match (inh.text_indent.to_px_raw(), inh.text_indent.to_percent_raw()) {
+                (Some(px), _) => format!("{}px", format_css_f32(px)),
+                (None, Some(pct)) => format!("{}%", format_css_f32(pct)),
+                _ => "0px".to_string(),
+            },
+            "box-sizing" => match bx.box_sizing {
+                BoxSizing::ContentBox => "content-box",
+                BoxSizing::BorderBox => "border-box",
+            }
+            .to_string(),
+            "float" => match bx.float {
+                Float::None => "none",
+                Float::Left => "left",
+                Float::Right => "right",
+            }
+            .to_string(),
+            "clear" => match bx.clear() {
+                Clear::None => "none",
+                Clear::Left => "left",
+                Clear::Right => "right",
+                Clear::Both => "both",
+            }
+            .to_string(),
+            "overflow" => format_overflow(bx.overflow).to_string(),
+            "overflow-x" => format_overflow(bx.overflow_x()).to_string(),
+            "overflow-y" => format_overflow(bx.overflow_y()).to_string(),
+            "width" => format_compact_length(bx.width),
+            "min-width" => format_compact_length(bx.min_width),
+            "max-width" => format_compact_length(bx.max_width),
+            "height" => format_compact_length(bx.height),
+            "min-height" => format_compact_length(bx.min_height),
+            "max-height" => format_compact_length(bx.max_height),
+            "margin-top" => format_compact_length(bx.margin_top()),
+            "margin-right" => format_compact_length(bx.margin_right()),
+            "margin-bottom" => format_compact_length(bx.margin_bottom()),
+            "margin-left" => format_compact_length(bx.margin_left()),
+            "padding-top" => format_compact_length(bx.padding_top()),
+            "padding-right" => format_compact_length(bx.padding_right()),
+            "padding-bottom" => format_compact_length(bx.padding_bottom()),
+            "padding-left" => format_compact_length(bx.padding_left()),
+            "border-top-width" => format!("{}px", format_css_f32(bx.border_top_px())),
+            "border-right-width" => format!("{}px", format_css_f32(bx.border_right_px())),
+            "border-bottom-width" => format!("{}px", format_css_f32(bx.border_bottom_px())),
+            "border-left-width" => format!("{}px", format_css_f32(bx.border_left_px())),
+            "border-top-style" => format_border_style(bx.border_style[BoxStyle::TOP]).to_string(),
+            "border-right-style" => {
+                format_border_style(bx.border_style[BoxStyle::RIGHT]).to_string()
+            }
+            "border-bottom-style" => {
+                format_border_style(bx.border_style[BoxStyle::BOTTOM]).to_string()
+            }
+            "border-left-style" => format_border_style(bx.border_style[BoxStyle::LEFT]).to_string(),
+            "border-radius" => format!("{}px", bx.border_radius[0]),
+            "top" => format_compact_length(self.inset_style(id).top()),
+            "right" => format_compact_length(self.inset_style(id).right()),
+            "bottom" => format_compact_length(self.inset_style(id).bottom()),
+            "left" => format_compact_length(self.inset_style(id).left()),
+            "flex-direction" => match self.flex_style(id).direction {
+                FlexDirection::Row => "row",
+                FlexDirection::RowReverse => "row-reverse",
+                FlexDirection::Column => "column",
+                FlexDirection::ColumnReverse => "column-reverse",
+            }
+            .to_string(),
+            "flex-wrap" => match self.flex_style(id).wrap {
+                FlexWrap::NoWrap => "nowrap",
+                FlexWrap::Wrap => "wrap",
+                FlexWrap::WrapReverse => "wrap-reverse",
+            }
+            .to_string(),
+            "justify-content" => match self.flex_style(id).justify_content {
+                JustifyContent::FlexStart => "flex-start",
+                JustifyContent::FlexEnd => "flex-end",
+                JustifyContent::Center => "center",
+                JustifyContent::SpaceBetween => "space-between",
+                JustifyContent::SpaceAround => "space-around",
+                JustifyContent::SpaceEvenly => "space-evenly",
+            }
+            .to_string(),
+            "align-items" => format_align_items(self.flex_style(id).align_items).to_string(),
+            "flex-grow" => format_css_f32(self.flex_style(id).flex_grow),
+            "flex-shrink" => format_css_f32(self.flex_style(id).flex_shrink),
+            "flex-basis" => format_compact_length(self.flex_style(id).flex_basis),
+            "row-gap" => format_compact_length(self.flex_style(id).row_gap),
+            "column-gap" => format_compact_length(self.flex_style(id).column_gap),
+            "align-self" => format_align_self(self.box_alignment(id).align_self).to_string(),
+            "justify-self" => format_align_self(self.box_alignment(id).justify_self).to_string(),
+            "justify-items" => match self.box_alignment(id).justify_items {
+                JustifyItems::Normal => "normal",
+                JustifyItems::Stretch => "stretch",
+                JustifyItems::FlexStart => "flex-start",
+                JustifyItems::FlexEnd => "flex-end",
+                JustifyItems::Center => "center",
+                JustifyItems::Baseline => "baseline",
+            }
+            .to_string(),
+            "align-content" => match self.box_alignment(id).align_content {
+                AlignContent::Normal => "normal",
+                AlignContent::Stretch => "stretch",
+                AlignContent::FlexStart => "flex-start",
+                AlignContent::FlexEnd => "flex-end",
+                AlignContent::Center => "center",
+                AlignContent::SpaceBetween => "space-between",
+                AlignContent::SpaceAround => "space-around",
+                AlignContent::SpaceEvenly => "space-evenly",
+            }
+            .to_string(),
+            "overflow-wrap" | "word-wrap" => match self.text_wrap(id).overflow_wrap {
+                OverflowWrap::Normal => "normal",
+                OverflowWrap::BreakWord => "break-word",
+                OverflowWrap::Anywhere => "anywhere",
+            }
+            .to_string(),
+            "word-break" => match self.text_wrap(id).word_break {
+                WordBreak::Normal => "normal",
+                WordBreak::BreakAll => "break-all",
+                WordBreak::KeepAll => "keep-all",
+                WordBreak::BreakWord => "break-word",
+            }
+            .to_string(),
+            "text-overflow" => match self.text_wrap(id).text_overflow {
+                TextOverflow::Clip => "clip",
+                TextOverflow::Ellipsis => "ellipsis",
+            }
+            .to_string(),
+            "outline-width" => {
+                let o = self.outline(id);
+                if o.style.is_visible() {
+                    format!("{}px", format_css_f32(o.width))
+                } else {
+                    "0px".to_string()
+                }
+            }
+            "outline-style" => format_border_style(self.outline(id).style).to_string(),
+            "outline-color" => {
+                let color = self.outlines.get(&id).map_or(inh.color, |o| o.color);
+                format_css_color(color)
+            }
+            "outline-offset" => format!("{}px", format_css_f32(self.outline(id).offset)),
+            "border-collapse" => match inh.border_collapse {
+                BorderCollapse::Separate => "separate",
+                BorderCollapse::Collapse => "collapse",
+            }
+            .to_string(),
+            "border-spacing" => {
+                let px = format!("{}px", format_css_f32(inh.border_spacing_px()));
+                format!("{px} {px}")
+            }
+            "empty-cells" => match self.empty_cells(id) {
+                EmptyCells::Show => "show",
+                EmptyCells::Hide => "hide",
+            }
+            .to_string(),
+            "isolation" => match self.compositing_style(id).isolation {
+                Isolation::Auto => "auto",
+                Isolation::Isolate => "isolate",
+            }
+            .to_string(),
+            "cursor" => self
+                .cursors
+                .get(&id)
+                .copied()
+                .unwrap_or("auto")
+                .to_string(),
+            "color-scheme" => self
+                .color_schemes
+                .get(&id)
+                .copied()
+                .unwrap_or("normal")
+                .to_string(),
+            _ => String::new(),
+        }
+    }
+
     #[inline]
     pub fn memory_bytes(&self) -> usize {
         self.inherited.capacity() * std::mem::size_of::<InheritedStyle>()
@@ -1393,6 +2033,143 @@ impl StyleTable {
                 * (std::mem::size_of::<NodeId>() + std::mem::size_of::<i32>())
             + (self.before_styles.capacity() + self.after_styles.capacity())
                 * (std::mem::size_of::<NodeId>() + std::mem::size_of::<PseudoElementStyle>())
+            + self.box_alignments.capacity()
+                * (std::mem::size_of::<NodeId>() + std::mem::size_of::<BoxAlignmentStyle>())
+            + self.text_wraps.capacity()
+                * (std::mem::size_of::<NodeId>() + std::mem::size_of::<TextWrapStyle>())
+            + self.outlines.capacity()
+                * (std::mem::size_of::<NodeId>() + std::mem::size_of::<OutlineStyleData>())
+    }
+}
+
+fn normalize_css_prop_name(prop: &str) -> String {
+    let mut out = String::with_capacity(prop.len() + 4);
+    for ch in prop.trim().chars() {
+        if ch.is_ascii_uppercase() {
+            if !out.is_empty() && !out.ends_with('-') {
+                out.push('-');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
+    if out == "css-float" {
+        "float".to_string()
+    } else {
+        out
+    }
+}
+
+fn format_css_f32(v: f32) -> String {
+    let rounded = (v * 1000.0).round() / 1000.0;
+    let clean = if rounded == 0.0 { 0.0 } else { rounded };
+    if (clean - clean.round()).abs() < 1e-4 {
+        format!("{}", clean.round() as i64)
+    } else {
+        format!("{clean}")
+    }
+}
+
+fn format_css_color(c: Color) -> String {
+    if c.a == 255 {
+        format!("rgb({}, {}, {})", c.r, c.g, c.b)
+    } else if c.a == 0 {
+        format!("rgba({}, {}, {}, 0)", c.r, c.g, c.b)
+    } else {
+        let a = format_css_f32(c.a as f32 / 255.0);
+        format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, a)
+    }
+}
+
+fn format_compact_length(len: CompactLength) -> String {
+    if len.is_auto() {
+        "auto".to_string()
+    } else if len.is_none() {
+        "none".to_string()
+    } else if let Some(p) = len.to_percent_raw() {
+        format!("{}%", format_css_f32(p))
+    } else if let Some(px) = len.to_px_raw() {
+        format!("{}px", format_css_f32(px))
+    } else {
+        "0px".to_string()
+    }
+}
+
+const fn format_display(d: Display) -> &'static str {
+    match d {
+        Display::Inline => "inline",
+        Display::Block => "block",
+        Display::InlineBlock => "inline-block",
+        Display::None => "none",
+        Display::ListItem => "list-item",
+        Display::Table => "table",
+        Display::TableRow => "table-row",
+        Display::TableCell => "table-cell",
+        Display::TableRowGroup => "table-row-group",
+        Display::TableHeaderGroup => "table-header-group",
+        Display::TableFooterGroup => "table-footer-group",
+        Display::Flex => "flex",
+        Display::InlineFlex => "inline-flex",
+        Display::Grid => "grid",
+        Display::InlineGrid => "inline-grid",
+        Display::Contents => "contents",
+    }
+}
+
+const fn format_position(p: Position) -> &'static str {
+    match p {
+        Position::Static => "static",
+        Position::Relative => "relative",
+        Position::Absolute => "absolute",
+        Position::Fixed => "fixed",
+        Position::Sticky => "sticky",
+    }
+}
+
+const fn format_overflow(ov: Overflow) -> &'static str {
+    match ov {
+        Overflow::Visible => "visible",
+        Overflow::Hidden => "hidden",
+        Overflow::Scroll => "scroll",
+        Overflow::Auto => "auto",
+    }
+}
+
+const fn format_border_style(bs: BorderStyle) -> &'static str {
+    match bs {
+        BorderStyle::None => "none",
+        BorderStyle::Solid => "solid",
+        BorderStyle::Dashed => "dashed",
+        BorderStyle::Dotted => "dotted",
+        BorderStyle::Double => "double",
+        BorderStyle::Groove => "groove",
+        BorderStyle::Ridge => "ridge",
+        BorderStyle::Inset => "inset",
+        BorderStyle::Outset => "outset",
+        BorderStyle::Hidden => "hidden",
+    }
+}
+
+const fn format_align_items(ai: AlignItems) -> &'static str {
+    match ai {
+        AlignItems::Stretch => "stretch",
+        AlignItems::FlexStart => "flex-start",
+        AlignItems::FlexEnd => "flex-end",
+        AlignItems::Center => "center",
+        AlignItems::Baseline => "baseline",
+    }
+}
+
+const fn format_align_self(as_: AlignSelf) -> &'static str {
+    match as_ {
+        AlignSelf::Auto => "auto",
+        AlignSelf::Normal => "normal",
+        AlignSelf::Stretch => "stretch",
+        AlignSelf::FlexStart => "flex-start",
+        AlignSelf::FlexEnd => "flex-end",
+        AlignSelf::Center => "center",
+        AlignSelf::Baseline => "baseline",
     }
 }
 

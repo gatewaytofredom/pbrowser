@@ -70,6 +70,8 @@ pub struct DecodedImage {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    /// Original SVG markup when the image was an SVG, so backgrounds can re-rasterize it at tile size.
+    pub svg_source: Option<String>,
 }
 
 /// Stored HTTP cookie entry for `NetClient`'s in-memory session cookie jar.
@@ -395,7 +397,7 @@ impl NetClient {
             .get(parsed.as_str())
             .set(
                 "Accept",
-                "text/html,application/xhtml+xml,application/xml;q=0.9,image/svg+xml,image/png,image/jpeg,image/gif,*/*;q=0.8",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/svg+xml,image/png,image/jpeg,image/gif,image/x-icon,*/*;q=0.8",
             )
             .set("Accept-Language", "en-US,en;q=0.9");
         if let Some(cookie_hdr) = self.cookie_header_for(parsed) {
@@ -477,10 +479,13 @@ fn read_file_url(url: &Url) -> Result<HttpResponse, NetError> {
     let body = fs::read(&path).map_err(|e| NetError::Io(format!("{}: {e}", path.display())))?;
     let content_type = match path.extension().and_then(|e| e.to_str()) {
         Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("xht" | "xhtml") => "application/xhtml+xml; charset=utf-8",
         Some("css") => "text/css; charset=utf-8",
         Some("png") => "image/png",
         Some("jpg" | "jpeg") => "image/jpeg",
         Some("gif") => "image/gif",
+        Some("ico") => "image/x-icon",
+        Some("webp") => "image/webp",
         Some("svg") => "image/svg+xml",
         Some("txt") => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
@@ -541,6 +546,7 @@ pub fn decode_image(bytes: &[u8]) -> Result<DecodedImage, NetError> {
     let rgba = dyn_img.to_rgba8();
     let (width, height) = rgba.dimensions();
     Ok(DecodedImage {
+        svg_source: None,
         width,
         height,
         rgba: rgba.into_raw(),
@@ -598,6 +604,7 @@ fn decode_svg_image(bytes: &[u8]) -> Result<DecodedImage, NetError> {
         width: img.width,
         height: img.height,
         rgba: img.rgba,
+        svg_source: Some(text.to_string()),
     })
 }
 

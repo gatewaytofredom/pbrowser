@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="match" href="../expected/pass-green-ref.html">
+<style>
+  html, body { margin: 0; padding: 0; background-color: #ffffff; }
+  #status { width: 100px; height: 100px; background-color: #cc0000; }
+  #parent { display: none; }
+</style>
+</head>
+<body>
+<div id="status"></div>
+<div id="parent"><div id="anchor">M</div></div>
+<script>
+try {
+  var ok = true;
+  var parent = document.getElementById("parent");
+  var anchor = document.getElementById("anchor");
+
+  // insertAdjacentElement across all 4 positions
+  var e1 = document.createElement("span"); e1.id = "bb"; e1.textContent = "1";
+  var e2 = document.createElement("span"); e2.id = "ab"; e2.textContent = "2";
+  var e3 = document.createElement("span"); e3.id = "be"; e3.textContent = "3";
+  var e4 = document.createElement("span"); e4.id = "ae"; e4.textContent = "4";
+
+  anchor.insertAdjacentElement("beforebegin", e1);
+  anchor.insertAdjacentElement("afterbegin", e2);
+  anchor.insertAdjacentElement("beforeend", e3);
+  anchor.insertAdjacentElement("afterend", e4);
+
+  if (parent.children.length !== 3) ok = false;
+  if (parent.children[0].id !== "bb" || parent.children[1].id !== "anchor" || parent.children[2].id !== "ae") ok = false;
+  if (anchor.children.length !== 2) ok = false;
+  if (anchor.children[0].id !== "ab" || anchor.children[1].id !== "be") ok = false;
+
+  // insertAdjacentText across all 4 positions
+  anchor.insertAdjacentText("beforebegin", "[");
+  anchor.insertAdjacentText("afterbegin", "(");
+  anchor.insertAdjacentText("beforeend", ")");
+  anchor.insertAdjacentText("afterend", "]");
+
+  if (parent.textContent !== "1[(2M3)]4") ok = false;
+
+  // insertAdjacentHTML across all 4 positions
+  var hParent = document.createElement("div");
+  hParent.innerHTML = '<p id="hAnchor">X</p>';
+  var hAnchor = hParent.firstElementChild;
+  hAnchor.insertAdjacentHTML("beforebegin", '<i id="h1">a</i>');
+  hAnchor.insertAdjacentHTML("afterbegin", '<i id="h2">b</i>');
+  hAnchor.insertAdjacentHTML("beforeend", '<i id="h3">c</i>');
+  hAnchor.insertAdjacentHTML("afterend", '<i id="h4">d</i>');
+
+  if (hParent.children.length !== 3) ok = false;
+  if (hParent.children[0].id !== "h1" || hParent.children[1].id !== "hAnchor" || hParent.children[2].id !== "h4") ok = false;
+  if (hAnchor.children.length !== 2 || hAnchor.children[0].id !== "h2" || hAnchor.children[1].id !== "h3") ok = false;
+  if (hParent.textContent !== "abXcd") ok = false;
+
+  if (ok) {
+    document.getElementById("status").style.backgroundColor = "#008000";
+  }
+} catch (e) {}
+</script>
+</body>
+</html>

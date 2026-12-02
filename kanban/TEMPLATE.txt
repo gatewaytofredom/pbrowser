@@ -1,0 +1,23 @@
+ID: 000
+TITLE: Short imperative task title
+PRIORITY: P1
+AREA: layout
+STATUS: backlog
+CLAIMED_BY: none
+DEPENDS_ON: none
+CREATED: 2026-12-02
+UPDATED: 2026-12-02
+
+GOAL:
+Describe what needs to be achieved and why.
+
+CONTEXT / FILES:
+- path/to/relevant/file.rs
+
+ACCEPTANCE CRITERIA:
+- [ ] Criterion 1
+- [ ] cargo test --workspace --quiet passes
+- [ ] Relevant reftests/benchmarks verified with zero unintended regressions
+
+NOTES:
+- (none yet)

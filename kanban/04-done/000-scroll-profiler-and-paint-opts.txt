@@ -1,0 +1,28 @@
+ID: 000
+TITLE: Add scroll profiler and optimize gradients, rounded clips, and SVG cache
+PRIORITY: P1
+AREA: paint, app
+STATUS: done
+CLAIMED_BY: antigravity
+DEPENDS_ON: none
+CREATED: 2026-12-02
+UPDATED: 2026-12-02
+
+GOAL:
+Build a scroll profiling CLI/script and optimize the top per-frame paint hotspots.
+
+CONTEXT / FILES:
+- crates/paint/src/rasterizer.rs
+- crates/paint/src/framebuffer.rs
+- crates/paint/src/background.rs
+- crates/paint/src/svg.rs
+- crates/app/src/cli.rs
+- scripts/profile_scroll.py
+
+ACCEPTANCE CRITERIA:
+- [x] `pbrowser --profile-scroll` and `scripts/profile_scroll.py` implemented
+- [x] Corner-only `RoundedClipLayer`, gradient 1D LUTs + axis-aligned fast paths, BackgroundImage culling, and SVG_CACHE landed
+- [x] `cargo test --workspace --quiet` 284/284 passed; `sites` 24/24 passed
+
+NOTES:
+- 2026-12-02: Torture scroll benchmark improved from 3723.42ms (avg 18.43ms, 202/202 >16ms) to 624.21ms (avg 3.09ms, 0/202 >16ms) — 6.0x speedup.

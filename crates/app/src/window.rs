@@ -8,7 +8,10 @@ use core_arena::{NodeId, NodeKind};
 use css::InteractionState;
 use layout::{FontId, FontSet, HitKind};
 use net::{NetClient, resolve_url};
-use paint::{ClipRect, Framebuffer, GlyphCache, PaintOptions, StrokeStyle, paint_display_list};
+use paint::{
+    ClipRect, Framebuffer, GlyphCache, PaintOptions, ScaledImageCache, StrokeStyle,
+    paint_display_list, paint_display_list_cached,
+};
 use softbuffer::{Context, Surface};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -96,6 +99,10 @@ struct BrowserApp {
 
     fb: Framebuffer,
     glyph_cache: GlyphCache,
+    scaled_images: ScaledImageCache,
+    last_painted_scroll_y: Option<f32>,
+    /// Viewport-relative bounds of each `position: fixed` layer (empty if none).
+    fixed_bounds: Vec<ClipRect>,
 }
 
 impl BrowserApp {
@@ -147,6 +154,7 @@ impl BrowserApp {
             &page.layout,
             &page.resources.base_url,
         );
+        let fixed_bounds = paint::fixed_layer_bounds(&page.layout, width as f32);
         let mut app = Self {
             client,
             width,
@@ -185,9 +193,20 @@ impl BrowserApp {
             cursor_pos: (0.0, 0.0),
             fb: Framebuffer::new(width, height, [255, 255, 255, 255]),
             glyph_cache: GlyphCache::new(),
+            scaled_images: ScaledImageCache::new(),
+            last_painted_scroll_y: None,
+            fixed_bounds,
         };
         app.scroll_to_url_fragment(&final_url);
         app
+    }
+
+    fn on_page_or_layout_changed(&mut self, clear_scaled_images: bool) {
+        self.last_painted_scroll_y = None;
+        self.fixed_bounds = paint::fixed_layer_bounds(&self.page.layout, self.width as f32);
+        if clear_scaled_images {
+            self.scaled_images.clear();
+        }
     }
 
     fn request_redraw(&mut self) {
@@ -210,7 +229,46 @@ impl BrowserApp {
     }
 
     fn navigate(&mut self, raw_url: &str, push_history: bool) {
+        if let Some(code) = javascript_url_body(raw_url) {
+            self.run_javascript_url(&code);
+            return;
+        }
         self.navigate_with_redirects(raw_url, push_history, 0);
+    }
+
+    /// Executes a `javascript:` URL in the current page instead of navigating (HTML §7.4.2.3,
+    /// minus the "replace document with the result string" step, which no modern site relies on).
+    fn run_javascript_url(&mut self, code: &str) {
+        if let Err(err) = self
+            .page
+            .js
+            .exec_script(&mut self.page.resources.parsed.dom, code)
+        {
+            eprintln!("[js] javascript: URL error: {err}");
+        }
+        let dirty = self.page.js.take_dom_dirty();
+        self.apply_js_dom_mutation(dirty);
+    }
+
+    /// Follows a clicked link after its `click` handlers ran: runs `javascript:` URLs in-page,
+    /// handles same-document fragments, and otherwise navigates, unless a handler already
+    /// navigated or submitted a form (which would otherwise navigate twice).
+    fn follow_link(&mut self, href: &str, dom_dirty: bool) {
+        if let Some(code) = javascript_url_body(href) {
+            if !self.apply_js_dom_mutation(dom_dirty) {
+                self.run_javascript_url(&code);
+            }
+            return;
+        }
+        let Ok(resolved) = resolve_url(&self.page.resources.base_url, href) else {
+            self.apply_js_dom_mutation(dom_dirty);
+            return;
+        };
+        if is_same_document_hash_nav(&self.page.resources.final_url, &resolved) {
+            self.navigate_same_document_hash(&resolved, dom_dirty, true);
+        } else if !self.apply_js_dom_mutation(dom_dirty) {
+            self.navigate(&resolved, true);
+        }
     }
 
     fn navigate_with_redirects(&mut self, raw_url: &str, push_history: bool, redirect_depth: u8) {
@@ -292,6 +350,7 @@ impl BrowserApp {
         self.premat_back = None;
         self.back_motor_predictor.reset();
         self.scroll.reset();
+        self.on_page_or_layout_changed(true);
         self.scroll_to_url_fragment(&final_url);
         self.predictor.reset();
         self.prefetch_visual = None;
@@ -382,6 +441,7 @@ impl BrowserApp {
 
         self.link_targets = entry.link_targets;
         self.history_idx = target_idx;
+        self.on_page_or_layout_changed(true);
         self.scroll.reset();
         let max_s = self.max_scroll();
         self.scroll.set_scroll_y(entry.scroll_y.clamp(0.0, max_s));
@@ -585,6 +645,7 @@ impl BrowserApp {
             &page.resources.base_url,
         );
         self.page = page;
+        self.on_page_or_layout_changed(true);
         self.scroll.reset();
         self.url_field.set_text(final_url.clone());
         self.url_focused = false;
@@ -641,7 +702,9 @@ impl BrowserApp {
         }
     }
 
-    fn apply_js_dom_mutation(&mut self, dom_dirty: bool) {
+    /// Applies script side effects; returns `true` when it navigated away (JS navigation or
+    /// a `form.submit()`), in which case the caller must not run its own default action.
+    fn apply_js_dom_mutation(&mut self, dom_dirty: bool) -> bool {
         let cur_url = self.page.resources.final_url.clone();
         for raw_cookie in self.page.js.drain_written_cookies() {
             self.client.set_cookie_from_js(&cur_url, &raw_cookie);
@@ -651,10 +714,17 @@ impl BrowserApp {
             && resolved != self.page.resources.final_url
         {
             self.navigate(&resolved, true);
-            return;
+            return true;
+        }
+        if let Some(form) = self.page.js.take_pending_form_submit() {
+            if dom_dirty {
+                self.sync_form_values_from_dom();
+            }
+            self.submit_active_form(form);
+            return true;
         }
         if !dom_dirty {
-            return;
+            return false;
         }
         self.sync_form_values_from_dom();
         let vp_h = viewport_height(self.height);
@@ -671,6 +741,7 @@ impl BrowserApp {
             &self.page.resources.base_url,
         );
         self.needs_redraw = true;
+        false
     }
 
     fn handle_click(&mut self, x: f32, y: f32) {
@@ -760,18 +831,7 @@ impl BrowserApp {
         }
 
         match hit.kind {
-            HitKind::Link { href, .. } => {
-                if let Ok(resolved) = resolve_url(&self.page.resources.base_url, &href) {
-                    if is_same_document_hash_nav(&self.page.resources.final_url, &resolved) {
-                        self.navigate_same_document_hash(&resolved, click_res.dom_dirty, true);
-                    } else {
-                        self.apply_js_dom_mutation(click_res.dom_dirty);
-                        self.navigate(&resolved, true);
-                    }
-                } else {
-                    self.apply_js_dom_mutation(click_res.dom_dirty);
-                }
-            }
+            HitKind::Link { href, .. } => self.follow_link(&href, click_res.dom_dirty),
             HitKind::TextInput { node_id } | HitKind::Textarea { node_id } => {
                 self.focused_control = Some(node_id);
                 self.page.form_values.entry(node_id).or_insert_with(|| {
@@ -799,19 +859,13 @@ impl BrowserApp {
                 self.apply_js_dom_mutation(true || click_res.dom_dirty || change_res.dom_dirty);
             }
             HitKind::SubmitButton { node_id } => {
-                self.apply_js_dom_mutation(click_res.dom_dirty);
-                self.submit_active_form(node_id);
+                if !self.apply_js_dom_mutation(click_res.dom_dirty) {
+                    self.submit_active_form(node_id);
+                }
             }
             _ => {
-                if let Some(href) = hit.link_href
-                    && let Ok(resolved) = resolve_url(&self.page.resources.base_url, &href)
-                {
-                    if is_same_document_hash_nav(&self.page.resources.final_url, &resolved) {
-                        self.navigate_same_document_hash(&resolved, click_res.dom_dirty, true);
-                    } else {
-                        self.apply_js_dom_mutation(click_res.dom_dirty);
-                        self.navigate(&resolved, true);
-                    }
+                if let Some(href) = hit.link_href {
+                    self.follow_link(&href, click_res.dom_dirty);
                 } else {
                     self.focused_control = None;
                     self.apply_js_dom_mutation(click_res.dom_dirty);
@@ -908,6 +962,7 @@ impl BrowserApp {
         }
         if self.fb.width != self.width || self.fb.height != self.height {
             self.fb.resize(self.width, self.height, [255, 255, 255, 255]);
+            self.last_painted_scroll_y = None;
         }
 
         let fonts = FontSet::global();
@@ -924,24 +979,132 @@ impl BrowserApp {
             .map(|id| self.page.layout.rect_of(id))
             .filter(|r| r[2] > 0.0 && r[3] > 0.0);
 
+        let cur_sy = self.scroll.scroll_y().round();
         if self.skip_next_viewport_paint {
             self.skip_next_viewport_paint = false;
+            self.last_painted_scroll_y = Some(cur_sy);
         } else {
-            paint_display_list(
-                &mut self.fb,
-                &self.page.layout,
-                fonts,
-                &self.page.resources.images,
-                &mut self.glyph_cache,
-                PaintOptions {
-                    scroll_x: 0.0,
-                    scroll_y: self.scroll.scroll_y(),
-                    viewport_offset_x: 0.0,
-                    viewport_offset_y: CHROME_HEIGHT as f32,
-                    viewport_clip: Some(vp_clip),
-                    focused_rect,
-                },
-            );
+            let can_scroll_blit = !self.debug_prefetch
+                && focused_rect.is_none();
+            let mut did_scroll_blit = false;
+
+            if can_scroll_blit && let Some(prev_sy) = self.last_painted_scroll_y {
+                let delta = cur_sy as i32 - prev_sy as i32;
+                let sb_x0 = (self.width as i32 - 14).max(0);
+                let sb_strip = ClipRect::new(sb_x0, vp_clip.y0, self.width as i32, vp_clip.y1);
+                if delta == 0 {
+                    // Sub-pixel scroll delta < 0.5px: only refresh scrollbar column.
+                    paint_display_list_cached(
+                        &mut self.fb,
+                        &self.page.layout,
+                        fonts,
+                        &self.page.resources.images,
+                        &mut self.glyph_cache,
+                        &mut self.scaled_images,
+                        PaintOptions {
+                            scroll_x: 0.0,
+                            scroll_y: cur_sy,
+                            viewport_offset_x: 0.0,
+                            viewport_offset_y: CHROME_HEIGHT as f32,
+                            viewport_clip: Some(sb_strip),
+                            focused_rect: None,
+                        },
+                    );
+                    did_scroll_blit = true;
+                } else if delta.abs() < vp_h as i32 {
+                    self.fb.scroll_vertical(vp_clip, delta);
+                    let strip_clip = if delta > 0 {
+                        ClipRect::new(0, vp_clip.y1 - delta, self.width as i32, vp_clip.y1)
+                    } else {
+                        ClipRect::new(0, vp_clip.y0, self.width as i32, vp_clip.y0 - delta)
+                    };
+                    paint_display_list_cached(
+                        &mut self.fb,
+                        &self.page.layout,
+                        fonts,
+                        &self.page.resources.images,
+                        &mut self.glyph_cache,
+                        &mut self.scaled_images,
+                        PaintOptions {
+                            scroll_x: 0.0,
+                            scroll_y: cur_sy,
+                            viewport_offset_x: 0.0,
+                            viewport_offset_y: CHROME_HEIGHT as f32,
+                            viewport_clip: Some(strip_clip),
+                            focused_rect: None,
+                        },
+                    );
+                    // Fixed layers moved with the blit: repaint them and the ghost they left.
+                    for region in paint::fixed_repaint_regions(
+                        &self.fixed_bounds,
+                        delta,
+                        CHROME_HEIGHT as i32,
+                        vp_clip,
+                    ) {
+                        paint_display_list_cached(
+                            &mut self.fb,
+                            &self.page.layout,
+                            fonts,
+                            &self.page.resources.images,
+                            &mut self.glyph_cache,
+                            &mut self.scaled_images,
+                            PaintOptions {
+                                scroll_x: 0.0,
+                                scroll_y: cur_sy,
+                                viewport_offset_x: 0.0,
+                                viewport_offset_y: CHROME_HEIGHT as f32,
+                                viewport_clip: Some(region),
+                                focused_rect: None,
+                            },
+                        );
+                    }
+                    // Erase old scrollbar thumb in the remaining vertical range.
+                    let rem_sb = if delta > 0 {
+                        ClipRect::new(sb_x0, vp_clip.y0, self.width as i32, vp_clip.y1 - delta)
+                    } else {
+                        ClipRect::new(sb_x0, vp_clip.y0 - delta, self.width as i32, vp_clip.y1)
+                    };
+                    if !rem_sb.is_empty() {
+                        paint_display_list_cached(
+                            &mut self.fb,
+                            &self.page.layout,
+                            fonts,
+                            &self.page.resources.images,
+                            &mut self.glyph_cache,
+                            &mut self.scaled_images,
+                            PaintOptions {
+                                scroll_x: 0.0,
+                                scroll_y: cur_sy,
+                                viewport_offset_x: 0.0,
+                                viewport_offset_y: CHROME_HEIGHT as f32,
+                                viewport_clip: Some(rem_sb),
+                                focused_rect: None,
+                            },
+                        );
+                    }
+                    did_scroll_blit = true;
+                }
+            }
+
+            if !did_scroll_blit {
+                paint_display_list_cached(
+                    &mut self.fb,
+                    &self.page.layout,
+                    fonts,
+                    &self.page.resources.images,
+                    &mut self.glyph_cache,
+                    &mut self.scaled_images,
+                    PaintOptions {
+                        scroll_x: 0.0,
+                        scroll_y: cur_sy,
+                        viewport_offset_x: 0.0,
+                        viewport_offset_y: CHROME_HEIGHT as f32,
+                        viewport_clip: Some(vp_clip),
+                        focused_rect,
+                    },
+                );
+            }
+            self.last_painted_scroll_y = if can_scroll_blit { Some(cur_sy) } else { None };
         }
 
         if self.debug_prefetch {
@@ -1417,6 +1580,7 @@ impl ApplicationHandler for BrowserApp {
                     let old_vp_h = viewport_height(self.height);
                     self.width = size.width;
                     self.height = size.height;
+                    self.on_page_or_layout_changed(false);
                     let vp_h = viewport_height(self.height);
                     self.breakpoints.record_observed(self.width, vp_h);
 
@@ -1450,6 +1614,28 @@ impl ApplicationHandler for BrowserApp {
                             self.page.timings.layout_us = 0;
                             self.page.timings.style_memory_bytes = self.page.styles.memory_bytes();
                             self.page.timings.layout_memory_bytes = self.page.layout.memory_bytes();
+                            self.page.js.set_style_table_with_sheets(
+                                self.page.styles.clone(),
+                                self.page.resources.external_css_sources.clone(),
+                            );
+                            self.page.js.set_external_style_links(
+                                crate::pipeline::build_js_external_links(
+                                    &self.page.resources.external_sheets,
+                                ),
+                            );
+                            crate::pipeline::install_relayout_hook(
+                                &mut self.page.js,
+                                css::Viewport {
+                                    width: self.width as f32,
+                                    height: vp_h as f32,
+                                },
+                                &self.page.resources.image_sizes,
+                            );
+                            self.page.js.set_layout_geometry(
+                                &self.page.layout.node_rects,
+                                self.page.layout.content_width,
+                                self.page.layout.content_height,
+                            );
                         } else {
                             // Preserve the outgoing layout so toggling back is instant.
                             let old_styles = self.page.styles.clone();
@@ -1874,6 +2060,11 @@ impl ApplicationHandler for BrowserApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        // Pump any queued JS timers / requestAnimationFrame callbacks on the live event loop.
+        if self.page.js.has_pending_timers() {
+            let dirty = self.page.js.tick_timers(&mut self.page.resources.parsed.dom);
+            self.apply_js_dom_mutation(dirty);
+        }
         // Check if a hovered link passed the 65ms hover-intent debounce threshold.
         if let Some(hover_url) = self.predictor.poll_hover_intent(now) {
             let current = self.page.resources.final_url.clone();
@@ -2143,5 +2334,33 @@ mod tests {
             find_fragment_target_y(&parsed.dom, &layout_arena, "does-not-exist"),
             None
         );
+    }
+}
+
+/// Returns the percent-decoded script of a `javascript:` URL (ASCII case-insensitive scheme,
+/// leading whitespace/C0 controls ignored as by the URL parser), or `None` for other URLs.
+fn javascript_url_body(url: &str) -> Option<String> {
+    let t = url.trim_start_matches(|c: char| c <= ' ');
+    let scheme = t.get(..11)?;
+    if !scheme.eq_ignore_ascii_case("javascript:") {
+        return None;
+    }
+    let bytes = crate::pipeline::percent_decode_bytes(&t[11..]);
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[cfg(test)]
+mod javascript_url_tests {
+    use super::javascript_url_body;
+
+    #[test]
+    fn detects_and_decodes_javascript_urls() {
+        assert_eq!(
+            javascript_url_body("javascript:document.searchsite.submit();").as_deref(),
+            Some("document.searchsite.submit();")
+        );
+        assert_eq!(javascript_url_body("  JavaScript:a%20=%201").as_deref(), Some("a = 1"));
+        assert_eq!(javascript_url_body("https://example.com/javascript:x"), None);
+        assert_eq!(javascript_url_body("java"), None);
     }
 }

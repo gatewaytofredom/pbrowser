@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; padding: 0; background-color: #ffffff; }
+  .flex-box {
+    position: relative;
+    width: 300px;
+    height: 120px;
+    background-color: #f1f5f9;
+    margin-bottom: 16px;
+  }
+  .f1 { position: absolute; left: 0; top: 0; width: 60px; height: 30px; background-color: #0284c7; }
+  .f2 { position: absolute; left: 70px; top: 45px; width: 60px; height: 30px; background-color: #10b981; }
+  .f3 { position: absolute; left: 140px; top: 90px; width: 60px; height: 30px; background-color: #f59e0b; }
+  .grid-box {
+    position: relative;
+    width: 200px;
+    height: 240px;
+    background-color: #e2e8f0;
+  }
+  .g { position: absolute; width: 40px; height: 40px; background-color: #6366f1; }
+  .g1 { left: 60px; top: 30px; }
+  .g2 { left: 160px; top: 30px; }
+  .g3 { left: 60px; top: 170px; }
+  .g4 { left: 160px; top: 170px; }
+</style>
+</head>
+<body>
+  <div class="flex-box">
+    <div class="f1"></div>
+    <div class="f2"></div>
+    <div class="f3"></div>
+  </div>
+  <div class="grid-box">
+    <div class="g g1"></div>
+    <div class="g g2"></div>
+    <div class="g g3"></div>
+    <div class="g g4"></div>
+  </div>
+</body>
+</html>

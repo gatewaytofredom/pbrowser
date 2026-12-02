@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="match" href="../expected/pass-green-ref.html">
+<style>
+  html, body { margin: 0; padding: 0; background-color: #ffffff; }
+  #status { width: 100px; height: 100px; background-color: #cc0000; }
+</style>
+</head>
+<body>
+<div id="status"></div>
+<script>
+try {
+  var ok = true;
+  if (1..toString() !== "1") ok = false;
+  if (10..toString(16) !== "a") ok = false;
+  if (255..toString(2) !== "11111111") ok = false;
+  if ((42).toString() !== "42") ok = false;
+  if (1.5.toString() !== "1.5") ok = false;
+  if (1..toFixed(2) !== "1.00") ok = false;
+
+  if (ok) {
+    document.getElementById("status").style.backgroundColor = "#008000";
+  }
+} catch (e) {}
+</script>
+</body>
+</html>

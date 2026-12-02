@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="match" href="../expected/mdn-grid-display-contents-layout-ref.html">
+<style>
+  html, body { margin: 0; padding: 0; background-color: #ffffff; }
+  .page {
+    display: grid;
+    grid-template-columns: 180px 1fr;
+    gap: 16px;
+    width: 600px;
+    background-color: #f8fafc;
+  }
+  .contents { display: contents; }
+  .sidebar { height: 120px; background-color: #1e293b; }
+  .article { height: 120px; background-color: #38bdf8; }
+</style>
+</head>
+<body>
+  <div class="page">
+    <div class="contents">
+      <div class="sidebar"></div>
+      <div class="article"></div>
+    </div>
+  </div>
+</body>
+</html>

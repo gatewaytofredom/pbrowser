@@ -11,7 +11,10 @@ pub struct JsAudit {
     pub snippets_scanned: usize,
     pub total_js_bytes: usize,
     pub js_dependency_class: JsDependencyClass,
+    /// Unimplemented or stubbed JS/WebAPI features (fed into missing-feature ROI backlog).
     pub feature_hits: BTreeMap<String, usize>,
+    /// Implemented JS syntax, builtins, and WebAPIs observed in inline scripts/handlers.
+    pub supported_feature_hits: BTreeMap<String, usize>,
 }
 
 /// High-level classification of how much a page relies on JS for initial content.
@@ -54,15 +57,20 @@ pub fn audit_js(
 
     for snippet in snippets {
         out.total_js_bytes += snippet.len();
-        scan_js_snippet(snippet, &mut out.feature_hits);
+        scan_js_snippet(snippet, &mut out.feature_hits, &mut out.supported_feature_hits);
     }
 
     out
 }
 
 /// Token-aware single-pass JS scanner that skips comments and string literals
-/// while tallying ES syntax constructs and WebAPI identifiers.
-fn scan_js_snippet(src: &str, hits: &mut BTreeMap<String, usize>) {
+/// while tallying ES syntax constructs and WebAPI identifiers into unsupported (`hits`)
+/// vs implemented (`supported_hits`).
+fn scan_js_snippet(
+    src: &str,
+    hits: &mut BTreeMap<String, usize>,
+    supported_hits: &mut BTreeMap<String, usize>,
+) {
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -106,7 +114,9 @@ fn scan_js_snippet(src: &str, hits: &mut BTreeMap<String, usize>) {
         }
         // Template literals `` `...` ``
         if b == b'`' {
-            *hits.entry("js:syntax:template-literal".to_string()).or_insert(0) += 1;
+            *supported_hits
+                .entry("js:syntax:template-literal".to_string())
+                .or_insert(0) += 1;
             i += 1;
             while i < len {
                 if bytes[i] == b'\\' && i + 1 < len {
@@ -124,22 +134,30 @@ fn scan_js_snippet(src: &str, hits: &mut BTreeMap<String, usize>) {
 
         // Operators of interest
         if b == b'=' && i + 1 < len && bytes[i + 1] == b'>' {
-            *hits.entry("js:syntax:arrow-fn".to_string()).or_insert(0) += 1;
+            *supported_hits
+                .entry("js:syntax:arrow-fn".to_string())
+                .or_insert(0) += 1;
             i += 2;
             continue;
         }
         if b == b'?' && i + 1 < len && bytes[i + 1] == b'.' {
-            *hits.entry("js:syntax:optional-chaining".to_string()).or_insert(0) += 1;
+            *supported_hits
+                .entry("js:syntax:optional-chaining".to_string())
+                .or_insert(0) += 1;
             i += 2;
             continue;
         }
         if b == b'?' && i + 1 < len && bytes[i + 1] == b'?' {
-            *hits.entry("js:syntax:nullish-coalescing".to_string()).or_insert(0) += 1;
+            *supported_hits
+                .entry("js:syntax:nullish-coalescing".to_string())
+                .or_insert(0) += 1;
             i += 2;
             continue;
         }
         if b == b'.' && i + 2 < len && bytes[i + 1] == b'.' && bytes[i + 2] == b'.' {
-            *hits.entry("js:syntax:spread-rest".to_string()).or_insert(0) += 1;
+            *supported_hits
+                .entry("js:syntax:spread-rest".to_string())
+                .or_insert(0) += 1;
             i += 3;
             continue;
         }
@@ -153,7 +171,7 @@ fn scan_js_snippet(src: &str, hits: &mut BTreeMap<String, usize>) {
             }
             let ident = &src[start..i];
             let preceded_by_dot = start > 0 && bytes[start - 1] == b'.';
-            classify_ident(ident, preceded_by_dot, hits);
+            classify_ident(ident, preceded_by_dot, hits, supported_hits);
             continue;
         }
 
@@ -171,48 +189,73 @@ fn is_ident_continue(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
 
-fn classify_ident(ident: &str, preceded_by_dot: bool, hits: &mut BTreeMap<String, usize>) {
+fn classify_ident(
+    ident: &str,
+    preceded_by_dot: bool,
+    hits: &mut BTreeMap<String, usize>,
+    supported_hits: &mut BTreeMap<String, usize>,
+) {
     // ES language syntax / runtime constructs (only when not a property access like `obj.class`)
     if !preceded_by_dot {
         match ident {
             "const" | "let" => {
-                *hits.entry("js:syntax:const/let".to_string()).or_insert(0) += 1;
+                *supported_hits
+                    .entry("js:syntax:const/let".to_string())
+                    .or_insert(0) += 1;
                 return;
             }
             "async" | "await" => {
-                *hits.entry("js:syntax:async/await".to_string()).or_insert(0) += 1;
+                *supported_hits
+                    .entry("js:syntax:async/await".to_string())
+                    .or_insert(0) += 1;
                 return;
             }
             "class" => {
-                *hits.entry("js:syntax:class".to_string()).or_insert(0) += 1;
+                *supported_hits
+                    .entry("js:syntax:class".to_string())
+                    .or_insert(0) += 1;
                 return;
             }
             "import" | "export" => {
-                *hits.entry("js:syntax:esm-import/export".to_string()).or_insert(0) += 1;
+                *hits
+                    .entry("js:syntax:esm-import/export".to_string())
+                    .or_insert(0) += 1;
                 return;
             }
             "Promise" => {
-                *hits.entry("js:runtime:Promise".to_string()).or_insert(0) += 1;
+                *supported_hits
+                    .entry("js:runtime:Promise".to_string())
+                    .or_insert(0) += 1;
                 return;
             }
             "Map" | "Set" | "WeakMap" | "WeakSet" => {
-                *hits.entry("js:runtime:Map/Set".to_string()).or_insert(0) += 1;
+                *supported_hits
+                    .entry("js:runtime:Map/Set".to_string())
+                    .or_insert(0) += 1;
                 return;
             }
             "Symbol" => {
-                *hits.entry("js:runtime:Symbol".to_string()).or_insert(0) += 1;
+                *supported_hits
+                    .entry("js:runtime:Symbol".to_string())
+                    .or_insert(0) += 1;
                 return;
             }
             "Proxy" => {
-                *hits.entry("js:runtime:Proxy".to_string()).or_insert(0) += 1;
+                *supported_hits
+                    .entry("js:runtime:Proxy".to_string())
+                    .or_insert(0) += 1;
                 return;
             }
             "JSON" => {
-                *hits.entry("js:runtime:JSON".to_string()).or_insert(0) += 1;
+                *supported_hits
+                    .entry("js:runtime:JSON".to_string())
+                    .or_insert(0) += 1;
                 return;
             }
             "RegExp" => {
-                *hits.entry("js:runtime:RegExp".to_string()).or_insert(0) += 1;
+                *supported_hits
+                    .entry("js:runtime:RegExp".to_string())
+                    .or_insert(0) += 1;
                 return;
             }
             "Intl" => {
@@ -223,7 +266,23 @@ fn classify_ident(ident: &str, preceded_by_dot: bool, hits: &mut BTreeMap<String
         }
     }
 
-    // WebAPI / DOM API surfaces (match both standalone globals and method/property accesses)
+    // Genuinely unimplemented or stubbed WebAPI surfaces stay in `feature_hits`.
+    if let Some(gap_key) = match ident {
+        "fetch" => Some("webapi:net:fetch"),
+        "indexedDB" => Some("webapi:storage:IndexedDB"),
+        "pushState" | "replaceState" => Some("webapi:history:pushState"),
+        "IntersectionObserver" => Some("webapi:observer:IntersectionObserver"),
+        "MutationObserver" => Some("webapi:observer:MutationObserver"),
+        "ResizeObserver" => Some("webapi:observer:ResizeObserver"),
+        "WebSocket" => Some("webapi:net:WebSocket"),
+        "Worker" | "SharedWorker" | "serviceWorker" => Some("webapi:workers:Worker"),
+        _ => None,
+    } {
+        *hits.entry(gap_key.to_string()).or_insert(0) += 1;
+        return;
+    }
+
+    // Implemented WebAPI / DOM API surfaces go into `supported_feature_hits`.
     let webapi = match ident {
         "querySelector" | "querySelectorAll" => Some("webapi:dom:querySelector"),
         "getElementById" => Some("webapi:dom:getElementById"),
@@ -246,11 +305,9 @@ fn classify_ident(ident: &str, preceded_by_dot: bool, hits: &mut BTreeMap<String
         "dataset" => Some("webapi:dom:dataset"),
         "getBoundingClientRect" | "offsetWidth" | "offsetHeight" | "clientWidth"
         | "clientHeight" | "scrollTop" | "scrollLeft" => Some("webapi:layout:geometry-read"),
-        "fetch" => Some("webapi:net:fetch"),
         "XMLHttpRequest" => Some("webapi:net:XMLHttpRequest"),
         "localStorage" | "sessionStorage" => Some("webapi:storage:WebStorage"),
         "cookie" => Some("webapi:storage:document.cookie"),
-        "indexedDB" => Some("webapi:storage:IndexedDB"),
         "setTimeout" | "setInterval" | "clearTimeout" | "clearInterval" => {
             Some("webapi:timers:setTimeout/Interval")
         }
@@ -258,13 +315,7 @@ fn classify_ident(ident: &str, preceded_by_dot: bool, hits: &mut BTreeMap<String
         "matchMedia" => Some("webapi:cssom:matchMedia"),
         "getComputedStyle" => Some("webapi:cssom:getComputedStyle"),
         "URL" | "URLSearchParams" => Some("webapi:url:URL/SearchParams"),
-        "pushState" | "replaceState" => Some("webapi:history:pushState"),
-        "IntersectionObserver" => Some("webapi:observer:IntersectionObserver"),
-        "MutationObserver" => Some("webapi:observer:MutationObserver"),
-        "ResizeObserver" => Some("webapi:observer:ResizeObserver"),
         "CustomEvent" => Some("webapi:events:CustomEvent"),
-        "WebSocket" => Some("webapi:net:WebSocket"),
-        "Worker" | "SharedWorker" | "serviceWorker" => Some("webapi:workers:Worker"),
         "navigator" => Some("webapi:bom:navigator"),
         "location" => Some("webapi:bom:location"),
         "console" => Some("webapi:console"),
@@ -273,6 +324,6 @@ fn classify_ident(ident: &str, preceded_by_dot: bool, hits: &mut BTreeMap<String
     };
 
     if let Some(key) = webapi {
-        *hits.entry(key.to_string()).or_insert(0) += 1;
+        *supported_hits.entry(key.to_string()).or_insert(0) += 1;
     }
 }

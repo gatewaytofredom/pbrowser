@@ -9,7 +9,7 @@
 
 use std::mem::size_of;
 
-use app::pipeline::{build_form_submission, load_html_in_memory, render_to_framebuffer};
+use app::pipeline::{build_form_submission, load_html_in_memory, load_response, render_to_framebuffer};
 use core_arena::{NodeId, NodeKind, TagId, bloom_mask, bloom_matches};
 use css::{
     BoxStyle, Color, Display, FontFamily, InheritedStyle, InteractionState, Viewport,
@@ -17,6 +17,7 @@ use css::{
 };
 use html::parse_html;
 use layout::{DrawCmd, FontSet, FormValues, HitKind, ImageSizes, layout_document};
+use net::{HttpResponse, NetClient};
 use paint::GlyphCache;
 
 #[test]
@@ -339,4 +340,270 @@ fn full_pipeline_renders_non_blank_framebuffer() {
     assert!(has_orange, "expected #ff6600 banner pixels in framebuffer");
     assert!(has_beige, "expected #f6f6ef background pixels in framebuffer");
     assert!(has_dark_text, "expected dark rasterized text pixels in framebuffer");
+}
+
+#[test]
+fn in_memory_pipeline_exposes_styles_and_layout_to_initial_scripts_and_dcl() {
+    let html = r#"<!doctype html>
+    <html><head><style>
+        body { margin: 0; }
+        #box { width: 240px; height: 80px; color: rgb(10, 20, 30); }
+        #after { width: 120px; height: 40px; }
+    </style></head><body>
+        <div id="box">Box</div>
+        <div id="out"></div>
+        <script>
+            var el = document.getElementById('box');
+            var r = el.getBoundingClientRect();
+            var c = getComputedStyle(el).color;
+            var out = document.getElementById('out');
+            out.setAttribute('data-init-w', String(r.width));
+            out.setAttribute('data-init-color', c);
+            var added = document.createElement('div');
+            added.id = 'added';
+            added.setAttribute('style', 'width: 150px; height: 30px;');
+            document.body.appendChild(added);
+            document.addEventListener('DOMContentLoaded', function() {
+                var ar = document.getElementById('added').getBoundingClientRect();
+                out.setAttribute('data-dcl-w', String(ar.width));
+            });
+        </script>
+    </body></html>"#;
+
+    let page = load_html_in_memory(html, 800, 600);
+    let dom = &page.resources.parsed.dom;
+    let out = (0..dom.len())
+        .map(|i| NodeId(i as u32))
+        .find(|&id| dom.kind(id) == NodeKind::Element && dom.attr_id(id) == Some("out"))
+        .expect("#out element");
+
+    assert_eq!(dom.attr(out, "data-init-w"), Some("240"));
+    assert_eq!(dom.attr(out, "data-init-color"), Some("rgb(10, 20, 30)"));
+    assert_eq!(dom.attr(out, "data-dcl-w"), Some("150"));
+}
+
+#[test]
+fn pipeline_selects_picture_source_and_srcset_images() {
+    let png_a = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIW2P4z8DwHwAFAAH/F1FwBgAAAABJRU5ErkJggg==";
+    let png_b = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIW2NgaGD4DwAChAGAZM0bBgAAAABJRU5ErkJggg==";
+    let html = format!(
+        r#"<!doctype html><html><body>
+            <picture>
+                <source media="(min-width: 800px)" srcset="{png_a} 1x">
+                <img id="pic" src="fallback.png" srcset="{png_b} 1x" width="40" height="40">
+            </picture>
+        </body></html>"#
+    );
+
+    let client = NetClient::new();
+    let resp = HttpResponse {
+        final_url: "https://test.example/".to_string(),
+        status: 200,
+        content_type: "text/html".to_string(),
+        body: html.into_bytes(),
+    };
+    let page = load_response(&client, resp, 1024, 768, 0.0);
+    let dom = &page.resources.parsed.dom;
+    let img = (0..dom.len())
+        .map(|i| NodeId(i as u32))
+        .find(|&id| dom.kind(id) == NodeKind::Element && dom.attr_id(id) == Some("pic"))
+        .expect("#pic img");
+
+    assert_eq!(page.resources.image_sizes.selected_src(img), Some(png_a));
+    assert!(page.resources.images.contains_key(png_a));
+
+    let emitted = page.layout.display_list.iter().find_map(|cmd| match cmd {
+        DrawCmd::DrawImage { src, node_id, .. } if *node_id == img => Some(src.as_str()),
+        _ => None,
+    });
+    assert_eq!(emitted, Some(png_a));
+}
+
+#[test]
+fn disabled_link_stylesheet_excluded_and_script_relayout_freshness() {
+    // 1. Disabled <link> stylesheet (mdBook light/dark theme highlight pattern)
+    // 2. Omitted <body> after <link> + script-to-script and in-script/DCL layout geometry freshness
+    let light_css = "data:text/css,.hljs{background:rgb(246,247,246);}.narrow{width:120px;height:20px;}.wide{width:240px;}.dcl-added{width:180px;}";
+    let dark_css = "data:text/css,.hljs{background:rgb(25,31,38);}";
+    let html = format!(
+        r#"<!doctype html>
+        <link id="light" rel="stylesheet" href="{light_css}">
+        <link id="dark" rel="stylesheet" href="{dark_css}">
+        <div id="t" class="narrow"></div>
+        <code id="c">let x = 1;</code>
+        <div id="out"></div>
+        <script>
+            document.getElementById('dark').disabled = true;
+            var code = document.getElementById('c');
+            code.classList.add('hljs');
+            var t = document.getElementById('t');
+            var w0 = t.getBoundingClientRect().width;
+            t.className = 'wide';
+            var w1 = t.getBoundingClientRect().width;
+            window._s1 = w0 + '|' + w1 + '|' + getComputedStyle(code).backgroundColor;
+        </script>
+        <script>
+            var t2 = document.getElementById('t');
+            var w2 = t2.getBoundingClientRect().width;
+            document.addEventListener('DOMContentLoaded', function() {{
+                var added = document.createElement('div');
+                added.className = 'dcl-added';
+                document.body.appendChild(added);
+                var aw = added.getBoundingClientRect().width;
+                t2.style.width = '300px';
+                var w3 = t2.getBoundingClientRect().width;
+                document.getElementById('out').setAttribute('data-res', window._s1 + '|' + w2 + '|' + aw + '|' + w3);
+            }});
+        </script>"#
+    );
+
+    let client = NetClient::new();
+    let resp = HttpResponse {
+        final_url: "https://test.example/".to_string(),
+        status: 200,
+        content_type: "text/html".to_string(),
+        body: html.into_bytes(),
+    };
+    let page = load_response(&client, resp, 800, 600, 0.0);
+    let dom = &page.resources.parsed.dom;
+
+    let code_id = (0..dom.len())
+        .map(|i| NodeId(i as u32))
+        .find(|&id| dom.kind(id) == NodeKind::Element && dom.attr_id(id) == Some("c"))
+        .expect("#c code");
+    assert_eq!(
+        page.styles.box_style(code_id).background_color,
+        Color::rgb(246, 247, 246),
+        "disabled dark stylesheet must not win over light stylesheet"
+    );
+
+    let out_id = (0..dom.len())
+        .map(|i| NodeId(i as u32))
+        .find(|&id| dom.kind(id) == NodeKind::Element && dom.attr_id(id) == Some("out"))
+        .expect("#out");
+    assert_eq!(
+        dom.attr(out_id, "data-res"),
+        Some("120|240|rgb(246, 247, 246)|240|180|300")
+    );
+}
+
+
+fn find_by_id(dom: &core_arena::DomArena, id: &str) -> NodeId {
+    (0..dom.len())
+        .map(|i| NodeId(i as u32))
+        .find(|&n| dom.kind(n) == NodeKind::Element && dom.attr(n, "id") == Some(id))
+        .unwrap_or_else(|| panic!("#{id} not found"))
+}
+
+fn text_of(dom: &core_arena::DomArena, n: NodeId) -> String {
+    dom.descendants(n)
+        .filter(|&d| dom.kind(d) == NodeKind::Text)
+        .map(|d| dom.text(d))
+        .collect()
+}
+
+/// Legacy-page behaviours from the Palisade/Wayback audit: obfuscated `eval`+`unescape`
+/// email writers, `document.write` split across calls, writes from `<head>`, written
+/// scripts, stable `currentScript` handles across splices, `window.onload`, named forms.
+#[test]
+fn document_write_load_event_and_named_forms_in_pipeline() {
+    let html = r#"<!doctype html>
+    <html><head>
+        <script>
+            // Head loader: metadata stays in <head>, content goes to the top of <body>.
+            document.write('<meta name="from-head" content="1"><p id="hp">head-written</p>');
+            window.order = ['head'];
+        </script>
+    </head><body>
+        <p id="foot">Send feedback to <script>
+            function enk(){var i,j,x,y,x="__ENK__";while(x=eval(x));}
+            enk();
+        </script> | done</p>
+        <div id="split"><script>
+            document.write('<ul id="list"><li>a</li>');
+            document.write('<li>b</li></ul>');
+            document.writeln('<script>window.order.push("written-" + document.currentScript.tagName);<\/script>');
+        </script></div>
+        <script id="later">
+            window.order.push('later:' + (document.currentScript && document.currentScript.id));
+        </script>
+        <form name="searchsite" action="/search/" method="post"><input name="search" value="q"></form>
+        <div id="out"></div>
+        <script>
+            window.onload = function () {
+                var out = document.getElementById('out');
+                out.setAttribute('data-order', window.order.join(','));
+                out.setAttribute('data-ready', document.readyState);
+                out.setAttribute('data-form', document.searchsite.tagName + '|' + document.forms.length
+                    + '|' + typeof document.searchsite.submit + '|' + typeof document.nosuchthing);
+            };
+        </script>
+    </body></html>"#
+    .replace("__ENK__", "x=\\\"783d223634366636333735366436353665373432653737373236393734363532383232336336313230363837323635363633643563323236643631363936633734366633613734363536313664343036353738363136643730366336353265373436353733373435633232336537343635363136643430363537383631366437303663363532653734363537333734336332663631336532323239336233303362223b793d27273b666f7228693d303b693c782e6c656e6774683b692b3d32297b792b3d756e657363617065282725272b782e73756273747228692c3229293b7d79\\\";y='';for(i=0;i<x.length;i+=2){y+=unescape('%'+x.substr(i,2));}y");
+
+    let page = load_html_in_memory(&html, 800, 600);
+    let dom = &page.resources.parsed.dom;
+    dom.validate_invariants().expect("DOM invariants after document.write splices");
+
+    // Obfuscated writer produced a real link, in place (inside the footer paragraph).
+    let foot = find_by_id(dom, "foot");
+    let link = dom
+        .descendants(foot)
+        .find(|&d| dom.kind(d) == NodeKind::Element && dom.tag(d) == TagId::A)
+        .expect("written mailto link");
+    assert_eq!(dom.attr(link, "href"), Some("mailto:team@example.test"));
+    let foot_text = text_of(dom, foot);
+    let link_pos = foot_text.find("team@example.test").unwrap();
+    assert!(foot_text.find("Send feedback").unwrap() < link_pos);
+    assert!(link_pos < foot_text.find("| done").unwrap(), "written after the script: {foot_text:?}");
+
+    // Markup split across two write() calls balanced into one list.
+    let list = find_by_id(dom, "list");
+    assert_eq!(dom.children(list).filter(|&c| dom.kind(c) == NodeKind::Element).count(), 2);
+
+    // Head-written content: metadata stays in <head>, the paragraph lands in <body>.
+    let hp = find_by_id(dom, "hp");
+    let in_body = std::iter::successors(dom.parent(hp), |&p| dom.parent(p))
+        .any(|p| dom.kind(p) == NodeKind::Element && dom.tag(p) == TagId::Body);
+    assert!(in_body, "head-written <p> must be routed into <body>");
+    let meta_in_head = (0..dom.len()).map(|i| NodeId(i as u32)).any(|n| {
+        dom.kind(n) == NodeKind::Element
+            && dom.attr(n, "name") == Some("from-head")
+            && dom.parent(n).is_some_and(|p| dom.tag(p) == TagId::Head)
+    });
+    assert!(meta_in_head);
+
+    // Written script ran right after its writer; later currentScript still correct after splices;
+    // window.onload ran with readyState complete; named form access works.
+    let out = find_by_id(dom, "out");
+    assert_eq!(dom.attr(out, "data-order"), Some("head,written-SCRIPT,later:later"));
+    assert_eq!(dom.attr(out, "data-ready"), Some("complete"));
+    assert_eq!(dom.attr(out, "data-form"), Some("FORM|1|function|undefined"));
+
+    // Written content was laid out (no stale layout after the coalesced refresh).
+    let r = page.layout.rect_of(link);
+    assert!(r[2] > 0.0 && r[3] > 0.0, "written link must be laid out: {r:?}");
+}
+
+#[test]
+fn document_write_after_load_is_ignored_and_form_submit_is_queued() {
+    let html = r#"<!doctype html><html><body>
+        <p id="p">kept</p>
+        <form id="f" name="f" action="/s" method="get"><input name="q" value="x"></form>
+    </body></html>"#;
+    let mut page = load_html_in_memory(html, 800, 600);
+    page.js
+        .exec_script(
+            &mut page.resources.parsed.dom,
+            "document.write('<h1 id=\"wipe\">gone</h1>'); document.f.submit();",
+        )
+        .unwrap();
+    let dom = &page.resources.parsed.dom;
+    assert!(
+        (0..dom.len()).all(|i| dom.attr(NodeId(i as u32), "id") != Some("wipe")),
+        "post-load document.write must not modify the loaded document"
+    );
+    let form = page.js.take_pending_form_submit().expect("form.submit() queued");
+    assert_eq!(dom.attr(form, "id"), Some("f"));
+    assert!(page.js.take_pending_form_submit().is_none());
 }

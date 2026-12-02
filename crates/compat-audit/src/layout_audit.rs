@@ -53,13 +53,22 @@ pub fn audit_layout(dom: &DomArena, layout: &LayoutArena) -> LayoutAudit {
 
     // 2. Scan DOM elements for zero-size visible boxes and sibling overlap
     let mut child_rects: Vec<[f32; 4]> = Vec::with_capacity(32);
+    let mut svg_until: u32 = 0;
 
     for i in 0..dom.len() {
         let id = NodeId(i as u32);
         if dom.kind(id) != NodeKind::Element {
             continue;
         }
+        let in_svg = (i as u32) < svg_until;
         let tag = dom.tag(id);
+        let sub_end = dom.subtree_end(id);
+        if tag == TagId::Svg && sub_end > svg_until {
+            svg_until = sub_end;
+        }
+        if in_svg {
+            continue;
+        }
         if matches!(
             tag,
             TagId::Html

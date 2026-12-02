@@ -27,11 +27,15 @@ pub use parser::{
     parse_stylesheet,
 };
 pub use style::{
-    BackgroundImage, BackgroundPosition, BackgroundRepeat, BackgroundSize, BackgroundStyle,
-    BorderCollapse, BorderStyle, BoxSizing, BoxStyle, Clear, Color, CompactLength, Display, Float,
-    FontFamily, FontStyle, GradientStop, GridStyle, GridTrack, InheritedStyle, LinearGradient,
-    ListStyleType, Overflow, Position, PseudoElementStyle, RadialGradient, StyleStats, StyleTable,
-    TextAlign, TextDecoration, Transform2D, VerticalAlign, Viewport, Visibility, WhiteSpace,
+    AlignContent, AlignItems, AlignSelf, BackgroundImage, BackgroundPosition, BackgroundRepeat,
+    BackgroundSize, BackgroundStyle, BorderCollapse, BorderStyle, BoxAlignmentStyle, BoxSizing,
+    BoxStyle, Clear, Color, CompactLength, Display, FlexDirection, FlexStyle, FlexWrap, Float,
+    FontFamily, FontStyle, GradientStop, GridStyle, GridTrack, InheritedStyle, JustifyContent,
+    JustifyItems, JustifySelf, LinearGradient, ListStyleType, OutlineStyleData, Overflow,
+    OverflowWrap, Position, PseudoElementStyle, RadialGradient, StyleStats, StyleTable, TextAlign,
+    TextTransform,
+    TextDecoration, TextOverflow, TextWrapStyle, Transform2D, VerticalAlign, Viewport, Visibility,
+    WhiteSpace, WordBreak,
 };
 pub use ua::UA_STYLESHEET;
 pub use vars::{CustomPropertyTable, is_custom_property};
@@ -957,5 +961,154 @@ mod tests {
 
         assert_eq!(table.inherited(a_sib).color, Color::rgb(0xff, 0xa5, 0));
         assert_ne!(table.inherited(a_sib).font_size, 99.0);
+    }
+
+    #[test]
+    fn shared_interface_side_tables_display_contents_and_computed_props() {
+        let mut dom = DomArena::new();
+        let doc = dom.push_document();
+        let html = dom.push_element(doc, "html", &[]);
+        let body = dom.push_element(html, "body", &[]);
+        let div = dom.push_element(body, "div", &[("class", "box")]);
+        dom.finalize_tree();
+
+        let mut table = compute_styles_from_css(
+            &dom,
+            &[".box { color: #112233; background-color: rgb(10, 20, 30); font-size: 20px; width: 50%; }"],
+            Viewport::default(),
+            InteractionState::default(),
+        );
+
+        // Default getters return defaults without populating sparse side-tables.
+        assert_eq!(table.box_alignment(div), BoxAlignmentStyle::default());
+        assert_eq!(table.text_wrap(div), TextWrapStyle::default());
+        assert_eq!(table.outline(div), OutlineStyleData::default());
+        assert!(!table.outline(div).is_visible());
+
+        // Setters store non-defaults and clear when reset to defaults.
+        let align = BoxAlignmentStyle {
+            align_self: AlignSelf::Center,
+            justify_self: JustifySelf::FlexEnd,
+            justify_items: JustifyItems::FlexStart,
+            align_content: AlignContent::SpaceBetween,
+        };
+        table.set_box_alignment(div, align);
+        assert_eq!(table.box_alignment(div), align);
+        assert_eq!(
+            align.align_self.resolve(AlignItems::Stretch),
+            AlignItems::Center
+        );
+        assert_eq!(
+            AlignSelf::Auto.resolve(AlignItems::Baseline),
+            AlignItems::Baseline
+        );
+        assert_eq!(
+            align.justify_items.to_align_items(),
+            AlignItems::FlexStart
+        );
+
+        let tw = TextWrapStyle {
+            overflow_wrap: OverflowWrap::BreakWord,
+            word_break: WordBreak::BreakAll,
+            text_overflow: TextOverflow::Ellipsis,
+        };
+        table.set_text_wrap(div, tw);
+        assert_eq!(table.text_wrap(div), tw);
+
+        let outline = OutlineStyleData {
+            width: 2.0,
+            style: BorderStyle::Solid,
+            color: Color::rgb(255, 0, 0),
+            offset: 4.0,
+        };
+        table.set_outline(div, outline);
+        assert_eq!(table.outline(div), outline);
+        assert!(table.outline(div).is_visible());
+
+        // Display::Contents roundtrips through BoxStyle and get_computed_prop.
+        table.box_style_mut(div).display = Display::Contents;
+        assert!(table.box_style(div).is_contents());
+        assert_eq!(table.get_computed_prop(div, "display"), "contents");
+        assert_eq!(table.get_computed_prop(div, "color"), "rgb(17, 34, 51)");
+        assert_eq!(
+            table.get_computed_prop(div, "backgroundColor"),
+            "rgb(10, 20, 30)"
+        );
+        assert_eq!(table.get_computed_prop(div, "font-size"), "20px");
+        assert_eq!(table.get_computed_prop(div, "width"), "50%");
+        assert_eq!(table.get_computed_prop(div, "align-self"), "center");
+        assert_eq!(table.get_computed_prop(div, "justifySelf"), "flex-end");
+        assert_eq!(table.get_computed_prop(div, "alignContent"), "space-between");
+        assert_eq!(table.get_computed_prop(div, "overflowWrap"), "break-word");
+        assert_eq!(table.get_computed_prop(div, "word-break"), "break-all");
+        assert_eq!(table.get_computed_prop(div, "text-overflow"), "ellipsis");
+        assert_eq!(table.get_computed_prop(div, "outline-width"), "2px");
+        assert_eq!(table.get_computed_prop(div, "outline-style"), "solid");
+        assert_eq!(
+            table.get_computed_prop(div, "outlineColor"),
+            "rgb(255, 0, 0)"
+        );
+        assert_eq!(table.get_computed_prop(div, "outline-offset"), "4px");
+        assert_eq!(table.get_computed_prop(div, "unknown-prop"), "");
+
+        // Resetting sparse entries removes them from the backing maps.
+        table.set_box_alignment(div, BoxAlignmentStyle::default());
+        table.set_text_wrap(div, TextWrapStyle::default());
+        table.set_outline(div, OutlineStyleData::default());
+        assert!(table.box_alignments.is_empty());
+        assert!(table.text_wraps.is_empty());
+        assert!(table.outlines.is_empty());
+    }
+
+    #[test]
+    fn text_transform_indent_letter_spacing_cascade() {
+        let mut dom = DomArena::new();
+        let doc = dom.push_document();
+        let html = dom.push_element(doc, "html", &[]);
+        let body = dom.push_element(html, "body", &[]);
+        let div = dom.push_element(body, "div", &[]);
+        let child = dom.push_element(div, "span", &[]);
+        let bad = dom.push_element(body, "p", &[]);
+        let clip = dom.push_element(body, "em", &[]);
+        dom.finalize_tree();
+
+        let css = r#"
+            div { font-size: 20px; text-transform: uppercase; text-indent: -2em; letter-spacing: 0.1em; }
+            span { font-size: 10px; }
+            p { letter-spacing: 3px; letter-spacing: -1000 em; text-indent: 50%; text-transform: capitalize; }
+            em { background: linear-gradient(red, blue); -webkit-background-clip: text; font-family: "Trebuchet MS", Georgia, serif; }
+        "#;
+        let t = compute_styles_from_css(&dom, &[css], Viewport::default(), InteractionState::default());
+
+        let d = t.inherited(div);
+        assert_eq!(d.text_transform, TextTransform::Uppercase);
+        assert_eq!(d.text_indent.to_px_raw(), Some(-40.0), "em resolves against own font-size");
+        assert!((d.letter_spacing - 2.0).abs() < 1e-4);
+        // Inherited as computed values (not re-resolved against the child's font-size).
+        let c = t.inherited(child);
+        assert_eq!(c.text_transform, TextTransform::Uppercase);
+        assert_eq!(c.text_indent.to_px_raw(), Some(-40.0));
+        assert!((c.letter_spacing - 2.0).abs() < 1e-4);
+
+        // `-1000 em` (space before the unit) is invalid: the earlier `3px` must win.
+        let b = t.inherited(bad);
+        assert!((b.letter_spacing - 3.0).abs() < 1e-4);
+        assert_eq!(b.text_indent.to_percent_raw(), Some(50.0));
+        assert_eq!(b.text_transform, TextTransform::Capitalize);
+        assert_eq!(t.get_computed_prop(bad, "letter-spacing"), "3px");
+        assert_eq!(t.get_computed_prop(bad, "text-transform"), "capitalize");
+        assert_eq!(t.get_computed_prop(div, "text-indent"), "-40px");
+
+        assert!(t.background(clip).is_some_and(|bg| bg.clip_text));
+        assert_eq!(t.inherited(clip).font_family, FontFamily::Sans, "Trebuchet MS is sans-serif");
+    }
+
+    #[test]
+    fn parse_length_rejects_space_before_unit() {
+        use crate::properties::{LengthSpec, parse_length};
+        assert_eq!(parse_length("-1000 em", false, false), None);
+        assert_eq!(parse_length("10 px", false, false), None);
+        assert_eq!(parse_length("  -2.5em  ", false, false), Some(LengthSpec::Em(-2.5)));
+        assert_eq!(parse_length("0", false, false), Some(LengthSpec::Px(0.0)));
     }
 }

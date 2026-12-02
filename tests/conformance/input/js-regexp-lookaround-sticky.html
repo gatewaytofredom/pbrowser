@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="match" href="../expected/pass-green-ref.html">
+<style>
+  html, body { margin: 0; padding: 0; background-color: #ffffff; }
+  #status { width: 100px; height: 100px; background-color: #cc0000; }
+</style>
+</head>
+<body>
+<div id="status"></div>
+<script>
+try {
+  var ok = true;
+
+  // Positive and negative lookahead
+  if (/(?=b)/.test("a") !== false) ok = false;
+  if (/a(?=b)/.test("ab") !== true) ok = false;
+  if (/a(?!b)/.test("ab") !== false) ok = false;
+  if (/a(?!b)/.test("ac") !== true) ok = false;
+
+  // Positive and negative lookbehind
+  var lb = /(?<=@)\w+/.exec("u@dom");
+  if (!lb || lb[0] !== "dom") ok = false;
+  if (/(?<!-)\d+/.test("-5") !== false) ok = false;
+  if (/(?<!-)\d+/.test("a5") !== true) ok = false;
+
+  // Sticky /y and lastIndex
+  var sticky = /a/y;
+  sticky.lastIndex = 0;
+  if (sticky.test("ba") !== false || sticky.lastIndex !== 0) ok = false;
+  sticky.lastIndex = 1;
+  if (sticky.test("ba") !== true || sticky.lastIndex !== 2) ok = false;
+
+  // Global /g updates lastIndex across .exec()
+  var glob = /\w+/g;
+  var m1 = glob.exec("foo bar");
+  var idx1 = glob.lastIndex;
+  var m2 = glob.exec("foo bar");
+  var idx2 = glob.lastIndex;
+  var m3 = glob.exec("foo bar");
+  if (!m1 || m1[0] !== "foo" || idx1 !== 3) ok = false;
+  if (!m2 || m2[0] !== "bar" || idx2 !== 7) ok = false;
+  if (m3 !== null || glob.lastIndex !== 0) ok = false;
+
+  if (ok) {
+    document.getElementById("status").style.backgroundColor = "#008000";
+  }
+} catch (e) {}
+</script>
+</body>
+</html>

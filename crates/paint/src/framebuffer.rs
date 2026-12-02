@@ -124,6 +124,52 @@ impl Framebuffer {
         self.pixels.fill(fill);
     }
 
+    /// Shift pixels inside `clip` vertically by `-delta_y` pixels (positive `delta_y`
+    /// scrolls content upward to reveal new content at the bottom).
+    pub fn scroll_vertical(&mut self, clip: ClipRect, delta_y: i32) {
+        let clip = clip.intersect(self.full_clip());
+        if clip.is_empty() || delta_y == 0 {
+            return;
+        }
+        let h = clip.y1 - clip.y0;
+        let abs_d = delta_y.abs();
+        if abs_d >= h {
+            return;
+        }
+        let stride = self.width as usize;
+        let x0 = clip.x0 as usize;
+        let x1 = clip.x1 as usize;
+
+        // Fast path: full-width clip can shift the entire contiguous slice in one memmove.
+        if x0 == 0 && x1 == stride {
+            let start = (clip.y0 as usize) * stride;
+            let end = (clip.y1 as usize) * stride;
+            let shift = (abs_d as usize) * stride;
+            if delta_y > 0 {
+                self.pixels.copy_within(start + shift..end, start);
+            } else {
+                self.pixels.copy_within(start..end - shift, start + shift);
+            }
+            return;
+        }
+
+        let row_len = x1 - x0;
+        if delta_y > 0 {
+            for y in clip.y0..(clip.y1 - delta_y) {
+                let src = ((y + delta_y) as usize) * stride + x0;
+                let dst = (y as usize) * stride + x0;
+                self.pixels.copy_within(src..src + row_len, dst);
+            }
+        } else {
+            let d = -delta_y;
+            for y in ((clip.y0 + d)..clip.y1).rev() {
+                let src = ((y - d) as usize) * stride + x0;
+                let dst = (y as usize) * stride + x0;
+                self.pixels.copy_within(src..src + row_len, dst);
+            }
+        }
+    }
+
     #[inline]
     pub const fn full_clip(&self) -> ClipRect {
         ClipRect::full(self.width, self.height)
@@ -134,14 +180,23 @@ impl Framebuffer {
         if rgba[3] == 0 || w <= 0.0 || h <= 0.0 || clip.is_empty() {
             return;
         }
-        let x0 = (x.floor() as i32).max(clip.x0).max(0);
-        let y0 = (y.floor() as i32).max(clip.y0).max(0);
-        let x1 = ((x + w).ceil() as i32)
-            .min(clip.x1)
-            .min(self.width as i32);
-        let y1 = ((y + h).ceil() as i32)
-            .min(clip.y1)
-            .min(self.height as i32);
+        // CSS pixel snapping: snap both edges with `round()` so an integer-sized box at a
+        // fractional offset keeps its exact pixel width/height and adjacent boxes share a
+        // crisp seam without 1px overlap. Preserve subpixel hairlines (`0 < w < 1`).
+        let rx0 = x.round() as i32;
+        let ry0 = y.round() as i32;
+        let mut rx1 = (x + w).round() as i32;
+        let mut ry1 = (y + h).round() as i32;
+        if rx1 == rx0 && w > 0.0 {
+            rx1 = rx0 + 1;
+        }
+        if ry1 == ry0 && h > 0.0 {
+            ry1 = ry0 + 1;
+        }
+        let x0 = rx0.max(clip.x0).max(0);
+        let y0 = ry0.max(clip.y0).max(0);
+        let x1 = rx1.min(clip.x1).min(self.width as i32);
+        let y1 = ry1.min(clip.y1).min(self.height as i32);
 
         if x0 >= x1 || y0 >= y1 {
             return;
@@ -170,9 +225,51 @@ impl Framebuffer {
         }
     }
 
-    /// Fill an axis-aligned rectangle with anti-aliased uniform `border_radius`, clipped to `clip`.
+    /// Fill a rectangle with anti-aliased per-corner radii (`[tl, tr, br, bl]`), clipped to `clip`.
     #[allow(clippy::too_many_arguments)]
     pub fn fill_rounded_rect(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radii: [f32; 4],
+        rgba: [u8; 4],
+        clip: ClipRect,
+    ) {
+        if rgba[3] == 0 || w <= 0.0 || h <= 0.0 || clip.is_empty() {
+            return;
+        }
+        let radii = normalize_radii(radii, w, h);
+        if radii.iter().all(|&r| (r - radii[0]).abs() < 1e-3) {
+            self.fill_rounded_rect_uniform(x, y, w, h, radii[0], rgba, clip);
+            return;
+        }
+        let x0 = (x.floor() as i32).max(clip.x0).max(0);
+        let y0 = (y.floor() as i32).max(clip.y0).max(0);
+        let x1 = ((x + w).ceil() as i32).min(clip.x1).min(self.width as i32);
+        let y1 = ((y + h).ceil() as i32).min(clip.y1).min(self.height as i32);
+        let (mid_x, mid_y) = (x + w * 0.5, y + h * 0.5);
+        let (hx, hy) = (w * 0.5, h * 0.5);
+        let stride = self.width as usize;
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let ax = (px as f32 + 0.5) - mid_x;
+                let ay = (py as f32 + 0.5) - mid_y;
+                let cov = (0.5 - sd_rounded_corners(ax, ay, hx, hy, radii)).clamp(0.0, 1.0);
+                if cov <= 0.0 {
+                    continue;
+                }
+                let a = (cov * rgba[3] as f32 + 0.5) as u8;
+                let di = py as usize * stride + px as usize;
+                self.pixels[di] = blend_over(self.pixels[di], rgba[0], rgba[1], rgba[2], a);
+            }
+        }
+    }
+
+    /// Uniform-radius fill used by `fill_rounded_rect` for the common all-corners-equal case.
+    #[allow(clippy::too_many_arguments)]
+    fn fill_rounded_rect_uniform(
         &mut self,
         x: f32,
         y: f32,
@@ -191,14 +288,23 @@ impl Framebuffer {
             return;
         }
 
-        let x0 = (x.floor() as i32).max(clip.x0).max(0);
-        let y0 = (y.floor() as i32).max(clip.y0).max(0);
-        let x1 = ((x + w).ceil() as i32)
-            .min(clip.x1)
-            .min(self.width as i32);
-        let y1 = ((y + h).ceil() as i32)
-            .min(clip.y1)
-            .min(self.height as i32);
+        // CSS pixel snapping: snap both edges with `round()` so an integer-sized box at a
+        // fractional offset keeps its exact pixel width/height and adjacent boxes share a
+        // crisp seam without 1px overlap. Preserve subpixel hairlines (`0 < w < 1`).
+        let rx0 = x.round() as i32;
+        let ry0 = y.round() as i32;
+        let mut rx1 = (x + w).round() as i32;
+        let mut ry1 = (y + h).round() as i32;
+        if rx1 == rx0 && w > 0.0 {
+            rx1 = rx0 + 1;
+        }
+        if ry1 == ry0 && h > 0.0 {
+            ry1 = ry0 + 1;
+        }
+        let x0 = rx0.max(clip.x0).max(0);
+        let y0 = ry0.max(clip.y0).max(0);
+        let x1 = rx1.min(clip.x1).min(self.width as i32);
+        let y1 = ry1.min(clip.y1).min(self.height as i32);
         if x0 >= x1 || y0 >= y1 {
             return;
         }
@@ -301,7 +407,7 @@ impl Framebuffer {
         draw_corner_band(mid_y1, y1);
     }
 
-    /// Draw a 4-sided box border with optional anti-aliased uniform `border_radius`.
+    /// Draw a 4-sided box border with anti-aliased per-corner outer radii (`[tl, tr, br, bl]`).
     #[allow(clippy::too_many_arguments)]
     pub fn draw_rounded_border(
         &mut self,
@@ -312,18 +418,13 @@ impl Framebuffer {
         widths: [f32; 4],
         colors: [[u8; 4]; 4],
         styles: [StrokeStyle; 4],
-        radius: f32,
+        radii: [f32; 4],
         clip: ClipRect,
     ) {
         if w <= 0.0 || h <= 0.0 || clip.is_empty() {
             return;
         }
-        let r = radius.clamp(0.0, (w * 0.5).min(h * 0.5));
-        if r <= 0.5 {
-            self.draw_border(x, y, w, h, widths, colors, styles, clip);
-            return;
-        }
-
+        let radii = normalize_radii(radii, w, h);
         let [wt, wr, wb, wl] = widths;
         let uniform_solid = wt > 0.0
             && (wt - wr).abs() < 0.01
@@ -333,12 +434,16 @@ impl Framebuffer {
             && colors[0] == colors[1]
             && colors[0] == colors[2]
             && colors[0] == colors[3];
-
-        if !uniform_solid {
+        if !uniform_solid || radii.iter().all(|&r| r <= 0.5) {
             self.draw_border(x, y, w, h, widths, colors, styles, clip);
             return;
         }
+        if radii.iter().all(|&r| (r - radii[0]).abs() < 1e-3) {
+            self.draw_rounded_border_uniform(x, y, w, h, widths, colors, styles, radii[0], clip);
+            return;
+        }
 
+        // Per-corner outer radii with a uniform solid border: coverage = outer - inner.
         let rgba = colors[0];
         if rgba[3] == 0 {
             return;
@@ -346,12 +451,76 @@ impl Framebuffer {
         let bw = wt;
         let x0 = (x.floor() as i32).max(clip.x0).max(0);
         let y0 = (y.floor() as i32).max(clip.y0).max(0);
-        let x1 = ((x + w).ceil() as i32)
-            .min(clip.x1)
-            .min(self.width as i32);
-        let y1 = ((y + h).ceil() as i32)
-            .min(clip.y1)
-            .min(self.height as i32);
+        let x1 = ((x + w).ceil() as i32).min(clip.x1).min(self.width as i32);
+        let y1 = ((y + h).ceil() as i32).min(clip.y1).min(self.height as i32);
+        let (mid_x, mid_y) = (x + w * 0.5, y + h * 0.5);
+        let (hx, hy) = (w * 0.5, h * 0.5);
+        let (hxi, hyi) = (hx - bw, hy - bw);
+        let inner_r = radii.map(|r| (r - bw).max(0.0));
+        let stride = self.width as usize;
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let ax = (px as f32 + 0.5) - mid_x;
+                let ay = (py as f32 + 0.5) - mid_y;
+                let cov_o = (0.5 - sd_rounded_corners(ax, ay, hx, hy, radii)).clamp(0.0, 1.0);
+                if cov_o <= 0.0 {
+                    continue;
+                }
+                let cov_i = if hxi <= 0.0 || hyi <= 0.0 {
+                    0.0
+                } else {
+                    (0.5 - sd_rounded_corners(ax, ay, hxi, hyi, inner_r)).clamp(0.0, 1.0)
+                };
+                let cov = cov_o * (1.0 - cov_i);
+                if cov <= 0.0 {
+                    continue;
+                }
+                let a = (cov * rgba[3] as f32 + 0.5) as u8;
+                let di = py as usize * stride + px as usize;
+                self.pixels[di] = blend_over(self.pixels[di], rgba[0], rgba[1], rgba[2], a);
+            }
+        }
+    }
+
+    /// Uniform-radius border used by `draw_rounded_border` for the all-corners-equal case.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_rounded_border_uniform(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        widths: [f32; 4],
+        colors: [[u8; 4]; 4],
+        _styles: [StrokeStyle; 4],
+        radius: f32,
+        clip: ClipRect,
+    ) {
+        let r = radius.clamp(0.0, (w * 0.5).min(h * 0.5));
+        let [wt, _wr, _wb, _wl] = widths;
+
+        let rgba = colors[0];
+        if rgba[3] == 0 {
+            return;
+        }
+        let bw = wt;
+        // CSS pixel snapping: snap both edges with `round()` so an integer-sized box at a
+        // fractional offset keeps its exact pixel width/height and adjacent boxes share a
+        // crisp seam without 1px overlap. Preserve subpixel hairlines (`0 < w < 1`).
+        let rx0 = x.round() as i32;
+        let ry0 = y.round() as i32;
+        let mut rx1 = (x + w).round() as i32;
+        let mut ry1 = (y + h).round() as i32;
+        if rx1 == rx0 && w > 0.0 {
+            rx1 = rx0 + 1;
+        }
+        if ry1 == ry0 && h > 0.0 {
+            ry1 = ry0 + 1;
+        }
+        let x0 = rx0.max(clip.x0).max(0);
+        let y0 = ry0.max(clip.y0).max(0);
+        let x1 = rx1.min(clip.x1).min(self.width as i32);
+        let y1 = ry1.min(clip.y1).min(self.height as i32);
         if x0 >= x1 || y0 >= y1 {
             return;
         }
@@ -501,10 +670,12 @@ impl Framebuffer {
                 }
             }
             StrokeStyle::Dotted => {
-                let dot = thickness.max(1.0);
+                // Place dots on whole device pixels: a 1px dot at a fractional x would cover two
+                // pixels and, at a 2px step, render a dotted line as solid.
+                let dot = thickness.max(1.0).round();
                 let step = dot * 2.0;
-                let mut cx = x;
-                let end = x + len;
+                let mut cx = x.round();
+                let end = (x + len).round();
                 while cx < end {
                     let seg = dot.min(end - cx);
                     self.fill_rect(cx, y, seg, thickness, color, clip);
@@ -549,10 +720,11 @@ impl Framebuffer {
                 }
             }
             StrokeStyle::Dotted => {
-                let dot = thickness.max(1.0);
+                // Whole-pixel dot placement (see `draw_horizontal_stroke`).
+                let dot = thickness.max(1.0).round();
                 let step = dot * 2.0;
-                let mut cy = y;
-                let end = y + len;
+                let mut cy = y.round();
+                let end = (y + len).round();
                 while cy < end {
                     let seg = dot.min(end - cy);
                     self.fill_rect(x, cy, thickness, seg, color, clip);
@@ -623,14 +795,20 @@ impl Framebuffer {
             return;
         }
 
-        let x0 = (dst_x.floor() as i32).max(clip.x0).max(0);
-        let y0 = (dst_y.floor() as i32).max(clip.y0).max(0);
-        let x1 = ((dst_x + dst_w).ceil() as i32)
-            .min(clip.x1)
-            .min(self.width as i32);
-        let y1 = ((dst_y + dst_h).ceil() as i32)
-            .min(clip.y1)
-            .min(self.height as i32);
+        let rx0 = dst_x.round() as i32;
+        let ry0 = dst_y.round() as i32;
+        let mut rx1 = (dst_x + dst_w).round() as i32;
+        let mut ry1 = (dst_y + dst_h).round() as i32;
+        if rx1 == rx0 && dst_w > 0.0 {
+            rx1 = rx0 + 1;
+        }
+        if ry1 == ry0 && dst_h > 0.0 {
+            ry1 = ry0 + 1;
+        }
+        let x0 = rx0.max(clip.x0).max(0);
+        let y0 = ry0.max(clip.y0).max(0);
+        let x1 = rx1.min(clip.x1).min(self.width as i32);
+        let y1 = ry1.min(clip.y1).min(self.height as i32);
 
         if x0 >= x1 || y0 >= y1 {
             return;
@@ -640,101 +818,137 @@ impl Framebuffer {
         let sw = src_w as usize;
         let sh = src_h as usize;
 
-        let is_exact_1to1 = (dst_w - src_w as f32).abs() < 0.01
-            && (dst_h - src_h as f32).abs() < 0.01
-            && (dst_x - dst_x.floor()).abs() < 0.01
-            && (dst_y - dst_y.floor()).abs() < 0.01;
+        let is_1to1_size =
+            (dst_w - src_w as f32).abs() < 0.01 && (dst_h - src_h as f32).abs() < 0.01;
 
-        if is_exact_1to1 {
-            let ox = dst_x.floor() as i32;
-            let oy = dst_y.floor() as i32;
+        if is_1to1_size {
+            let ox = dst_x.round() as i32;
+            let oy = dst_y.round() as i32;
+            let x0 = ox.max(clip.x0).max(0);
+            let y0 = oy.max(clip.y0).max(0);
+            let x1 = (ox + sw as i32).min(clip.x1).min(self.width as i32);
+            let y1 = (oy + sh as i32).min(clip.y1).min(self.height as i32);
+            if x0 >= x1 || y0 >= y1 {
+                return;
+            }
+            let sx_start = (x0 - ox) as usize;
+            let count = (x1 - x0) as usize;
             for py in y0..y1 {
-                let sy = (py - oy).clamp(0, sh as i32 - 1) as usize;
-                let dst_row = (py as usize) * stride;
-                let src_row = sy * sw * 4;
-                for px in x0..x1 {
-                    let sx = (px - ox).clamp(0, sw as i32 - 1) as usize;
-                    let si = src_row + sx * 4;
-                    let a = src_rgba[si + 3];
-                    if a == 0 {
-                        continue;
+                let sy = (py - oy) as usize;
+                let dst_start = (py as usize) * stride + x0 as usize;
+                let src_start = (sy * sw + sx_start) * 4;
+                let dst_slice = &mut self.pixels[dst_start..dst_start + count];
+                let src_slice = &src_rgba[src_start..src_start + count * 4];
+                for (dst_px, s) in dst_slice.iter_mut().zip(src_slice.chunks_exact(4)) {
+                    let a = s[3];
+                    if a == 255 {
+                        *dst_px = pack_rgb(s[0], s[1], s[2]);
+                    } else if a != 0 {
+                        *dst_px = blend_over(*dst_px, s[0], s[1], s[2], a);
                     }
-                    let di = dst_row + px as usize;
-                    self.pixels[di] = blend_over(
-                        self.pixels[di],
-                        src_rgba[si],
-                        src_rgba[si + 1],
-                        src_rgba[si + 2],
-                        a,
-                    );
                 }
             }
             return;
         }
 
-        // Bilinear scaling for smooth downscaling/upscaling.
+        // Fixed-point bilinear scaling for smooth downscaling/upscaling.
         let scale_x = src_w as f32 / dst_w;
         let scale_y = src_h as f32 / dst_h;
         let max_sx = (sw - 1) as f32;
         let max_sy = (sh - 1) as f32;
 
+        // Precompute horizontal sample offsets (byte offsets into row) and 8-bit weights.
+        let count = (x1 - x0) as usize;
+        let mut x_samples: Vec<(usize, usize, u32)> = Vec::with_capacity(count);
+        for px in x0..x1 {
+            let fx = ((px as f32 + 0.5 - dst_x) * scale_x - 0.5).clamp(0.0, max_sx);
+            let sx0 = fx.floor() as usize;
+            let sx1 = (sx0 + 1).min(sw - 1);
+            let tx_fp = ((fx - sx0 as f32) * 256.0).round() as u32;
+            x_samples.push((sx0 * 4, sx1 * 4, tx_fp.min(256)));
+        }
+
         for py in y0..y1 {
             let fy = ((py as f32 + 0.5 - dst_y) * scale_y - 0.5).clamp(0.0, max_sy);
             let sy0 = fy.floor() as usize;
             let sy1 = (sy0 + 1).min(sh - 1);
-            let ty = fy - sy0 as f32;
-            let ity = 1.0 - ty;
+            let ty_fp = (((fy - sy0 as f32) * 256.0).round() as u32).min(256);
+            let ity_fp = 256 - ty_fp;
 
-            let dst_row = (py as usize) * stride;
-            let src_row0 = sy0 * sw * 4;
-            let src_row1 = sy1 * sw * 4;
+            let dst_start = (py as usize) * stride + x0 as usize;
+            let dst_slice = &mut self.pixels[dst_start..dst_start + count];
+            let row0 = &src_rgba[sy0 * sw * 4..(sy0 + 1) * sw * 4];
+            let row1 = &src_rgba[sy1 * sw * 4..(sy1 + 1) * sw * 4];
 
-            for px in x0..x1 {
-                let fx = ((px as f32 + 0.5 - dst_x) * scale_x - 0.5).clamp(0.0, max_sx);
-                let sx0 = fx.floor() as usize;
-                let sx1 = (sx0 + 1).min(sw - 1);
-                let tx = fx - sx0 as f32;
-                let itx = 1.0 - tx;
+            for (dst_px, &(i0, i1, tx_fp)) in dst_slice.iter_mut().zip(x_samples.iter()) {
+                let itx_fp = 256 - tx_fp;
+                let w00 = itx_fp * ity_fp;
+                let w10 = tx_fp * ity_fp;
+                let w01 = itx_fp * ty_fp;
+                let w11 = tx_fp * ty_fp;
 
-                let i00 = src_row0 + sx0 * 4;
-                let i10 = src_row0 + sx1 * 4;
-                let i01 = src_row1 + sx0 * 4;
-                let i11 = src_row1 + sx1 * 4;
-
-                let w00 = itx * ity;
-                let w10 = tx * ity;
-                let w01 = itx * ty;
-                let w11 = tx * ty;
-
-                let a = (src_rgba[i00 + 3] as f32 * w00
-                    + src_rgba[i10 + 3] as f32 * w10
-                    + src_rgba[i01 + 3] as f32 * w01
-                    + src_rgba[i11 + 3] as f32 * w11)
-                    .round() as u8;
+                let a = ((row0[i0 + 3] as u32 * w00
+                    + row0[i1 + 3] as u32 * w10
+                    + row1[i0 + 3] as u32 * w01
+                    + row1[i1 + 3] as u32 * w11
+                    + 32768)
+                    >> 16) as u8;
                 if a == 0 {
                     continue;
                 }
-                let r = (src_rgba[i00] as f32 * w00
-                    + src_rgba[i10] as f32 * w10
-                    + src_rgba[i01] as f32 * w01
-                    + src_rgba[i11] as f32 * w11)
-                    .round() as u8;
-                let g = (src_rgba[i00 + 1] as f32 * w00
-                    + src_rgba[i10 + 1] as f32 * w10
-                    + src_rgba[i01 + 1] as f32 * w01
-                    + src_rgba[i11 + 1] as f32 * w11)
-                    .round() as u8;
-                let b = (src_rgba[i00 + 2] as f32 * w00
-                    + src_rgba[i10 + 2] as f32 * w10
-                    + src_rgba[i01 + 2] as f32 * w01
-                    + src_rgba[i11 + 2] as f32 * w11)
-                    .round() as u8;
+                let r = ((row0[i0] as u32 * w00
+                    + row0[i1] as u32 * w10
+                    + row1[i0] as u32 * w01
+                    + row1[i1] as u32 * w11
+                    + 32768)
+                    >> 16) as u8;
+                let g = ((row0[i0 + 1] as u32 * w00
+                    + row0[i1 + 1] as u32 * w10
+                    + row1[i0 + 1] as u32 * w01
+                    + row1[i1 + 1] as u32 * w11
+                    + 32768)
+                    >> 16) as u8;
+                let b = ((row0[i0 + 2] as u32 * w00
+                    + row0[i1 + 2] as u32 * w10
+                    + row1[i0 + 2] as u32 * w01
+                    + row1[i1 + 2] as u32 * w11
+                    + 32768)
+                    >> 16) as u8;
 
-                let di = dst_row + px as usize;
-                self.pixels[di] = blend_over(self.pixels[di], r, g, b, a);
+                if a == 255 {
+                    *dst_px = pack_rgb(r, g, b);
+                } else {
+                    *dst_px = blend_over(*dst_px, r, g, b, a);
+                }
             }
         }
     }
+}
+
+/// CSS `border-radius` overlap rule: if adjacent radii along any side exceed that side's length,
+/// all radii are scaled by the same factor so the largest fits. Input and output: `[tl, tr, br, bl]`.
+pub fn normalize_radii(radii: [f32; 4], w: f32, h: f32) -> [f32; 4] {
+    let r = radii.map(|v| v.max(0.0));
+    let ratio = |len: f32, sum: f32| if sum > 0.0 { len / sum } else { f32::INFINITY };
+    let f = ratio(w, r[0] + r[1])
+        .min(ratio(h, r[1] + r[2]))
+        .min(ratio(w, r[2] + r[3]))
+        .min(ratio(h, r[3] + r[0]))
+        .min(1.0);
+    r.map(|v| v * f)
+}
+
+/// Signed distance to a rounded box whose corner radius depends on the quadrant of `(ax, ay)`
+/// relative to the center. `radii` is `[tl, tr, br, bl]`; `ax`/`ay` may have any sign.
+#[inline]
+fn sd_rounded_corners(ax: f32, ay: f32, hx: f32, hy: f32, radii: [f32; 4]) -> f32 {
+    let r = match (ax >= 0.0, ay >= 0.0) {
+        (false, false) => radii[0],
+        (true, false) => radii[1],
+        (true, true) => radii[2],
+        (false, true) => radii[3],
+    };
+    sd_rounded_box(ax.abs(), ay.abs(), hx, hy, r)
 }
 
 /// Exact signed distance from `(ax, ay)` (non-negative offsets from box center) to a rounded box
@@ -749,14 +963,45 @@ fn sd_rounded_box(ax: f32, ay: f32, hx: f32, hy: f32, r: f32) -> f32 {
 /// Saved backdrop region for anti-aliased rounded-rect overflow clipping.
 pub struct RoundedClipLayer {
     pub rect: [f32; 4],
-    pub radius: f32,
+    /// Per-corner radii `[tl, tr, br, bl]`.
+    pub radius: [f32; 4],
     pub bounds: ClipRect,
+    norm_radii: [f32; 4],
+    edge_x0: i32,
+    edge_x1: i32,
+    edge_y0: i32,
+    edge_y1: i32,
+    skip_x0: i32,
+    skip_x1: i32,
+    skip_y0: i32,
+    skip_y1: i32,
     saved: Vec<u32>,
 }
 
 impl RoundedClipLayer {
-    /// Snapshot the framebuffer pixels inside `bounds` before drawing clipped content.
-    pub fn begin(fb: &Framebuffer, rect: [f32; 4], radius: f32, clip: ClipRect) -> Self {
+    #[inline]
+    fn row_x_ranges(&self, py: i32) -> [(i32, i32); 2] {
+        let bx0 = self.bounds.x0;
+        let bx1 = self.bounds.x1;
+        if py >= self.edge_y0 && py < self.edge_y1 {
+            let (sx0, sx1) = if py >= self.skip_y0 && py < self.skip_y1 {
+                (self.edge_x0, self.edge_x1)
+            } else {
+                (self.skip_x0, self.skip_x1)
+            };
+            if sx0 < sx1 {
+                let left_end = sx0.clamp(bx0, bx1);
+                let right_start = sx1.clamp(bx0, bx1);
+                if left_end < right_start {
+                    return [(bx0, left_end), (right_start, bx1)];
+                }
+            }
+        }
+        [(bx0, bx1), (bx1, bx1)]
+    }
+
+    /// Snapshot only the boundary/corner framebuffer pixels inside `bounds` that can be masked.
+    pub fn begin(fb: &Framebuffer, rect: [f32; 4], radius: [f32; 4], clip: ClipRect) -> Self {
         let bounds = ClipRect::new(
             rect[0].floor() as i32,
             rect[1].floor() as i32,
@@ -766,23 +1011,42 @@ impl RoundedClipLayer {
         .intersect(clip)
         .intersect(fb.full_clip());
 
-        let mut saved = Vec::new();
-        if !bounds.is_empty() {
-            let w = (bounds.x1 - bounds.x0) as usize;
-            let h = (bounds.y1 - bounds.y0) as usize;
-            saved.reserve(w * h);
-            let stride = fb.width as usize;
-            for py in bounds.y0..bounds.y1 {
-                let row = (py as usize) * stride;
-                saved.extend_from_slice(&fb.pixels[row + bounds.x0 as usize..row + bounds.x1 as usize]);
-            }
-        }
-        Self {
+        let norm_radii = normalize_radii(radius, rect[2].max(0.0), rect[3].max(0.0));
+        let max_top = norm_radii[0].max(norm_radii[1]);
+        let max_bot = norm_radii[2].max(norm_radii[3]);
+        let max_left = norm_radii[0].max(norm_radii[3]);
+        let max_right = norm_radii[1].max(norm_radii[2]);
+
+        let mut layer = Self {
             rect,
             radius,
             bounds,
-            saved,
+            norm_radii,
+            edge_x0: (rect[0] + 1.0).ceil() as i32,
+            edge_x1: (rect[0] + rect[2] - 1.0).floor() as i32,
+            edge_y0: (rect[1] + 1.0).ceil() as i32,
+            edge_y1: (rect[1] + rect[3] - 1.0).floor() as i32,
+            skip_x0: (rect[0] + max_left + 1.0).ceil() as i32,
+            skip_x1: (rect[0] + rect[2] - max_right - 1.0).floor() as i32,
+            skip_y0: (rect[1] + max_top + 1.0).ceil() as i32,
+            skip_y1: (rect[1] + rect[3] - max_bot - 1.0).floor() as i32,
+            saved: Vec::new(),
+        };
+
+        if !bounds.is_empty() && norm_radii.iter().any(|&r| r > 0.5) {
+            let stride = fb.width as usize;
+            for py in bounds.y0..bounds.y1 {
+                let row = (py as usize) * stride;
+                for (rx0, rx1) in layer.row_x_ranges(py) {
+                    if rx0 < rx1 {
+                        layer
+                            .saved
+                            .extend_from_slice(&fb.pixels[row + rx0 as usize..row + rx1 as usize]);
+                    }
+                }
+            }
         }
+        layer
     }
 
     /// Mask the drawn content against the rounded rectangle and composite over the saved backdrop.
@@ -790,40 +1054,40 @@ impl RoundedClipLayer {
         if self.bounds.is_empty() || self.rect[2] <= 0.0 || self.rect[3] <= 0.0 {
             return;
         }
-        let hx = self.rect[2] * 0.5;
-        let hy = self.rect[3] * 0.5;
-        let r = self.radius.clamp(0.0, hx.min(hy));
-        if r <= 0.5 {
+        let radii = self.norm_radii;
+        if radii.iter().all(|&r| r <= 0.5) {
             return;
         }
+        let hx = self.rect[2] * 0.5;
+        let hy = self.rect[3] * 0.5;
         let mid_x = self.rect[0] + hx;
         let mid_y = self.rect[1] + hy;
-        let bw = (self.bounds.x1 - self.bounds.x0) as usize;
         let stride = fb.width as usize;
+        let mut si = 0usize;
 
         for py in self.bounds.y0..self.bounds.y1 {
-            let ay = ((py as f32 + 0.5) - mid_y).abs();
+            let ay = (py as f32 + 0.5) - mid_y;
             let dst_row = (py as usize) * stride;
-            let sav_row = ((py - self.bounds.y0) as usize) * bw;
-            for px in self.bounds.x0..self.bounds.x1 {
-                let ax = ((px as f32 + 0.5) - mid_x).abs();
-                let sd = sd_rounded_box(ax, ay, hx, hy, r);
-                let cov = (0.5 - sd).clamp(0.0, 1.0);
-                if cov >= 1.0 {
-                    continue;
-                }
-                let di = dst_row + px as usize;
-                let si = sav_row + (px - self.bounds.x0) as usize;
-                let bg = self.saved[si];
-                if cov <= 0.0 {
-                    fb.pixels[di] = bg;
-                } else {
-                    let fg = fb.pixels[di];
-                    let fr = ((fg >> 16) & 0xFF) as u8;
-                    let fg_g = ((fg >> 8) & 0xFF) as u8;
-                    let fb_b = (fg & 0xFF) as u8;
-                    let fa = (cov * 255.0 + 0.5) as u8;
-                    fb.pixels[di] = blend_over(bg, fr, fg_g, fb_b, fa);
+            for (rx0, rx1) in self.row_x_ranges(py) {
+                for px in rx0..rx1 {
+                    let ax = (px as f32 + 0.5) - mid_x;
+                    let sd = sd_rounded_corners(ax, ay, hx, hy, radii);
+                    let cov = (0.5 - sd).clamp(0.0, 1.0);
+                    if cov < 1.0 {
+                        let di = dst_row + px as usize;
+                        let bg = self.saved[si];
+                        if cov <= 0.0 {
+                            fb.pixels[di] = bg;
+                        } else {
+                            let fg = fb.pixels[di];
+                            let fr = ((fg >> 16) & 0xFF) as u8;
+                            let fg_g = ((fg >> 8) & 0xFF) as u8;
+                            let fb_b = (fg & 0xFF) as u8;
+                            let fa = (cov * 255.0 + 0.5) as u8;
+                            fb.pixels[di] = blend_over(bg, fr, fg_g, fb_b, fa);
+                        }
+                    }
+                    si += 1;
                 }
             }
         }
@@ -838,7 +1102,7 @@ mod tests {
     fn rounded_clip_layer_masks_corners() {
         let mut fb = Framebuffer::new(20, 20, [255, 255, 255, 255]);
         let clip = fb.full_clip();
-        let layer = RoundedClipLayer::begin(&fb, [0.0, 0.0, 20.0, 20.0], 10.0, clip);
+        let layer = RoundedClipLayer::begin(&fb, [0.0, 0.0, 20.0, 20.0], [10.0; 4], clip);
         fb.fill_rect(0.0, 0.0, 20.0, 20.0, [0, 0, 255, 255], clip);
         layer.finish(&mut fb);
         // Corner (0, 0) should be restored to white; center (10, 10) should be blue.

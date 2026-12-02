@@ -15,6 +15,7 @@ const PAYLOAD_MASK: u32 = (1 << TAG_SHIFT) - 1;
 const TAG_NODE: u32 = 0x0;
 const TAG_WINDOW: u32 = 0x1;
 const TAG_DOCUMENT: u32 = 0x2;
+/// Storage tag: payload `0` = `LocalStorage`, payload `1` = `SessionStorage`.
 const TAG_LOCAL_STORAGE: u32 = 0x3;
 const TAG_LOCATION: u32 = 0x4;
 const TAG_CUSTOM_ELEMENTS: u32 = 0x5;
@@ -25,6 +26,9 @@ const TAG_EVENT: u32 = 0x9;
 const TAG_MEDIA_QUERY_LIST: u32 = 0xA;
 const TAG_HISTORY: u32 = 0xB;
 const TAG_NAVIGATOR: u32 = 0xC;
+const TAG_COMPUTED_STYLE: u32 = 0xD;
+const TAG_NAMED_NODE_MAP: u32 = 0xE;
+const TAG_ATTR: u32 = 0xF;
 
 /// Decoded zero-wrapper host handle.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -33,6 +37,7 @@ pub enum HandleKind {
     Window,
     Document,
     LocalStorage,
+    SessionStorage,
     Location,
     CustomElements,
     ClassList(u32),
@@ -42,6 +47,9 @@ pub enum HandleKind {
     MediaQueryList(u32),
     History,
     Navigator,
+    ComputedStyle(u32),
+    NamedNodeMap(u32),
+    Attr(u32),
 }
 
 impl HandleKind {
@@ -52,6 +60,7 @@ impl HandleKind {
             HandleKind::Window => (TAG_WINDOW, 0),
             HandleKind::Document => (TAG_DOCUMENT, 0),
             HandleKind::LocalStorage => (TAG_LOCAL_STORAGE, 0),
+            HandleKind::SessionStorage => (TAG_LOCAL_STORAGE, 1),
             HandleKind::Location => (TAG_LOCATION, 0),
             HandleKind::CustomElements => (TAG_CUSTOM_ELEMENTS, 0),
             HandleKind::ClassList(id) => (TAG_CLASS_LIST, id),
@@ -61,6 +70,9 @@ impl HandleKind {
             HandleKind::MediaQueryList(id) => (TAG_MEDIA_QUERY_LIST, id),
             HandleKind::History => (TAG_HISTORY, 0),
             HandleKind::Navigator => (TAG_NAVIGATOR, 0),
+            HandleKind::ComputedStyle(id) => (TAG_COMPUTED_STYLE, id),
+            HandleKind::NamedNodeMap(id) => (TAG_NAMED_NODE_MAP, id),
+            HandleKind::Attr(id) => (TAG_ATTR, id),
         };
         HostHandle((tag << TAG_SHIFT) | (payload & PAYLOAD_MASK))
     }
@@ -73,7 +85,13 @@ impl HandleKind {
             TAG_NODE => Some(HandleKind::Node(payload)),
             TAG_WINDOW => Some(HandleKind::Window),
             TAG_DOCUMENT => Some(HandleKind::Document),
-            TAG_LOCAL_STORAGE => Some(HandleKind::LocalStorage),
+            TAG_LOCAL_STORAGE => {
+                if payload == 1 {
+                    Some(HandleKind::SessionStorage)
+                } else {
+                    Some(HandleKind::LocalStorage)
+                }
+            }
             TAG_LOCATION => Some(HandleKind::Location),
             TAG_CUSTOM_ELEMENTS => Some(HandleKind::CustomElements),
             TAG_CLASS_LIST => Some(HandleKind::ClassList(payload)),
@@ -83,6 +101,9 @@ impl HandleKind {
             TAG_MEDIA_QUERY_LIST => Some(HandleKind::MediaQueryList(payload)),
             TAG_HISTORY => Some(HandleKind::History),
             TAG_NAVIGATOR => Some(HandleKind::Navigator),
+            TAG_COMPUTED_STYLE => Some(HandleKind::ComputedStyle(payload)),
+            TAG_NAMED_NODE_MAP => Some(HandleKind::NamedNodeMap(payload)),
+            TAG_ATTR => Some(HandleKind::Attr(payload)),
             _ => None,
         }
     }
@@ -91,6 +112,7 @@ impl HandleKind {
 pub const WINDOW_HANDLE: HostHandle = HandleKind::Window.to_handle();
 pub const DOCUMENT_HANDLE: HostHandle = HandleKind::Document.to_handle();
 pub const LOCAL_STORAGE_HANDLE: HostHandle = HandleKind::LocalStorage.to_handle();
+pub const SESSION_STORAGE_HANDLE: HostHandle = HandleKind::SessionStorage.to_handle();
 pub const LOCATION_HANDLE: HostHandle = HandleKind::Location.to_handle();
 pub const CUSTOM_ELEMENTS_HANDLE: HostHandle = HandleKind::CustomElements.to_handle();
 pub const HISTORY_HANDLE: HostHandle = HandleKind::History.to_handle();
@@ -140,6 +162,16 @@ impl NodeTable {
     pub fn resolve(&self, stable_id: u32) -> Option<NodeId> {
         let nid = *self.handle_to_node.get(stable_id as usize)?;
         if nid.is_some() { Some(nid) } else { None }
+    }
+
+    /// Resolves a current `NodeId` to its stable handle ID without interning a new entry.
+    #[inline]
+    pub fn stable_id_for(&self, node: NodeId) -> Option<u32> {
+        if node.is_none() {
+            return None;
+        }
+        let id = *self.node_to_handle.get(node.index())?;
+        if id != u32::MAX { Some(id) } else { None }
     }
 
     /// Updates all tracked `NodeId`s after an atomic `DomArena` move batch.

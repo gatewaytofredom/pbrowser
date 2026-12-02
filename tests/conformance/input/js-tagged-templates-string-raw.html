@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="match" href="../expected/pass-green-ref.html">
+<style>
+  html, body { margin: 0; padding: 0; background-color: #ffffff; }
+  #status { width: 100px; height: 100px; background-color: #cc0000; }
+</style>
+</head>
+<body>
+<div id="status"></div>
+<script>
+try {
+  var ok = true;
+
+  var raw1 = String.raw`a\nb${1 + 2}c`;
+  if (raw1 !== "a\\nb3c") ok = false;
+
+  var raw2 = String.raw({ raw: ["x\\n", "y"] }, 9);
+  if (raw2 !== "x\\n9y") ok = false;
+
+  function tag(strings) {
+    if (!Array.isArray(strings)) return "not-array";
+    if (!Array.isArray(strings.raw)) return "no-raw";
+    return strings[0] + "|" + strings.raw[0] + "|" + arguments[1] + "|" + strings[1];
+  }
+  var tagged = tag`hi\n${7}!`;
+  if (tagged !== "hi\n|hi\\n|7|!") ok = false;
+
+  if (ok) {
+    document.getElementById("status").style.backgroundColor = "#008000";
+  }
+} catch (e) {}
+</script>
+</body>
+</html>

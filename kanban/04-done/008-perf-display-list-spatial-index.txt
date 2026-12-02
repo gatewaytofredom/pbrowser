@@ -1,0 +1,30 @@
+ID: 008
+TITLE: Spatial y-bucket index for large display lists
+PRIORITY: P2
+AREA: paint, layout
+STATUS: done
+CLAIMED_BY: lead-agent
+DEPENDS_ON: none
+CREATED: 2026-12-02
+UPDATED: 2026-12-02
+
+GOAL:
+On large pages (e.g. long Wikipedia articles with tens of thousands of DrawCmds),
+every scroll frame still linearly scans all DrawCmds in `layout.display_list` to cull them.
+Add a lightweight spatial index (e.g. y-band buckets or top-level block ranges) or
+precomputed command bounding boxes so off-screen subtrees are skipped in O(1) without
+breaking clip/stacking/fixed-layer state.
+
+CONTEXT / FILES:
+- crates/paint/src/rasterizer.rs
+- crates/layout/src/display_list.rs
+
+ACCEPTANCE CRITERIA:
+- [x] Large display lists (>10k commands) skip off-screen commands without scanning every item
+- [x] Pixel-identical output across all reftest suites (sites, wikipedia, wpt-css2)
+- [x] Measurable speedup in scripts/profile_scroll.py on large documents
+
+NOTES:
+- Be careful with PushClip/PopClip, PushRoundedClip/PopRoundedClip, and PushFixedLayer nesting.
+- [2026-12-02 04:08] Claimed by lead-agent
+- [2026-12-02 04:15] layout: DrawCmd::bounds(), PaintChunk index (>=64 cmds, cut only where clip depth is 0, flagged skippable if clips balanced and no fixed markers) cached lazily in LayoutArena::paint_chunks() (OnceLock, invalidated by len change); rasterizer jumps over skippable chunks fully above/below viewport. paint::set_chunk_skipping() + PBROWSER_VERIFY_BLIT=1 compares every frame to a no-skip repaint. Verified on synthetic 27,005-cmd page (1500 cards, fixed bar, step 2000, no blit): avg 4.52ms -> 2.76ms/frame (p95 5.29 -> 3.13), cmd visits/320 frames 1.9M FillRect -> 15.5k; remaining time is real gradient drawing of visible content. Small page (profile_scroll.py default): avg 0.96ms (unchanged). Pixel-identical: verify mode 0 mismatches on torture/torture_nofixed/big (steps 120/2000/3000, --no-blit). cargo test --workspace 287 passed 0 failed (new chunk-index test); release build ok; sites 24/24; wikipedia 7/7; external suites unchanged vs before this card (regressions 10 = same set, progressions css2 494, css-modern 113, mozilla 35, ladybird 57). Limitation: a page wrapped in one giant clip (depth never 0) yields one unskippable chunk.

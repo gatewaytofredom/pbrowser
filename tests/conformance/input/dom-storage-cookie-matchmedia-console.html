@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="match" href="../expected/pass-green-ref.html">
+<style>
+  html, body { margin: 0; padding: 0; background-color: #ffffff; }
+  #status { width: 100px; height: 100px; background-color: #cc0000; }
+</style>
+</head>
+<body>
+<div id="status"></div>
+<script>
+try {
+  var ok = true;
+
+  // 1. sessionStorage vs localStorage isolation
+  if (window.sessionStorage === window.localStorage) ok = false;
+  localStorage.clear();
+  sessionStorage.clear();
+  localStorage.setItem("k", "L");
+  sessionStorage.setItem("k", "S");
+  if (localStorage.getItem("k") !== "L") ok = false;
+  if (sessionStorage.getItem("k") !== "S") ok = false;
+  sessionStorage.clear();
+  if (sessionStorage.getItem("k") !== null) ok = false;
+  if (localStorage.getItem("k") !== "L") ok = false;
+  localStorage.removeItem("k");
+
+  // 2. document.cookie
+  document.cookie = "a=1";
+  document.cookie = "b=2";
+  if (document.cookie.indexOf("a=1") === -1 || document.cookie.indexOf("b=2") === -1) ok = false;
+  document.cookie = "a=9";
+  if (document.cookie.indexOf("a=9") === -1) ok = false;
+  document.cookie = "a=deleted; max-age=0";
+  if (document.cookie.indexOf("a=") !== -1) ok = false;
+
+  // 3. window.matchMedia
+  if (window.matchMedia("(min-width: 600px)").matches !== true) ok = false;
+  if (window.matchMedia("(max-width: 700px)").matches !== false) ok = false;
+  if (window.matchMedia("(prefers-color-scheme: light)").matches !== true) ok = false;
+
+  // 4. console methods
+  var methods = ["log", "warn", "error", "info", "debug"];
+  for (var i = 0; i < methods.length; i++) {
+    var m = methods[i];
+    if (typeof console[m] !== "function") ok = false;
+    else console[m]("conformance", m);
+  }
+
+  if (ok) {
+    document.getElementById("status").style.backgroundColor = "#008000";
+  }
+} catch (e) {}
+</script>
+</body>
+</html>

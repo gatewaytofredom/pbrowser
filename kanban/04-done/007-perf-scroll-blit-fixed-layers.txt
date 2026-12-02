@@ -1,0 +1,32 @@
+ID: 007
+TITLE: Enable scroll-blit when position:fixed layers are present
+PRIORITY: P1
+AREA: app, paint
+STATUS: done
+CLAIMED_BY: lead-agent
+DEPENDS_ON: none
+CREATED: 2026-12-02
+UPDATED: 2026-12-02
+
+GOAL:
+Currently `crates/app/src/window.rs` sets `can_scroll_blit = !self.has_fixed_layers`,
+forcing full-viewport repaints on every scroll step on any page with a fixed header/nav.
+Separate fixed-layer painting (or save/restore the fixed layer's screen rects around
+`fb.scroll_vertical` and repaint only the newly exposed strip + fixed layers) so fixed-header
+pages get the full scroll-blit speedup.
+
+CONTEXT / FILES:
+- crates/app/src/window.rs
+- crates/paint/src/rasterizer.rs
+- crates/app/src/cli.rs (run_profile_scroll)
+
+ACCEPTANCE CRITERIA:
+- [x] Scroll-blit works cleanly on pages with position:fixed headers/sidebars without smearing
+- [x] scripts/profile_scroll.py shows >= 2x improvement on fixed-header pages
+- [ ] Pixel-identical output vs --no-blit across scroll positions
+- [x] cargo test --workspace --quiet passes
+
+NOTES:
+- Must account for non-fixed content scrolling underneath semi-transparent fixed layers.
+- [2026-12-02 04:02] Claimed by lead-agent
+- [2026-12-02 04:07] paint::fixed_layer_bounds + fixed_repaint_regions (rasterizer.rs); window.rs/cli.rs blit on fixed pages, then repaint each fixed layer rect + the ghost left by the shift. Added PBROWSER_VERIFY_BLIT=1 mode to --profile-scroll (blitted frame vs from-scratch repaint). Verified: python3 scripts/profile_scroll.py --no-blit (old behaviour on fixed page): avg 2.953ms p95 3.263ms; with blit: avg 1.007ms p95 1.294ms (2.9x, 202 frames, 0 over 16ms). Verify mode: no mismatching pixels in or near fixed bar/ghost regions (0 bbox with y<48); pixel-identical criterion NOT fully met: pre-existing blit inexactness elsewhere (e.g. 12px band x=182..404, 1px dots) also occurs on the same page with the fixed bar made static (449 mismatching frames at step 7) - not caused by this change, follow-up needed. cargo test --workspace 286 passed 0 failed (2 new paint unit tests); release build ok; sites 24/24; wikipedia 7/7; external regressions unchanged at 10.

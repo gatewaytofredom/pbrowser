@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="match" href="../expected/pass-green-ref.html">
+<style>
+  html, body { margin: 0; padding: 0; background-color: #ffffff; }
+  #status { width: 100px; height: 100px; background-color: #cc0000; }
+</style>
+</head>
+<body>
+<div id="status"></div>
+<script>
+try {
+  var ok = true;
+  var v = "outer";
+  let l = "outer-let";
+  const c = "outer-const";
+  {
+    var v = "inner";
+    let l = "inner-let";
+    const c = "inner-const";
+    if (l !== "inner-let" || c !== "inner-const") ok = false;
+  }
+  if (v !== "inner" || l !== "outer-let" || c !== "outer-const") ok = false;
+
+  {
+    let scopedOnly = 42;
+    if (scopedOnly !== 42) ok = false;
+  }
+  if (typeof scopedOnly !== "undefined") ok = false;
+
+  var fns = [];
+  for (let i = 0; i < 3; i++) {
+    fns.push(function() { return i; });
+  }
+  if (fns[0]() !== 0 || fns[1]() !== 1 || fns[2]() !== 2) ok = false;
+
+  try {
+    const x = 1;
+    x = 2;
+    ok = false;
+  } catch (e) {
+    if (!(e instanceof TypeError)) ok = false;
+  }
+
+  if (ok) {
+    document.getElementById("status").style.backgroundColor = "#008000";
+  }
+} catch (e) {}
+</script>
+</body>
+</html>

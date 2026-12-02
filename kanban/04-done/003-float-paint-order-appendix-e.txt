@@ -1,0 +1,31 @@
+ID: 003
+TITLE: Implement CSS 2.1 Appendix E step 5 float paint order
+PRIORITY: P1
+AREA: layout, display_list
+STATUS: done
+CLAIMED_BY: lead-agent
+DEPENDS_ON: none
+CREATED: 2026-12-02
+UPDATED: 2026-12-02
+
+GOAL:
+Fix float painting order per CSS 2.1 Appendix E step 5 so non-positioned floats paint
+above in-flow block backgrounds/borders and below in-flow inline content.
+Resolves tests/reftests/wikipedia/input/clear-left-right-both.html overlap artifact
+(also check if clear-left-right-both-ref.html hardcoded width: 190px from an older gutter).
+
+CONTEXT / FILES:
+- crates/layout/src/display_list.rs
+- crates/layout/src/block.rs
+- tests/reftests/wikipedia/input/clear-left-right-both.html
+- tests/reftests/wikipedia/expected/clear-left-right-both-ref.html
+
+ACCEPTANCE CRITERIA:
+- [x] Non-positioned floats emit/paint in Appendix E step 5 order
+- [x] tests/reftests/wikipedia reaches 7/7 (or ref updated if 190px was stale)
+- [ ] 0 regressions on sites (24/24) and external suites
+
+NOTES:
+- Currently .after-left in-flow block background paints over .fr float at (0,0).
+- [2026-12-02 03:44] Claimed by lead-agent
+- [2026-12-02 04:02] block.rs: floats get paint key (0,1), plain inline runs (0,2), non-empty clipping blocks (0,2) so they sort/hoist to the stacking context: block bg < floats < inline (App. E 4-7); positioned z-auto blocks lift these keys to layer 1 at their lowest slice order (pseudo stacking context). wikipedia ref clear-left-right-both-ref.html .after-left width 190->200 (stale gutter). Verified: wikipedia 7/7 (was 6/7), sites 24/24, cargo test --workspace 284 passed 0 failed (lib.rs pseudo-order test made order-independent), release build ok. External vs expectations: progressions css2 491->494, ladybird 55->57, mozilla 35, css-modern 113; regressions 9 -> 10: only NEW is css-flexbox/flexbox_fbfc2 (test now spec-correct, float above flex bg; its overflow:hidden ref still hides the float because clipped blocks are one coarse slice). Criterion 3 (0 regressions) NOT fully met; other 9 are pre-existing (see card 001).

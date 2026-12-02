@@ -7,7 +7,7 @@ use css::{
     GradientStop, LinearGradient, RadialGradient,
 };
 
-use crate::framebuffer::{ClipRect, Framebuffer, blend_over};
+use crate::framebuffer::{ClipRect, Framebuffer, blend_over, pack_rgb};
 use crate::rasterizer::ImageMap;
 use crate::svg::{rasterize_svg, rasterize_svg_region};
 
@@ -23,35 +23,59 @@ pub fn paint_background_image(
     if bw <= 0.0 || bh <= 0.0 || clip.is_empty() {
         return;
     }
-    let box_clip = ClipRect::new(
-        bx.floor() as i32,
-        by.floor() as i32,
-        (bx + bw).ceil() as i32,
-        (by + bh).ceil() as i32,
-    )
-    .intersect(clip);
+    let bx0 = bx.round() as i32;
+    let by0 = by.round() as i32;
+    let mut bx1 = (bx + bw).round() as i32;
+    let mut by1 = (by + bh).round() as i32;
+    if bx1 == bx0 && bw > 0.0 {
+        bx1 = bx0 + 1;
+    }
+    if by1 == by0 && bh > 0.0 {
+        by1 = by0 + 1;
+    }
+    let box_clip = ClipRect::new(bx0, by0, bx1, by1).intersect(clip);
     if box_clip.is_empty() {
+        return;
+    }
+    // Positioning and sizing use the padding box (`background-origin: padding-box`); clipping
+    // stays on the border box (`background-clip: border-box`).
+    let [inset_t, inset_r, inset_b, inset_l] = bg.origin_inset;
+    let (px, py) = (bx + inset_l, by + inset_t);
+    let pw = (bw - inset_l - inset_r).max(0.0);
+    let ph = (bh - inset_t - inset_b).max(0.0);
+    if pw <= 0.0 || ph <= 0.0 {
         return;
     }
 
     match &bg.image {
         BackgroundImage::None => {}
         BackgroundImage::LinearGradient(grad) => {
-            let (tw, th) = resolve_tile_size(bw, bh, None, bg.size);
-            let (ox, oy) = resolve_position(bw, bh, tw, th, bg.position.x, bg.position.y);
-            let tile_rect = [bx + ox, by + oy, tw, th];
-            rasterize_linear_gradient(fb, tile_rect, grad, box_clip);
+            let (tw, th) = resolve_tile_size(pw, ph, None, bg.size);
+            let (ox, oy) = resolve_position(pw, ph, tw, th, bg.position.x, bg.position.y);
+            let tile_rect = [px + ox, py + oy, tw, th];
+            for t in tile_placements(bg.repeat, [bx, by, bw, bh], [bx, by, bw, bh], tile_rect) {
+                rasterize_linear_gradient(fb, t, grad, box_clip);
+            }
         }
         BackgroundImage::RadialGradient(grad) => {
-            let (tw, th) = resolve_tile_size(bw, bh, None, bg.size);
-            let (ox, oy) = resolve_position(bw, bh, tw, th, bg.position.x, bg.position.y);
-            let tile_rect = [bx + ox, by + oy, tw, th];
-            rasterize_radial_gradient(fb, tile_rect, grad, box_clip);
+            let (tw, th) = resolve_tile_size(pw, ph, None, bg.size);
+            let (ox, oy) = resolve_position(pw, ph, tw, th, bg.position.x, bg.position.y);
+            let tile_rect = [px + ox, py + oy, tw, th];
+            for t in tile_placements(bg.repeat, [bx, by, bw, bh], [bx, by, bw, bh], tile_rect) {
+                rasterize_radial_gradient(fb, t, grad, box_clip);
+            }
         }
         BackgroundImage::Url(url) => {
-            if let Some(svg_xml) = decode_data_svg(url.as_ref()) {
-                let intrinsic = parse_svg_intrinsic_size(&svg_xml);
-                let (mut tw, mut th) = resolve_tile_size(bw, bh, intrinsic, bg.size);
+            // SVG backgrounds (data: URIs or fetched files) are re-rasterized from their markup at
+            // the tile size, not from a raster made at the intrinsic size.
+            let svg_src = decode_data_svg(url.as_ref())
+                .or_else(|| images.get(url.as_ref()).and_then(|img| img.svg_source.clone()));
+            if let Some(svg_xml) = svg_src {
+                let intrinsic = crate::svg::svg_intrinsic_size(&svg_xml);
+                if intrinsic.is_some_and(|(iw, ih)| iw <= 0.0 || ih <= 0.0) {
+                    return;
+                }
+                let (mut tw, mut th) = resolve_tile_size(pw, ph, intrinsic, bg.size);
                 let rep_x = matches!(bg.repeat, BackgroundRepeat::Repeat | BackgroundRepeat::RepeatX);
                 let rep_y = matches!(bg.repeat, BackgroundRepeat::Repeat | BackgroundRepeat::RepeatY);
                 if rep_x && tw <= 0.0 {
@@ -63,12 +87,12 @@ pub fn paint_background_image(
                 if tw <= 0.0 || th <= 0.0 {
                     return;
                 }
-                let (ox, oy) = resolve_position(bw, bh, tw, th, bg.position.x, bg.position.y);
+                let (ox, oy) = resolve_position(pw, ph, tw, th, bg.position.x, bg.position.y);
                 if (tw > 1024.0 || th > 1024.0)
                     && ox <= 0.0
                     && oy <= 0.0
-                    && ox + tw >= bw
-                    && oy + th >= bh
+                    && ox + tw >= pw
+                    && oy + th >= ph
                 {
                     let cw = bw.ceil().clamp(1.0, 1024.0) as u32;
                     let ch = bh.ceil().clamp(1.0, 1024.0) as u32;
@@ -85,7 +109,8 @@ pub fn paint_background_image(
                     blit_repeated(
                         fb,
                         [bx, by, bw, bh],
-                        [bx + ox, by + oy, tw, th],
+                        [px + ox, py + oy, tw, th],
+                        [bx, by, bw, bh],
                         bg.repeat,
                         img.width,
                         img.height,
@@ -103,11 +128,12 @@ pub fn paint_background_image(
                 if tw <= 0.0 || th <= 0.0 {
                     return;
                 }
-                let (ox, oy) = resolve_position(bw, bh, tw, th, bg.position.x, bg.position.y);
+                let (ox, oy) = resolve_position(pw, ph, tw, th, bg.position.x, bg.position.y);
                 blit_repeated(
                     fb,
                     [bx, by, bw, bh],
-                    [bx + ox, by + oy, tw, th],
+                    [px + ox, py + oy, tw, th],
+                    [bx, by, bw, bh],
                     bg.repeat,
                     img.width,
                     img.height,
@@ -197,10 +223,124 @@ fn resolve_position(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Every tile rectangle `[x, y, w, h]` for `background-repeat`, over the tile at `tile_rect`, limited
+/// to the painting `box_rect`. Repeated axes step by the tile size from the `background-position`
+/// offset. `space` / `round` spread whole tiles across `area`, which is the border box: that is
+/// where the WPT reference places them (`gradient-repeat-spaced-with-borders`).
+fn tile_placements(
+    repeat: BackgroundRepeat,
+    area: [f32; 4],
+    box_rect: [f32; 4],
+    tile_rect: [f32; 4],
+) -> Vec<[f32; 4]> {
+    const MAX_PLACEMENTS: usize = 1 << 16;
+    let [ax, ay, aw, ah] = area;
+    let [bx, by, bw, bh] = box_rect;
+    let [tx, ty, tw, th] = tile_rect;
+    if tw <= 0.0 || th <= 0.0 {
+        return Vec::new();
+    }
+    if matches!(repeat, BackgroundRepeat::Space | BackgroundRepeat::Round) {
+        let xs = axis_tiles(repeat, ax, aw, tw, tx);
+        let ys = axis_tiles(repeat, ay, ah, th, ty);
+        let mut out = Vec::with_capacity(xs.len() * ys.len());
+        for &(y, h) in &ys {
+            for &(x, w) in &xs {
+                out.push([x, y, w, h]);
+            }
+        }
+        return out;
+    }
+    let rep_x = matches!(repeat, BackgroundRepeat::Repeat | BackgroundRepeat::RepeatX);
+    let rep_y = matches!(repeat, BackgroundRepeat::Repeat | BackgroundRepeat::RepeatY);
+    let xs: Vec<f32> = if rep_x {
+        let mut sx = tx;
+        while sx > bx {
+            sx -= tw;
+        }
+        while sx + tw <= bx {
+            sx += tw;
+        }
+        let step = tw.max(1.0);
+        (0..)
+            .map(|i| sx + i as f32 * step)
+            .take_while(|&x| x < bx + bw)
+            .take(MAX_PLACEMENTS)
+            .collect()
+    } else {
+        vec![tx]
+    };
+    let ys: Vec<f32> = if rep_y {
+        let mut sy = ty;
+        while sy > by {
+            sy -= th;
+        }
+        while sy + th <= by {
+            sy += th;
+        }
+        let step = th.max(1.0);
+        (0..)
+            .map(|i| sy + i as f32 * step)
+            .take_while(|&y| y < by + bh)
+            .take(MAX_PLACEMENTS)
+            .collect()
+    } else {
+        vec![ty]
+    };
+    let mut out = Vec::new();
+    for &y in &ys {
+        for &x in &xs {
+            if out.len() >= MAX_PLACEMENTS {
+                return out;
+            }
+            out.push([x, y, tw, th]);
+        }
+    }
+    out
+}
+
+/// Tile placements `(start, length)` along one axis for `space` / `round`, over the positioning
+/// area `[area_start, area_start + area_len)`. `tile_start` is the `background-position` offset
+/// used when the axis fits only one whole tile (`space`).
+fn axis_tiles(
+    repeat: BackgroundRepeat,
+    area_start: f32,
+    area_len: f32,
+    tile_len: f32,
+    tile_start: f32,
+) -> Vec<(f32, f32)> {
+    const MAX_TILES: f32 = 4096.0;
+    if tile_len <= 0.0 || area_len <= 0.0 {
+        return Vec::new();
+    }
+    match repeat {
+        BackgroundRepeat::Round => {
+            let n = (area_len / tile_len).round().clamp(1.0, MAX_TILES);
+            let len = area_len / n;
+            (0..n as usize)
+                .map(|i| (area_start + i as f32 * len, len))
+                .collect()
+        }
+        BackgroundRepeat::Space => {
+            let n = (area_len / tile_len).floor();
+            if n <= 1.0 {
+                return vec![(tile_start, tile_len)];
+            }
+            let n = n.min(MAX_TILES);
+            let gap = (area_len - n * tile_len) / (n - 1.0);
+            (0..n as usize)
+                .map(|i| (area_start + i as f32 * (tile_len + gap), tile_len))
+                .collect()
+        }
+        _ => vec![(tile_start, tile_len)],
+    }
+}
+
 fn blit_repeated(
     fb: &mut Framebuffer,
     box_rect: [f32; 4],
     tile_rect: [f32; 4],
+    area: [f32; 4],
     repeat: BackgroundRepeat,
     src_w: u32,
     src_h: u32,
@@ -210,6 +350,17 @@ fn blit_repeated(
     let [bx, by, bw, bh] = box_rect;
     let [tx, ty, tw, th] = tile_rect;
     if tw <= 0.0 || th <= 0.0 {
+        return;
+    }
+    if matches!(repeat, BackgroundRepeat::Space | BackgroundRepeat::Round) {
+        let [ax, ay, aw, ah] = area;
+        let xs = axis_tiles(repeat, ax, aw, tw, tx);
+        let ys = axis_tiles(repeat, ay, ah, th, ty);
+        for &(y, h) in &ys {
+            for &(x, w) in &xs {
+                fb.blit_rgba(x, y, w, h, src_w, src_h, rgba, clip);
+            }
+        }
         return;
     }
 
@@ -268,6 +419,34 @@ fn blit_repeated(
     }
 }
 
+/// Builds a 1D RGBA8 color lookup table over `t in [0.0, 1.0]` for fast gradient sampling.
+fn build_gradient_lut(stops: &[(f32, Color)], repeating: bool, len: usize) -> (Vec<[u8; 4]>, bool) {
+    let mut lut = Vec::with_capacity(len);
+    let mut all_opaque = true;
+    let denom = (len - 1).max(1) as f32;
+    for i in 0..len {
+        let t = i as f32 / denom;
+        let rgba = sample_stops(stops, t, repeating);
+        if rgba[3] != 255 {
+            all_opaque = false;
+        }
+        lut.push(rgba);
+    }
+    (lut, all_opaque)
+}
+
+#[inline]
+fn sample_lut(lut: &[[u8; 4]], t: f32, repeating: bool) -> [u8; 4] {
+    let u = if repeating {
+        let f = t.rem_euclid(1.0);
+        if f >= 1.0 { 0.0 } else { f }
+    } else {
+        t.clamp(0.0, 1.0)
+    };
+    let idx = ((u * (lut.len() - 1) as f32) + 0.5) as usize;
+    lut[idx.min(lut.len() - 1)]
+}
+
 /// Rasterizes a CSS `linear-gradient(...)` inside `rect = [x, y, w, h]`, clipped to `clip`.
 pub fn rasterize_linear_gradient(
     fb: &mut Framebuffer,
@@ -279,14 +458,20 @@ pub fn rasterize_linear_gradient(
     if w <= 0.0 || h <= 0.0 || grad.stops.is_empty() || clip.is_empty() {
         return;
     }
-    let x0 = (x.floor() as i32).max(clip.x0).max(0);
-    let y0 = (y.floor() as i32).max(clip.y0).max(0);
-    let x1 = ((x + w).ceil() as i32)
-        .min(clip.x1)
-        .min(fb.width as i32);
-    let y1 = ((y + h).ceil() as i32)
-        .min(clip.y1)
-        .min(fb.height as i32);
+    let rx0 = x.round() as i32;
+    let ry0 = y.round() as i32;
+    let mut rx1 = (x + w).round() as i32;
+    let mut ry1 = (y + h).round() as i32;
+    if rx1 == rx0 && w > 0.0 {
+        rx1 = rx0 + 1;
+    }
+    if ry1 == ry0 && h > 0.0 {
+        ry1 = ry0 + 1;
+    }
+    let x0 = rx0.max(clip.x0).max(0);
+    let y0 = ry0.max(clip.y0).max(0);
+    let x1 = rx1.min(clip.x1).min(fb.width as i32);
+    let y1 = ry1.min(clip.y1).min(fb.height as i32);
     if x0 >= x1 || y0 >= y1 {
         return;
     }
@@ -307,17 +492,98 @@ pub fn rasterize_linear_gradient(
     let inv_len = if grad_len > 1e-6 { 1.0 / grad_len } else { 0.0 };
     let stride = fb.width as usize;
 
-    for py in y0..y1 {
-        let fy = py as f32 + 0.5 - cy;
-        let row = (py as usize) * stride;
+    // Fast path 1: vertical gradient (0deg / 180deg) — constant color per row.
+    if dx.abs() < 1e-5 {
+        for py in y0..y1 {
+            let fy = py as f32 + 0.5 - cy;
+            let t = (fy * dy + half_len) * inv_len;
+            let [r, g, b, a] = sample_stops(&stops, t, grad.repeating);
+            if a == 0 {
+                continue;
+            }
+            let row = (py as usize) * stride;
+            if a == 255 {
+                fb.pixels[row + x0 as usize..row + x1 as usize].fill(pack_rgb(r, g, b));
+            } else {
+                for px in x0..x1 {
+                    let di = row + px as usize;
+                    fb.pixels[di] = blend_over(fb.pixels[di], r, g, b, a);
+                }
+            }
+        }
+        return;
+    }
+
+    // Fast path 2: horizontal gradient (90deg / 270deg) — compute 1 row, replicate vertically.
+    if dy.abs() < 1e-5 {
+        let span = (x1 - x0) as usize;
+        let mut row_rgba: Vec<[u8; 4]> = Vec::with_capacity(span);
+        let mut all_opaque = true;
         for px in x0..x1 {
             let fx = px as f32 + 0.5 - cx;
-            let proj = fx * dx + fy * dy;
-            let t = (proj + half_len) * inv_len;
-            let [r, g, b, a] = sample_stops(&stops, t, grad.repeating);
-            if a > 0 {
-                let di = row + px as usize;
-                fb.pixels[di] = blend_over(fb.pixels[di], r, g, b, a);
+            let t = (fx * dx + half_len) * inv_len;
+            let rgba = sample_stops(&stops, t, grad.repeating);
+            if rgba[3] != 255 {
+                all_opaque = false;
+            }
+            row_rgba.push(rgba);
+        }
+        if all_opaque {
+            let row_packed: Vec<u32> = row_rgba
+                .iter()
+                .map(|&[r, g, b, _]| pack_rgb(r, g, b))
+                .collect();
+            for py in y0..y1 {
+                let row = (py as usize) * stride;
+                fb.pixels[row + x0 as usize..row + x1 as usize].copy_from_slice(&row_packed);
+            }
+        } else {
+            for py in y0..y1 {
+                let row = (py as usize) * stride;
+                for (i, &[r, g, b, a]) in row_rgba.iter().enumerate() {
+                    if a > 0 {
+                        let di = row + x0 as usize + i;
+                        fb.pixels[di] = blend_over(fb.pixels[di], r, g, b, a);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // General angled gradient: precompute 1D LUT and incremental step along X.
+    let lut_len = (grad_len.ceil() as usize).clamp(256, 2048);
+    let (lut, all_opaque) = build_gradient_lut(&stops, grad.repeating, lut_len);
+    let lut_scale = (lut_len - 1) as f32;
+    let dt_dx = dx * inv_len;
+    let base_fx = x0 as f32 + 0.5 - cx;
+
+    if all_opaque && !grad.repeating {
+        let packed_lut: Vec<u32> = lut.iter().map(|&[r, g, b, _]| pack_rgb(r, g, b)).collect();
+        for py in y0..y1 {
+            let fy = py as f32 + 0.5 - cy;
+            let row = (py as usize) * stride;
+            let mut t = (base_fx * dx + fy * dy + half_len) * inv_len;
+            for px in x0..x1 {
+                let idx = ((t.clamp(0.0, 1.0) * lut_scale) + 0.5) as usize;
+                fb.pixels[row + px as usize] = packed_lut[idx];
+                t += dt_dx;
+            }
+        }
+    } else {
+        for py in y0..y1 {
+            let fy = py as f32 + 0.5 - cy;
+            let row = (py as usize) * stride;
+            let mut t = (base_fx * dx + fy * dy + half_len) * inv_len;
+            for px in x0..x1 {
+                let [r, g, b, a] = sample_lut(&lut, t, grad.repeating);
+                if a == 255 {
+                    fb.pixels[row + px as usize] = pack_rgb(r, g, b);
+                } else if a > 0 {
+                    let di = row + px as usize;
+                    fb.pixels[di] = blend_over(fb.pixels[di], r, g, b, a);
+                }
+                t += dt_dx;
             }
         }
     }
@@ -334,14 +600,20 @@ pub fn rasterize_radial_gradient(
     if w <= 0.0 || h <= 0.0 || grad.stops.is_empty() || clip.is_empty() {
         return;
     }
-    let x0 = (x.floor() as i32).max(clip.x0).max(0);
-    let y0 = (y.floor() as i32).max(clip.y0).max(0);
-    let x1 = ((x + w).ceil() as i32)
-        .min(clip.x1)
-        .min(fb.width as i32);
-    let y1 = ((y + h).ceil() as i32)
-        .min(clip.y1)
-        .min(fb.height as i32);
+    let rx0 = x.round() as i32;
+    let ry0 = y.round() as i32;
+    let mut rx1 = (x + w).round() as i32;
+    let mut ry1 = (y + h).round() as i32;
+    if rx1 == rx0 && w > 0.0 {
+        rx1 = rx0 + 1;
+    }
+    if ry1 == ry0 && h > 0.0 {
+        ry1 = ry0 + 1;
+    }
+    let x0 = rx0.max(clip.x0).max(0);
+    let y0 = ry0.max(clip.y0).max(0);
+    let x1 = rx1.min(clip.x1).min(fb.width as i32);
+    let y1 = ry1.min(clip.y1).min(fb.height as i32);
     if x0 >= x1 || y0 >= y1 {
         return;
     }
@@ -368,16 +640,45 @@ pub fn rasterize_radial_gradient(
     let inv_ry = 1.0 / ry;
     let stride = fb.width as usize;
 
-    for py in y0..y1 {
-        let ny = (py as f32 + 0.5 - cy) * inv_ry;
-        let row = (py as usize) * stride;
-        for px in x0..x1 {
-            let nx = (px as f32 + 0.5 - cx) * inv_rx;
-            let t = nx.hypot(ny);
-            let [r, g, b, a] = sample_stops(&stops, t, grad.repeating);
-            if a > 0 {
-                let di = row + px as usize;
-                fb.pixels[di] = blend_over(fb.pixels[di], r, g, b, a);
+    let lut_len = (rx.max(ry).ceil() as usize).clamp(256, 2048);
+    let (lut, all_opaque) = build_gradient_lut(&stops, grad.repeating, lut_len);
+    let lut_scale = (lut_len - 1) as f32;
+
+    if all_opaque && !grad.repeating {
+        let packed_lut: Vec<u32> = lut.iter().map(|&[r, g, b, _]| pack_rgb(r, g, b)).collect();
+        let edge_packed = *packed_lut.last().unwrap();
+        for py in y0..y1 {
+            let ny = (py as f32 + 0.5 - cy) * inv_ry;
+            let ny2 = ny * ny;
+            let row = (py as usize) * stride;
+            let mut nx = (x0 as f32 + 0.5 - cx) * inv_rx;
+            for px in x0..x1 {
+                let d2 = nx * nx + ny2;
+                fb.pixels[row + px as usize] = if d2 >= 1.0 {
+                    edge_packed
+                } else {
+                    let idx = ((d2.sqrt() * lut_scale) + 0.5) as usize;
+                    packed_lut[idx]
+                };
+                nx += inv_rx;
+            }
+        }
+    } else {
+        for py in y0..y1 {
+            let ny = (py as f32 + 0.5 - cy) * inv_ry;
+            let ny2 = ny * ny;
+            let row = (py as usize) * stride;
+            let mut nx = (x0 as f32 + 0.5 - cx) * inv_rx;
+            for px in x0..x1 {
+                let t = (nx * nx + ny2).sqrt();
+                let [r, g, b, a] = sample_lut(&lut, t, grad.repeating);
+                if a == 255 {
+                    fb.pixels[row + px as usize] = pack_rgb(r, g, b);
+                } else if a > 0 {
+                    let di = row + px as usize;
+                    fb.pixels[di] = blend_over(fb.pixels[di], r, g, b, a);
+                }
+                nx += inv_rx;
             }
         }
     }
@@ -503,25 +804,6 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn parse_svg_intrinsic_size(xml: &str) -> Option<(f32, f32)> {
-    let extract = |attr: &str| -> Option<f32> {
-        let needle = format!("{attr}=");
-        let pos = xml.find(&needle)?;
-        let rest = xml[pos + needle.len()..].trim_start();
-        let quote = rest.as_bytes().first().copied()?;
-        if quote != b'"' && quote != b'\'' {
-            return None;
-        }
-        let inner = &rest[1..];
-        let end = inner.find(quote as char)?;
-        let val = inner[..end].trim().trim_end_matches("px");
-        val.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0)
-    };
-    if let (Some(w), Some(h)) = (extract("width"), extract("height")) {
-        return Some((w, h));
-    }
-    None
-}
 
 #[cfg(test)]
 mod tests {
@@ -583,10 +865,13 @@ mod tests {
         let mut fb = Framebuffer::new(40, 20, [255, 255, 255, 255]);
         let svg_url = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10'%3E%3Crect width='10' height='10' fill='green'/%3E%3C/svg%3E";
         let bg = BackgroundStyle {
+            origin: Default::default(),
+            origin_inset: [0.0; 4],
             image: BackgroundImage::Url(Arc::from(svg_url)),
             size: BackgroundSize::Auto,
             position: BackgroundPosition::default(),
             repeat: BackgroundRepeat::Repeat,
+            clip_text: false,
         };
         let clip = fb.full_clip();
         paint_background_image(&mut fb, [0.0, 0.0, 40.0, 20.0], &bg, &ImageMap::new(), clip);
@@ -619,6 +904,8 @@ mod tests {
         let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='20000' height='676' viewBox='0 0 20000 676'><rect x='80' y='80' width='80' height='80' fill='green'/></svg>";
         let url = format!("data:image/svg+xml,{}", svg);
         let bg = BackgroundStyle {
+            origin: Default::default(),
+            origin_inset: [0.0; 4],
             image: BackgroundImage::Url(Arc::from(url)),
             position: BackgroundPosition {
                 x: CompactLength::px(-100.0),
@@ -626,6 +913,7 @@ mod tests {
             },
             size: BackgroundSize::Auto,
             repeat: BackgroundRepeat::NoRepeat,
+            clip_text: false,
         };
         let mut fb = Framebuffer::new(800, 600, [255, 255, 255, 255]);
         let clip = fb.full_clip();

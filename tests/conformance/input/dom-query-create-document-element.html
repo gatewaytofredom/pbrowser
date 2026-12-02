@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="match" href="../expected/pass-green-ref.html">
+<style>
+  html, body { margin: 0; padding: 0; background-color: #ffffff; }
+  #status { width: 100px; height: 100px; background-color: #cc0000; }
+  #host { display: none; }
+</style>
+</head>
+<body>
+<div id="status"></div>
+<div id="host"><p class="msg">hello</p></div>
+<script>
+try {
+  var ok = true;
+  if (!document.documentElement || document.documentElement.tagName !== "HTML") ok = false;
+  if (!document.documentElement.contains(document.body)) ok = false;
+
+  var host = document.getElementById("host");
+  if (!host) ok = false;
+  if (document.querySelector("#host .msg") !== host.querySelector(".msg")) ok = false;
+  if (host.querySelector(".msg").textContent !== "hello") ok = false;
+
+  var span = document.createElement("span");
+  span.id = "created";
+  span.textContent = "world";
+  host.appendChild(span);
+
+  if (document.getElementById("created") !== span) ok = false;
+  if (!host.contains(span)) ok = false;
+  if (host.children.length !== 2) ok = false;
+
+  var removed = host.removeChild(span);
+  if (removed !== span) ok = false;
+  if (host.contains(span)) ok = false;
+  if (document.getElementById("created") !== null) ok = false;
+
+  if (ok) {
+    document.getElementById("status").style.backgroundColor = "#008000";
+  }
+} catch (e) {}
+</script>
+</body>
+</html>

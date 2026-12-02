@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; padding: 0; background-color: #ffffff; }
+  * { box-sizing: border-box; }
+  .wrap { width: 420px; padding: 14px; background-color: #0b1222; }
+  .board { width: 380px; margin: 0 auto; }
+  .row { display: flex; gap: 4px; margin-bottom: 4px; }
+  .row.last { margin-bottom: 0; }
+  .cell {
+    width: 44px;
+    height: 44px;
+    background-color: #334155;
+    border: 2px solid #475569;
+  }
+  .open { background-color: #0f172a; border: 1px solid #1e293b; }
+  .flag { background-color: #431407; border: 2px solid #fb923c; }
+  .mine { background-color: #881337; border: 2px solid #fb7185; }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="board">
+      <div class="row"><div class="cell open"></div><div class="cell open"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div></div>
+      <div class="row"><div class="cell open"></div><div class="cell flag"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div></div>
+      <div class="row"><div class="cell"></div><div class="cell"></div><div class="cell mine"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div></div>
+      <div class="row"><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell open"></div><div class="cell open"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div></div>
+      <div class="row"><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell open"></div><div class="cell open"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div></div>
+      <div class="row"><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell flag"></div><div class="cell"></div><div class="cell"></div></div>
+      <div class="row"><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell mine"></div><div class="cell"></div></div>
+      <div class="row last"><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell open"></div></div>
+    </div>
+  </div>
+</body>
+</html>

@@ -1,6 +1,7 @@
 //! Flat layout output (`LayoutArena`), `DisplayList`, `DrawCmd`, input maps, and hit-testing.
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use core_arena::{DomArena, NodeId, NodeKind, TagId};
 use css::Color;
@@ -17,12 +18,13 @@ pub enum DrawCmd {
     FillRect {
         rect: [f32; 4],
         color: Color,
-        border_radius: u8,
+        border_radius: [u8; 4],
     },
     /// CSS `background-image` / gradient layer (`rect = [x, y, w, h]`).
     BackgroundImage {
         rect: [f32; 4],
         bg: Box<css::BackgroundStyle>,
+        border_radius: [u8; 4],
     },
     /// Four-sided rectangle border (`rect = [x, y, w, h]`, `widths = [top, right, bottom, left]`).
     BorderRect {
@@ -30,7 +32,7 @@ pub enum DrawCmd {
         widths: [f32; 4],
         styles: [css::BorderStyle; 4],
         color: Color,
-        border_radius: u8,
+        border_radius: [u8; 4],
     },
     /// Text run positioned at `(x, y)` (top of text box) with explicit `baseline` Y coordinate.
     DrawText {
@@ -41,6 +43,11 @@ pub enum DrawCmd {
         font_id: FontId,
         font_size: f32,
         color: Color,
+        /// Advance width of the run in CSS px (letter-spacing included) as computed by layout;
+        /// `f32::INFINITY` when unknown. Lets the rasterizer cull runs left of the clip in O(1).
+        width: f32,
+        /// CSS `letter-spacing` added after every glyph (`0.0` = normal).
+        letter_spacing: f32,
     },
     /// Replaced image box (`rect = [x, y, w, h]`).
     DrawImage {
@@ -72,12 +79,127 @@ pub enum DrawCmd {
     PushRoundedClip { rect: [f32; 4], radii: [f32; 4] },
     /// Pop the most recently pushed rounded-rectangle clip.
     PopRoundedClip,
+    /// CSS `outline` ring around element's border-box `rect` (`outset = offset + width`).
+    OutlineRect {
+        rect: [f32; 4],
+        width: f32,
+        style: css::BorderStyle,
+        color: Color,
+        offset: f32,
+        border_radius: [u8; 4],
+    },
+    /// Enter a `position: fixed` viewport-pinned layer (ignores `scroll_x`/`scroll_y` and ancestor scroll clips).
+    PushFixedLayer,
+    /// Leave a `position: fixed` viewport-pinned layer.
+    PopFixedLayer,
 }
 
-/// Intrinsic image dimensions `(width, height)` keyed by the image's `src` string.
+impl DrawCmd {
+    /// Conservative axis-aligned bounds `[x, y, w, h]` of the pixels this command can touch
+    /// (before any clip). `None` for state-only commands (clips and fixed-layer markers).
+    /// Text width may be `f32::INFINITY` when layout did not record it.
+    pub fn bounds(&self) -> Option<[f32; 4]> {
+        // Slack for anti-aliasing, glyph overhang and border-image outsets.
+        const PAD: f32 = 4.0;
+        let padded = |r: &[f32; 4]| [r[0] - PAD, r[1] - PAD, r[2] + 2.0 * PAD, r[3] + 2.0 * PAD];
+        match self {
+            DrawCmd::FillRect { rect, .. }
+            | DrawCmd::BackgroundImage { rect, .. }
+            | DrawCmd::BorderRect { rect, .. }
+            | DrawCmd::DrawImage { rect, .. }
+            | DrawCmd::DrawSvg { rect, .. } => Some(padded(rect)),
+            DrawCmd::OutlineRect { rect, width, offset, .. } => {
+                let o = width + offset.max(0.0);
+                Some(padded(&[rect[0] - o, rect[1] - o, rect[2] + 2.0 * o, rect[3] + 2.0 * o]))
+            }
+            DrawCmd::DrawText { x, y, baseline, font_size, width, .. } => {
+                let top = y.min(baseline - font_size * 1.2);
+                let bottom = (y + font_size * 1.8).max(baseline + font_size * 0.8);
+                Some(padded(&[*x, top, *width, bottom - top]))
+            }
+            DrawCmd::DrawLine { x1, y1, x2, y2, thickness, .. } => Some(padded(&[
+                x1.min(*x2) - thickness,
+                y1.min(*y2) - thickness,
+                (x2 - x1).abs() + 2.0 * thickness,
+                (y2 - y1).abs() + 2.0 * thickness,
+            ])),
+            DrawCmd::PushClip { .. }
+            | DrawCmd::PopClip
+            | DrawCmd::PushRoundedClip { .. }
+            | DrawCmd::PopRoundedClip
+            | DrawCmd::PushFixedLayer
+            | DrawCmd::PopFixedLayer => None,
+        }
+    }
+}
+
+/// Minimum number of display-list commands summarized by one [`PaintChunk`].
+pub const PAINT_CHUNK_LEN: usize = 64;
+
+/// Summary of a run of consecutive display-list commands `start..end`, letting the rasterizer
+/// skip an off-screen run in O(1). Runs only end where the clip nesting depth is zero, so a
+/// run is normally balanced.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PaintChunk {
+    pub start: usize,
+    pub end: usize,
+    /// Document-space vertical extent of everything the chunk draws.
+    pub y0: f32,
+    pub y1: f32,
+    /// `true` if skipping the chunk leaves rasterizer state unchanged: clip pushes and pops
+    /// balance within the chunk and it contains no fixed-layer markers.
+    pub skippable: bool,
+}
+
+/// Partitions `cmds` into contiguous chunks of at least [`PAINT_CHUNK_LEN`] commands, cut only
+/// where no clip is open, and summarizes each.
+pub fn build_paint_chunks(cmds: &[DrawCmd]) -> Vec<PaintChunk> {
+    let mut out = Vec::with_capacity(cmds.len() / PAINT_CHUNK_LEN + 1);
+    let new_chunk = |start| PaintChunk {
+        start,
+        end: start,
+        y0: f32::INFINITY,
+        y1: f32::NEG_INFINITY,
+        skippable: true,
+    };
+    let mut cur = new_chunk(0);
+    let mut depth = 0i32;
+    for (i, cmd) in cmds.iter().enumerate() {
+        match cmd {
+            DrawCmd::PushClip { .. } | DrawCmd::PushRoundedClip { .. } => depth += 1,
+            DrawCmd::PopClip | DrawCmd::PopRoundedClip => {
+                depth -= 1;
+                if depth < 0 {
+                    cur.skippable = false;
+                    depth = 0;
+                }
+            }
+            DrawCmd::PushFixedLayer | DrawCmd::PopFixedLayer => cur.skippable = false,
+            _ => {}
+        }
+        if let Some(b) = cmd.bounds() {
+            cur.y0 = cur.y0.min(b[1]);
+            cur.y1 = cur.y1.max(b[1] + b[3]);
+        }
+        cur.end = i + 1;
+        if depth == 0 && cur.end - cur.start >= PAINT_CHUNK_LEN {
+            out.push(cur);
+            cur = new_chunk(i + 1);
+        }
+    }
+    if cur.end > cur.start {
+        cur.skippable &= depth == 0;
+        out.push(cur);
+    }
+    out
+}
+
+/// Intrinsic image dimensions `(width, height)` keyed by the image's `src` string,
+/// plus optional per-node selected image URLs (from `<picture><source>` / `srcset`).
 #[derive(Clone, Debug, Default)]
 pub struct ImageSizes {
     sizes: HashMap<String, (u32, u32)>,
+    selected_srcs: HashMap<NodeId, String>,
 }
 
 impl ImageSizes {
@@ -91,6 +213,18 @@ impl ImageSizes {
 
     pub fn get(&self, src: &str) -> Option<(u32, u32)> {
         self.sizes.get(src).copied()
+    }
+
+    pub fn insert_selected_src(&mut self, node: NodeId, src: impl Into<String>) {
+        self.selected_srcs.insert(node, src.into());
+    }
+
+    pub fn selected_src(&self, node: NodeId) -> Option<&str> {
+        self.selected_srcs.get(&node).map(String::as_str)
+    }
+
+    pub fn clear_selected_srcs(&mut self) {
+        self.selected_srcs.clear();
     }
 
     pub fn len(&self) -> usize {
@@ -155,6 +289,10 @@ pub struct LayoutArena {
     pub page_background: Color,
     /// Flat paint command list.
     pub display_list: DisplayList,
+    /// Half-open `rects` index ranges belonging to viewport-pinned `position: fixed` layers.
+    pub(crate) fixed_rect_ranges: Vec<(usize, usize)>,
+    /// Lazily built chunk summaries of `display_list` (see [`LayoutArena::paint_chunks`]).
+    chunk_index: OnceLock<(usize, Vec<PaintChunk>)>,
 }
 
 impl LayoutArena {
@@ -169,7 +307,26 @@ impl LayoutArena {
             viewport_height,
             page_background: Color::WHITE,
             display_list: Vec::with_capacity(node_count * 2),
+            fixed_rect_ranges: Vec::new(),
+            chunk_index: OnceLock::new(),
         }
+    }
+
+    /// Chunk summaries for the rasterizer's off-screen skipping, built on first use. Returns an
+    /// empty slice (no skipping) if `display_list` changed length since the index was built.
+    pub fn paint_chunks(&self) -> &[PaintChunk] {
+        let (len, chunks) = self
+            .chunk_index
+            .get_or_init(|| (self.display_list.len(), build_paint_chunks(&self.display_list)));
+        if *len == self.display_list.len() { chunks } else { &[] }
+    }
+
+    /// Returns `true` if `rect_idx` belongs to a viewport-pinned `position: fixed` layer.
+    #[inline]
+    pub(crate) fn is_fixed_rect(&self, rect_idx: usize) -> bool {
+        self.fixed_rect_ranges
+            .iter()
+            .any(|&(start, end)| rect_idx >= start && rect_idx < end)
     }
 
     /// Records a laid-out box for `node_id` in both the flat paint-order list and `node_rects`.
@@ -316,3 +473,7 @@ fn classify_control(dom: &DomArena, id: NodeId, tag: TagId) -> Option<HitKind> {
         _ => None,
     }
 }
+
+// `DrawText` (the largest variant, 56 B payload) must keep the whole enum within 72 bytes so the
+// display list stays dense; grow a variant only behind a `Box`.
+const _: () = assert!(std::mem::size_of::<DrawCmd>() <= 72);

@@ -1,0 +1,29 @@
+ID: 009
+TITLE: Profile and optimize backdrop-filter and rounded border hotspots
+PRIORITY: P2
+AREA: paint
+STATUS: done
+CLAIMED_BY: lead-agent
+DEPENDS_ON: none
+CREATED: 2026-12-02
+UPDATED: 2026-12-02
+
+GOAL:
+Extend scripts/profile_scroll.py with heavy backdrop-filter / blur / rounded-border
+test cases and optimize `apply_backdrop_filters` and `draw_rounded_border` (e.g. separable
+box/stack blur, corner-only SDF for rounded borders).
+
+CONTEXT / FILES:
+- crates/paint/src/filters.rs
+- crates/paint/src/framebuffer.rs
+- scripts/profile_scroll.py
+
+ACCEPTANCE CRITERIA:
+- [x] Backdrop blur and rounded borders profiled with before/after numbers
+- [x] Corner-only or fast-path optimizations landed with 0 reftest regressions
+- [x] cargo test --workspace --quiet passes
+
+NOTES:
+- None yet.
+- [2026-12-02 04:15] Claimed by lead-agent
+- [2026-12-02 04:18] scripts/profile_scroll.py --heavy adds an 80-band backdrop-filter/rounded-border stress page. Profile finding (heavy page, --no-blit, 332 frames, avg 2.58ms): hotspot is full-width linear-gradient BackgroundImage (647ms of 856ms, ~1ns/px LUT, already near memory speed); BorderRect 30.8ms total over ~4.2k drawn calls (~7us each) and FillRect 117ms - rounded borders NOT a hotspot, so no corner-SDF change made. backdrop-filter is not wired into any DrawCmd (paint_backdrop_filter_layer is unused by the pipeline), so it never shows in page profiles. Landed: filters.rs box_blur_region sliding-window blur (O(1)/px, bit-exact vs direct average, test sliding_box_blur_matches_direct_average_exactly). Micro-bench cargo test -p paint --release -- --ignored --nocapture blur_bench, 320x240: r=4 3.16->0.83ms (3.8x), r=12 3.73->0.82 (4.6x), r=32 5.91->0.81 (7.3x). Verified: cargo test --workspace 288 passed 0 failed; release build ok; sites 24/24; wikipedia 7/7; external suites unchanged (regressions 10 same set; progressions css2 494, css-modern 113, mozilla 35, ladybird 57); profile_scroll.py default avg 0.98ms, --heavy avg 0.52ms. Acceptance wording 'corner-only optimizations' not applicable: profile showed no border hotspot.

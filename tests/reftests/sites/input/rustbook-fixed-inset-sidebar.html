@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="match" href="../expected/rustbook-fixed-inset-sidebar-ref.html">
+<style>
+  html, body { margin: 0; padding: 0; background-color: #ffffff; }
+  * { box-sizing: border-box; }
+  .container {
+    position: relative;
+    left: 40px;
+    top: 40px;
+    width: 400px;
+    height: 300px;
+  }
+  .sidebar {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    width: 200px;
+    background-color: #1e293b;
+  }
+  .topbar {
+    position: fixed;
+    top: 0;
+    left: 200px;
+    right: 0;
+    height: 50px;
+    background-color: #0f172a;
+  }
+  .main {
+    margin-left: 200px;
+    padding-top: 50px;
+  }
+  .content-box {
+    margin: 20px;
+    width: 300px;
+    height: 120px;
+    background-color: #38bdf8;
+  }
+</style>
+</head>
+<body>
+  <div class="container">
+    <div class="sidebar"></div>
+    <div class="topbar"></div>
+  </div>
+  <div class="main">
+    <div class="content-box"></div>
+  </div>
+</body>
+</html>

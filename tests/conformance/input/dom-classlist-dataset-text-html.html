@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="match" href="../expected/pass-green-ref.html">
+<style>
+  html, body { margin: 0; padding: 0; background-color: #ffffff; }
+  #status { width: 100px; height: 100px; background-color: #cc0000; }
+  #box { display: none; }
+</style>
+</head>
+<body>
+<div id="status"></div>
+<div id="box" class="alpha" data-item-key="init"></div>
+<script>
+try {
+  var ok = true;
+  var box = document.getElementById("box");
+
+  // classList
+  box.classList.add("beta", "gamma");
+  if (!box.classList.contains("alpha") || !box.classList.contains("beta") || box.classList.length !== 3) ok = false;
+  box.classList.remove("beta");
+  if (box.classList.contains("beta") || box.classList.length !== 2) ok = false;
+  box.classList.toggle("delta");
+  if (!box.classList.contains("delta")) ok = false;
+  box.classList.toggle("delta", false);
+  if (box.classList.contains("delta")) ok = false;
+  box.classList.replace("alpha", "omega");
+  if (box.classList.contains("alpha") || !box.classList.contains("omega")) ok = false;
+
+  // dataset
+  if (box.dataset.itemKey !== "init") ok = false;
+  box.dataset.itemKey = "updated";
+  if (box.getAttribute("data-item-key") !== "updated") ok = false;
+
+  // textContent escaping + reading nested text
+  box.textContent = "<b>raw</b> & safe";
+  if (box.children.length !== 0) ok = false;
+  if (box.textContent !== "<b>raw</b> & safe") ok = false;
+
+  // innerHTML parse + serialize
+  box.innerHTML = '<span class="inner">one</span><em>two</em>';
+  if (box.children.length !== 2) ok = false;
+  if (box.firstElementChild.tagName !== "SPAN") ok = false;
+  if (box.textContent !== "onetwo") ok = false;
+  if (box.innerHTML.indexOf("one") === -1 || box.innerHTML.indexOf("two") === -1) ok = false;
+
+  if (ok) {
+    document.getElementById("status").style.backgroundColor = "#008000";
+  }
+} catch (e) {}
+</script>
+</body>
+</html>

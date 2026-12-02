@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="match" href="../expected/w3-box-alignment-flex-grid-ref.html">
+<style>
+  html, body { margin: 0; padding: 0; background-color: #ffffff; }
+  .flex-box {
+    display: flex;
+    width: 300px;
+    height: 120px;
+    align-items: flex-start;
+    gap: 10px;
+    background-color: #f1f5f9;
+    margin-bottom: 16px;
+  }
+  .f-item { width: 60px; height: 30px; }
+  .f1 { background-color: #0284c7; }
+  .f2 { background-color: #10b981; align-self: center; }
+  .f3 { background-color: #f59e0b; align-self: flex-end; }
+  .grid-box {
+    display: grid;
+    width: 200px;
+    height: 240px;
+    grid-template-columns: 100px 100px;
+    grid-template-rows: 100px 100px;
+    align-content: space-between;
+    place-items: center end;
+    background-color: #e2e8f0;
+  }
+  .g-item { width: 40px; height: 40px; background-color: #6366f1; }
+</style>
+</head>
+<body>
+  <div class="flex-box">
+    <div class="f-item f1"></div>
+    <div class="f-item f2"></div>
+    <div class="f-item f3"></div>
+  </div>
+  <div class="grid-box">
+    <div class="g-item"></div>
+    <div class="g-item"></div>
+    <div class="g-item"></div>
+    <div class="g-item"></div>
+  </div>
+</body>
+</html>

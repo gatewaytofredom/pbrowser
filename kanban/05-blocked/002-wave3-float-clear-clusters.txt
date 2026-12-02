@@ -1,0 +1,35 @@
+ID: 002
+TITLE: Fix remaining Wave 3 float and clear clusters
+PRIORITY: P1
+AREA: layout
+STATUS: blocked
+CLAIMED_BY: lead-agent
+DEPENDS_ON: 001
+CREATED: 2026-12-02
+UPDATED: 2026-12-02
+
+GOAL:
+Tackle remaining high-ROI Wave 3 clusters in wpt-css2/floats-clear/ (currently 67/195 = 34.4%)
+and wpt-css2/floats/ (75/95 = 78.9%) to push wpt-css2/floats-clear >= 50%:
+- clear-applies-to-* (12 tests)
+- float-applies-to-* (12 tests)
+- float-replaced-* (9 tests)
+- float-nowrap-* (7 tests)
+- floats-placement-vertical-001* (3 tests)
+
+CONTEXT / FILES:
+- RENDERING_CORRECTNESS_PLAN.md
+- crates/layout/src/block.rs
+- crates/layout/src/inline.rs
+- crates/layout/src/fc.rs
+
+ACCEPTANCE CRITERIA:
+- [ ] wpt-css2/floats-clear reaches >= 50% pass rate
+- [ ] 0 new regressions across external suites and sites/wikipedia
+- [x] cargo test --workspace --quiet passes
+
+NOTES:
+- Update tests/expectations/*.txt with --update-expectations once Wave 3 regressions are 0.
+- [2026-12-02 04:18] Claimed by lead-agent
+- [2026-12-02 04:31] Landed (css/cascade.rs): CSS 2.1 §9.7 blockification (float: inline/inline-block/table-*/inline-flex/inline-grid -> block-level; abspos: table-internal only - abspos inline/inline-block must stay inline for static-position, tested: blockifying them regressed 8 abspos tests); clear computes to none on table-internal boxes (§9.5.2); initial border-spacing 0 (UA 'table' rule keeps 2px) - fixes div display:table. layout: floated element in anonymous table cell sized shrink-to-fit and pinned left/right (table.rs anonymous_cell_float_box); stray table-row-group with table-row children dispatched to TableFC and treated as BFC root (anonymous table). Verified: wpt-css2/floats-clear 79/195 (40.5%) -> 90/195 (46.2%) = TARGET >=50% NOT MET (needs 98); remaining: floats-1xx Ahem 1px baseline cases, margin-collapse (14), margin-collapse-clear (8), multicol, margin collapse through empty first child (clear-applies-to-*, ref off by 8px). Whole-suite effect vs expectations: progressions wpt-css2 494->707 (+213), ladybird 57->69, css-modern 113->117, mozilla 35->39. Regressions 10 (identical to card-003 state: 9 pre-existing + css-flexbox/flexbox_fbfc2); 0 new in this card. cargo test --workspace 289 passed 0 failed (new css test out_of_flow_blockification_clear_and_border_spacing_defaults); release build ok; sites 24/24; wikipedia 7/7. tests/expectations NOT updated (regressions != 0).
+- [2026-12-02 05:01] Reopened as blocked after review: floats-clear 90/195 misses the >=98 target. Remaining clusters need Ahem 1px baseline rounding, margin-collapse-through-empty-block (margin-collapse 14, margin-collapse-clear 8) and multicol support - each a separate feature, not a float/clear fix.

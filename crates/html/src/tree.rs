@@ -1,6 +1,6 @@
 //! Resilient HTML tree builder that flattens into `core_arena::DomArena` in strict pre-order DFS.
 
-use crate::tokenizer::{Token, tokenize};
+use crate::tokenizer::{Token, tokenize_mode};
 use core_arena::{AtomTable, DomArena, NodeId, NodeKind, TagId};
 
 /// Extracted `<script>` element metadata in document order.
@@ -41,19 +41,144 @@ pub fn parse_html(html: &str) -> ParsedDocument {
 /// Parses an HTML fragment (e.g., for `innerHTML` / `insertAdjacentHTML`) into a
 /// `ParsedDocument` whose `dom` root (`NodeId::ROOT`) holds the fragment's top-level nodes.
 pub fn parse_html_fragment(html: &str) -> ParsedDocument {
-    parse_html_with_atoms(html, None)
+    parse_html_inner(html, None, true, false)
 }
 
 /// Parses an HTML fragment into a `ParsedDocument`, optionally seeding `DomArena` with an
 /// existing `AtomTable`.
 pub fn parse_html_fragment_with_atoms(html: &str, seed_atoms: Option<AtomTable>) -> ParsedDocument {
-    parse_html_with_atoms(html, seed_atoms)
+    parse_html_inner(html, seed_atoms, true, false)
 }
 
 /// Parses an HTML string into a `ParsedDocument`, optionally seeding `DomArena` with an
 /// origin-persistent `AtomTable` so `AtomId`s match cached `CompiledStylesheet`s.
 pub fn parse_html_with_atoms(html: &str, seed_atoms: Option<AtomTable>) -> ParsedDocument {
-    let tokens = tokenize(html);
+    parse_html_inner(html, seed_atoms, false, false)
+}
+
+/// Parses an `application/xhtml+xml` document (e.g. `.xht`, used by most of the W3C CSS 2.1
+/// test suite). Shares the HTML tree builder, whose self-closing handling and lack of implied
+/// `<tbody>` already match XML; the tokenizer additionally unwraps CDATA in raw-text elements.
+pub fn parse_xhtml_with_atoms(html: &str, seed_atoms: Option<AtomTable>) -> ParsedDocument {
+    parse_html_inner(html, seed_atoms, false, true)
+}
+
+fn ensure_html_node(
+    nodes: &mut Vec<TempNode>,
+    stack: &mut Vec<usize>,
+    html_idx: &mut Option<usize>,
+) -> usize {
+    if let Some(hi) = *html_idx {
+        if !stack.contains(&hi) {
+            stack.push(hi);
+        }
+        return hi;
+    }
+    let idx = nodes.len();
+    nodes.push(TempNode {
+        kind: NodeKind::Element,
+        tag_name: "html".to_string(),
+        tag_id: TagId::Html,
+        attrs: Vec::new(),
+        text: String::new(),
+        children: Vec::new(),
+    });
+    nodes[0].children.push(idx);
+    *html_idx = Some(idx);
+    stack.push(idx);
+    idx
+}
+
+fn ensure_head_node(
+    nodes: &mut Vec<TempNode>,
+    stack: &mut Vec<usize>,
+    html_idx: &mut Option<usize>,
+    head_idx: &mut Option<usize>,
+) -> usize {
+    if let Some(hi) = *head_idx {
+        if !stack.contains(&hi) {
+            stack.push(hi);
+        }
+        return hi;
+    }
+    let html = ensure_html_node(nodes, stack, html_idx);
+    let idx = nodes.len();
+    nodes.push(TempNode {
+        kind: NodeKind::Element,
+        tag_name: "head".to_string(),
+        tag_id: TagId::Head,
+        attrs: Vec::new(),
+        text: String::new(),
+        children: Vec::new(),
+    });
+    nodes[html].children.push(idx);
+    *head_idx = Some(idx);
+    stack.push(idx);
+    idx
+}
+
+fn close_head_node(
+    stack: &mut Vec<usize>,
+    head_idx: Option<usize>,
+    head_closed: &mut bool,
+) {
+    if let Some(hi) = head_idx
+        && let Some(pos) = stack.iter().rposition(|&idx| idx == hi)
+    {
+        stack.truncate(pos);
+    }
+    *head_closed = true;
+}
+
+fn ensure_body_node(
+    nodes: &mut Vec<TempNode>,
+    stack: &mut Vec<usize>,
+    html_idx: &mut Option<usize>,
+    head_idx: &mut Option<usize>,
+    body_idx: &mut Option<usize>,
+    head_closed: &mut bool,
+) -> usize {
+    if let Some(bi) = *body_idx {
+        if !stack.contains(&bi) {
+            stack.push(bi);
+        }
+        return bi;
+    }
+    if head_idx.is_none() {
+        ensure_head_node(nodes, stack, html_idx, head_idx);
+    }
+    close_head_node(stack, *head_idx, head_closed);
+    let html = ensure_html_node(nodes, stack, html_idx);
+    let idx = nodes.len();
+    nodes.push(TempNode {
+        kind: NodeKind::Element,
+        tag_name: "body".to_string(),
+        tag_id: TagId::Body,
+        attrs: Vec::new(),
+        text: String::new(),
+        children: Vec::new(),
+    });
+    nodes[html].children.push(idx);
+    *body_idx = Some(idx);
+    stack.push(idx);
+    idx
+}
+
+fn merge_missing_attrs(dst: &mut Vec<(String, String)>, src: Vec<(String, String)>) {
+    for (k, v) in src {
+        if !dst.iter().any(|(ek, _)| ek == &k) {
+            dst.push((k, v));
+        }
+    }
+}
+
+fn parse_html_inner(
+    html: &str,
+    seed_atoms: Option<AtomTable>,
+    is_fragment: bool,
+    xml: bool,
+) -> ParsedDocument {
+    let tokens = tokenize_mode(html, xml);
     let mut nodes: Vec<TempNode> = Vec::with_capacity(tokens.len() / 2 + 8);
 
     // Node 0: Document root
@@ -68,6 +193,10 @@ pub fn parse_html_with_atoms(html: &str, seed_atoms: Option<AtomTable>) -> Parse
 
     // Stack of open node indices into `nodes` (always starts with 0 = Document)
     let mut stack: Vec<usize> = vec![0];
+    let mut html_idx: Option<usize> = None;
+    let mut head_idx: Option<usize> = None;
+    let mut body_idx: Option<usize> = None;
+    let mut head_closed = false;
 
     let mut title = String::new();
     let mut base_href: Option<String> = None;
@@ -94,18 +223,41 @@ pub fn parse_html_with_atoms(html: &str, seed_atoms: Option<AtomTable>) -> Parse
                 nodes[parent].children.push(idx);
             }
             Token::Text(text) => {
-                let parent = *stack.last().unwrap_or(&0);
+                let mut parent = *stack.last().unwrap_or(&0);
                 let parent_tag = nodes[parent].tag_id;
+                let in_noscript = stack.iter().any(|&idx| nodes[idx].tag_id == TagId::Noscript);
+                let in_svg = in_svg_scope(&stack, &nodes);
                 if parent_tag == TagId::Style {
-                    inline_styles.push(text.clone());
+                    if !in_noscript && !in_svg {
+                        inline_styles.push(text.clone());
+                    }
                 } else if parent_tag == TagId::Script {
-                    if let Some(si) = active_script {
+                    if !in_noscript && let Some(si) = active_script {
                         scripts[si].inline.push_str(&text);
                     }
-                } else if parent_tag == TagId::Title && title.is_empty() {
+                } else if parent_tag == TagId::Title && title.is_empty() && !in_svg {
                     let trimmed = text.split_whitespace().collect::<Vec<_>>().join(" ");
                     if !trimmed.is_empty() {
                         title = trimmed;
+                    }
+                }
+                if !is_fragment
+                    && body_idx.is_none()
+                    && (parent == 0 || html_idx == Some(parent) || head_idx == Some(parent))
+                {
+                    if text.bytes().all(|b| b.is_ascii_whitespace()) {
+                        if parent == 0 {
+                            continue;
+                        }
+                    } else {
+                        parent = ensure_body_node(
+                            &mut nodes,
+                            &mut stack,
+                            &mut html_idx,
+                            &mut head_idx,
+                            &mut body_idx,
+                            &mut head_closed,
+                        );
                     }
                 }
                 // Coalesce adjacent text nodes under the same parent
@@ -134,7 +286,11 @@ pub fn parse_html_with_atoms(html: &str, seed_atoms: Option<AtomTable>) -> Parse
                 let tag_id = TagId::from_ascii_lowercase(&name);
 
                 // Extract <base href>, <meta http-equiv="refresh">, <link rel="stylesheet">, and <script>
-                if tag_id == TagId::Base && base_href.is_none() {
+                // (ignored inside <noscript> when scripting is enabled per HTML5 §13.2.6.4.4).
+                let in_noscript = stack.iter().any(|&idx| nodes[idx].tag_id == TagId::Noscript);
+                if in_noscript {
+                    // Do not extract styles, meta-refresh, or scripts from <noscript>.
+                } else if tag_id == TagId::Base && base_href.is_none() {
                     if let Some((_, href)) = attrs.iter().find(|(k, _)| k == "href")
                         && !href.is_empty()
                     {
@@ -151,9 +307,19 @@ pub fn parse_html_with_atoms(html: &str, seed_atoms: Option<AtomTable>) -> Parse
                     }
                 } else if tag_id == TagId::Link {
                     let is_stylesheet = attrs.iter().any(|(k, v)| {
-                        k == "rel"
-                            && v.split_ascii_whitespace()
-                                .any(|tok| tok.eq_ignore_ascii_case("stylesheet"))
+                        if k != "rel" {
+                            return false;
+                        }
+                        let mut has_stylesheet = false;
+                        let mut is_alternate = false;
+                        for tok in v.split_ascii_whitespace() {
+                            if tok.eq_ignore_ascii_case("stylesheet") {
+                                has_stylesheet = true;
+                            } else if tok.eq_ignore_ascii_case("alternate") {
+                                is_alternate = true;
+                            }
+                        }
+                        has_stylesheet && !is_alternate
                     });
                     let is_disabled = attrs.iter().any(|(k, _)| k == "disabled");
                     let is_print_only = attrs.iter().any(|(k, v)| {
@@ -204,8 +370,132 @@ pub fn parse_html_with_atoms(html: &str, seed_atoms: Option<AtomTable>) -> Parse
                     }
                 }
 
+                // HTML5 §13.2.6.5 foreign-content breakout when an HTML-only breakout tag
+                // appears directly inside <svg> (not inside <foreignObject>/<desc>/<title>).
+                if in_svg_foreign_content(&stack, &nodes) && is_svg_breakout_tag(&name, &attrs) {
+                    while stack.len() > 1 {
+                        let top = stack[stack.len() - 1];
+                        if is_html_integration_point(&nodes[top]) || !in_svg_scope(&stack, &nodes) {
+                            break;
+                        }
+                        stack.pop();
+                    }
+                }
+
+                if !is_fragment && !in_svg_foreign_content(&stack, &nodes) {
+                    match tag_id {
+                        TagId::Html => {
+                            if let Some(hi) = html_idx {
+                                merge_missing_attrs(&mut nodes[hi].attrs, attrs);
+                            } else {
+                                let idx = nodes.len();
+                                nodes.push(TempNode {
+                                    kind: NodeKind::Element,
+                                    tag_name: name,
+                                    tag_id,
+                                    attrs,
+                                    text: String::new(),
+                                    children: Vec::new(),
+                                });
+                                nodes[0].children.push(idx);
+                                html_idx = Some(idx);
+                                if !self_closing {
+                                    stack.push(idx);
+                                }
+                            }
+                            continue;
+                        }
+                        TagId::Head => {
+                            if head_idx.is_some() || body_idx.is_some() {
+                                if let Some(hi) = head_idx
+                                    && body_idx.is_none()
+                                {
+                                    merge_missing_attrs(&mut nodes[hi].attrs, attrs);
+                                }
+                            } else {
+                                let html_parent = ensure_html_node(&mut nodes, &mut stack, &mut html_idx);
+                                let idx = nodes.len();
+                                nodes.push(TempNode {
+                                    kind: NodeKind::Element,
+                                    tag_name: name,
+                                    tag_id,
+                                    attrs,
+                                    text: String::new(),
+                                    children: Vec::new(),
+                                });
+                                nodes[html_parent].children.push(idx);
+                                head_idx = Some(idx);
+                                if !self_closing {
+                                    stack.push(idx);
+                                }
+                            }
+                            continue;
+                        }
+                        TagId::Body => {
+                            if let Some(bi) = body_idx {
+                                merge_missing_attrs(&mut nodes[bi].attrs, attrs);
+                            } else {
+                                if head_idx.is_none() {
+                                    ensure_head_node(&mut nodes, &mut stack, &mut html_idx, &mut head_idx);
+                                }
+                                close_head_node(&mut stack, head_idx, &mut head_closed);
+                                let html_parent = ensure_html_node(&mut nodes, &mut stack, &mut html_idx);
+                                let idx = nodes.len();
+                                nodes.push(TempNode {
+                                    kind: NodeKind::Element,
+                                    tag_name: name,
+                                    tag_id,
+                                    attrs,
+                                    text: String::new(),
+                                    children: Vec::new(),
+                                });
+                                nodes[html_parent].children.push(idx);
+                                body_idx = Some(idx);
+                                if !self_closing {
+                                    stack.push(idx);
+                                }
+                            }
+                            continue;
+                        }
+                        _ if body_idx.is_none() => {
+                            if matches!(
+                                tag_id,
+                                TagId::Base
+                                    | TagId::Link
+                                    | TagId::Meta
+                                    | TagId::Noscript
+                                    | TagId::Script
+                                    | TagId::Style
+                                    | TagId::Title
+                            ) {
+                                let hi = ensure_head_node(
+                                    &mut nodes,
+                                    &mut stack,
+                                    &mut html_idx,
+                                    &mut head_idx,
+                                );
+                                if head_closed && !stack.contains(&hi) {
+                                    stack.push(hi);
+                                }
+                            } else {
+                                ensure_body_node(
+                                    &mut nodes,
+                                    &mut stack,
+                                    &mut html_idx,
+                                    &mut head_idx,
+                                    &mut body_idx,
+                                    &mut head_closed,
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
                 // Auto-closing rules for real-world HTML
-                apply_auto_close(&mut stack, &nodes, tag_id);
+                if !in_svg_foreign_content(&stack, &nodes) {
+                    apply_auto_close(&mut stack, &nodes, tag_id);
+                }
 
                 let parent = *stack.last().unwrap_or(&0);
                 let idx = nodes.len();
@@ -231,11 +521,36 @@ pub fn parse_html_with_atoms(html: &str, seed_atoms: Option<AtomTable>) -> Parse
                 if tag_id.is_void() {
                     continue;
                 }
+                if !is_fragment {
+                    if tag_id == TagId::Head {
+                        close_head_node(&mut stack, head_idx, &mut head_closed);
+                        continue;
+                    }
+                    if tag_id == TagId::Body || tag_id == TagId::Html {
+                        continue;
+                    }
+                }
                 // Find matching open tag on stack, respecting table/body scope boundaries
                 if let Some(pos) = find_matching_open_tag(&stack, &nodes, &name, tag_id) {
                     stack.truncate(pos);
                 }
             }
+        }
+    }
+
+    if !is_fragment {
+        if head_idx.is_none() {
+            ensure_head_node(&mut nodes, &mut stack, &mut html_idx, &mut head_idx);
+        }
+        if body_idx.is_none() {
+            ensure_body_node(
+                &mut nodes,
+                &mut stack,
+                &mut html_idx,
+                &mut head_idx,
+                &mut body_idx,
+                &mut head_closed,
+            );
         }
     }
 
@@ -395,6 +710,88 @@ fn apply_auto_close(stack: &mut Vec<usize>, nodes: &[TempNode], incoming: TagId)
     }
 }
 
+fn in_svg_scope(stack: &[usize], nodes: &[TempNode]) -> bool {
+    stack.iter().any(|&idx| nodes[idx].tag_id == TagId::Svg)
+}
+
+#[inline]
+fn is_html_integration_point(node: &TempNode) -> bool {
+    matches!(node.tag_name.as_str(), "foreignobject" | "desc" | "title")
+}
+
+/// Returns `true` when the parser's current insertion mode is SVG foreign content
+/// (inside `<svg>` without an intervening HTML integration point like `<foreignObject>`,
+/// `<desc>`, or `<title>`).
+fn in_svg_foreign_content(stack: &[usize], nodes: &[TempNode]) -> bool {
+    for &idx in stack[1..].iter().rev() {
+        let node = &nodes[idx];
+        if is_html_integration_point(node) {
+            return false;
+        }
+        if node.tag_id == TagId::Svg {
+            return true;
+        }
+        if matches!(node.tag_id, TagId::Body | TagId::Html) {
+            return false;
+        }
+    }
+    false
+}
+
+/// HTML5 §13.2.6.5 start-tag names that break out of SVG foreign content.
+fn is_svg_breakout_tag(name: &str, attrs: &[(String, String)]) -> bool {
+    if name == "font" {
+        return attrs
+            .iter()
+            .any(|(k, _)| k == "color" || k == "face" || k == "size");
+    }
+    matches!(
+        name,
+        "b" | "big"
+            | "blockquote"
+            | "body"
+            | "br"
+            | "center"
+            | "code"
+            | "dd"
+            | "div"
+            | "dl"
+            | "dt"
+            | "em"
+            | "embed"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "head"
+            | "hr"
+            | "i"
+            | "img"
+            | "li"
+            | "menu"
+            | "meta"
+            | "nobr"
+            | "ol"
+            | "p"
+            | "pre"
+            | "ruby"
+            | "s"
+            | "small"
+            | "span"
+            | "strong"
+            | "strike"
+            | "sub"
+            | "sup"
+            | "table"
+            | "tt"
+            | "u"
+            | "ul"
+            | "var"
+    )
+}
+
 fn pop_if_in_scope(
     stack: &mut Vec<usize>,
     nodes: &[TempNode],
@@ -402,12 +799,13 @@ fn pop_if_in_scope(
     barriers: &[TagId],
 ) {
     for pos in (1..stack.len()).rev() {
-        let tag = nodes[stack[pos]].tag_id;
+        let node = &nodes[stack[pos]];
+        let tag = node.tag_id;
         if targets.contains(&tag) {
             stack.truncate(pos);
             return;
         }
-        if barriers.contains(&tag) {
+        if barriers.contains(&tag) || tag == TagId::Svg || node.tag_name == "foreignobject" {
             return;
         }
     }
@@ -429,13 +827,21 @@ fn find_matching_open_tag(
         if node.tag_name == name {
             return Some(pos);
         }
+        // Don't let stray closing tags inside <svg> or <foreignObject> escape their boundary
+        if tag_id != TagId::Svg && (node.tag_id == TagId::Svg || node.tag_name == "foreignobject") {
+            return None;
+        }
         // Don't let stray inline/div closing tags cross out of table cells or tables
-        if !is_table_closing
+        if tag_id != TagId::Svg
+            && !is_table_closing
             && matches!(node.tag_id, TagId::Table | TagId::Td | TagId::Th | TagId::Html)
         {
             return None;
         }
-        if tag_id != TagId::Table && tag_id != TagId::Body && tag_id != TagId::Html
+        if tag_id != TagId::Table
+            && tag_id != TagId::Body
+            && tag_id != TagId::Html
+            && tag_id != TagId::Svg
             && node.tag_id == TagId::Table
         {
             return None;
@@ -607,5 +1013,137 @@ mod tests {
         frag.dom.validate_invariants().expect("fragment invariants");
         let root = frag.dom.root().unwrap();
         assert_eq!(frag.dom.children(root).count(), 2);
+    }
+
+    #[test]
+    fn svg_foreign_content_self_closing_breakout_and_no_metadata_leak() {
+        let html = r##"<!DOCTYPE html>
+<html>
+<head><style>body { margin: 0; }</style></head>
+<body>
+  <div id="outer">
+    <p id="para">
+      <svg viewBox="0 0 100 100" preserveAspectRatio="xMidYMid meet">
+        <title>Icon Title</title>
+        <style>.svg-only { fill: red; }</style>
+        <defs><linearGradient id="g"><stop offset="0%"/></linearGradient></defs>
+        <g>
+          <path d="M0 0 L10 10"/>
+          <circle r=5/>
+          <rect x="0" y="0" width="10" height="10"/>
+          <line x1="0" y1="0" x2="10" y2="10"/>
+          <ellipse cx="5" cy="5" rx="3" ry="2"/>
+          <polygon points="0,0 10,0 5,10"/>
+          <polyline points="0,0 5,5 10,0"/>
+          <use href="#g"/>
+          <svg><rect width="2" height="2"/></svg>
+        </g>
+        <foreignObject width="50" height="50">
+          <div id="fo-inner">inner</div>
+        </foreignObject>
+        <!-- stray closing div inside svg must not pop outer div -->
+        </div>
+      </svg>
+    </p>
+    <svg id="unclosed"><path d="M0 0">
+    <div id="after-breakout">after</div>
+  </div>
+</body>
+</html>"##;
+
+        let parsed = parse_html(html);
+        parsed.dom.validate_invariants().expect("DFS invariants must hold");
+
+        // SVG <title> and <style> must NOT leak into document metadata
+        assert_eq!(parsed.title, "");
+        assert_eq!(parsed.inline_styles, vec!["body { margin: 0; }"]);
+
+        // Both <style> and <title> remain inside <svg> in the DOM for SVG rasterization
+        let svg_count = (0..parsed.dom.len())
+            .filter(|&i| parsed.dom.tag(NodeId(i as u32)) == TagId::Svg)
+            .count();
+        assert_eq!(svg_count, 3);
+
+        // <path/>, <circle/>, <rect/> etc. are siblings under <g>, not nested inside each other
+        let path_id = (0..parsed.dom.len())
+            .map(|i| NodeId(i as u32))
+            .find(|&id| parsed.dom.tag_name(id) == "path")
+            .expect("path element");
+        let circle_id = (0..parsed.dom.len())
+            .map(|i| NodeId(i as u32))
+            .find(|&id| parsed.dom.tag_name(id) == "circle")
+            .expect("circle element");
+        assert_eq!(parsed.dom.parent(path_id), parsed.dom.parent(circle_id));
+
+        // Mixed-case attributes are preserved (lowercased)
+        let first_svg = (0..parsed.dom.len())
+            .map(|i| NodeId(i as u32))
+            .find(|&id| parsed.dom.tag(id) == TagId::Svg)
+            .expect("first svg");
+        assert_eq!(parsed.dom.attr(first_svg, "viewbox"), Some("0 0 100 100"));
+        assert_eq!(
+            parsed.dom.attr(first_svg, "preserveaspectratio"),
+            Some("xMidYMid meet")
+        );
+
+        // <p id="para"> was NOT broken by <foreignObject><div id="fo-inner">
+        let fo_inner = (0..parsed.dom.len())
+            .map(|i| NodeId(i as u32))
+            .find(|&id| parsed.dom.attr_id(id) == Some("fo-inner"))
+            .expect("fo-inner");
+        let fo_parent = parsed.dom.parent(fo_inner).unwrap();
+        assert_eq!(parsed.dom.tag_name(fo_parent), "foreignobject");
+        let svg_parent = parsed.dom.parent(fo_parent).unwrap();
+        assert_eq!(parsed.dom.tag(svg_parent), TagId::Svg);
+        let para_parent = parsed.dom.parent(svg_parent).unwrap();
+        assert_eq!(parsed.dom.attr_id(para_parent), Some("para"));
+
+        // <div id="after-breakout"> broke out of <svg id="unclosed"> and sits inside <div id="outer">
+        let after_breakout = (0..parsed.dom.len())
+            .map(|i| NodeId(i as u32))
+            .find(|&id| parsed.dom.attr_id(id) == Some("after-breakout"))
+            .expect("after-breakout");
+        let outer = parsed.dom.parent(after_breakout).unwrap();
+        assert_eq!(parsed.dom.attr_id(outer), Some("outer"));
+    }
+
+    #[test]
+    fn noscript_wip_preserved() {
+        let html = r#"<head><noscript><style>.no { display: none; }</style><link rel="stylesheet" href="no.css"></noscript></head>"#;
+        let parsed = parse_html(html);
+        assert!(parsed.inline_styles.is_empty());
+        assert!(parsed.stylesheet_hrefs.is_empty());
+    }
+
+    #[test]
+    fn implicit_html_head_body_synthesized_for_documents_only() {
+        let parsed = parse_html("<!doctype html><link rel='stylesheet' href='a.css'><div id='d'>hi</div>");
+        parsed.dom.validate_invariants().expect("DFS invariants must hold");
+        let root_children: Vec<TagId> = parsed
+            .dom
+            .children(NodeId::ROOT)
+            .map(|id| parsed.dom.tag(id))
+            .collect();
+        assert_eq!(root_children, vec![TagId::Html]);
+        let html_id = parsed.dom.children(NodeId::ROOT).next().unwrap();
+        let html_children: Vec<TagId> = parsed
+            .dom
+            .children(html_id)
+            .map(|id| parsed.dom.tag(id))
+            .collect();
+        assert_eq!(html_children, vec![TagId::Head, TagId::Body]);
+        let head_id = parsed.dom.children(html_id).next().unwrap();
+        let body_id = parsed.dom.children(html_id).nth(1).unwrap();
+        assert_eq!(
+            parsed.dom.children(head_id).map(|id| parsed.dom.tag(id)).collect::<Vec<_>>(),
+            vec![TagId::Link]
+        );
+        assert_eq!(
+            parsed.dom.children(body_id).map(|id| parsed.dom.tag(id)).collect::<Vec<_>>(),
+            vec![TagId::Div]
+        );
+
+        let frag = parse_html_fragment("<li class='done'>Buy milk</li><li>Walk dog</li>");
+        assert_eq!(frag.dom.children(NodeId::ROOT).count(), 2);
     }
 }

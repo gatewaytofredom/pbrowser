@@ -28,12 +28,10 @@ pub struct HtmlAudit {
 /// HTML tags that `TagId` recognizes in the parser but `pbrowser` does not yet render natively.
 fn unimplemented_media_or_widget_tag(tag: TagId) -> Option<&'static str> {
     match tag {
-        TagId::Svg => Some("html:tag:<svg>"),
         TagId::Canvas => Some("html:tag:<canvas>"),
         TagId::Video => Some("html:tag:<video>"),
         TagId::Audio => Some("html:tag:<audio>"),
         TagId::Iframe => Some("html:tag:<iframe>"),
-        TagId::Picture => Some("html:tag:<picture>"),
         TagId::Details => Some("html:tag:<details>"),
         TagId::Dialog => Some("html:tag:<dialog>"),
         TagId::Progress => Some("html:tag:<progress>"),
@@ -47,26 +45,18 @@ fn unimplemented_media_or_widget_tag(tag: TagId) -> Option<&'static str> {
 /// Notable HTML attributes that impact layout, media, or interactivity when unhandled.
 fn classify_unhandled_attr(attr_name: &str) -> Option<&'static str> {
     match attr_name {
-        "srcset" => Some("html:attr:srcset"),
-        "sizes" => Some("html:attr:sizes"),
-        "hidden" => Some("html:attr:hidden"),
         "loading" => Some("html:attr:loading"),
         "contenteditable" => Some("html:attr:contenteditable"),
-        "placeholder" => Some("html:attr:placeholder"),
         "required" => Some("html:attr:required"),
-        "disabled" => Some("html:attr:disabled"),
-        "checked" => Some("html:attr:checked"),
         "tabindex" => Some("html:attr:tabindex"),
         "role" => Some("html:attr:role"),
         "dir" => Some("html:attr:dir"),
         "download" => Some("html:attr:download"),
         "target" => Some("html:attr:target"),
-        "defer" => Some("html:attr:script-defer"),
         "async" => Some("html:attr:script-async"),
         "integrity" => Some("html:attr:integrity"),
         "crossorigin" => Some("html:attr:crossorigin"),
         _ if attr_name.starts_with("aria-") => Some("html:attr:aria-*"),
-        _ if attr_name.starts_with("data-") => Some("html:attr:data-*"),
         _ => None,
     }
 }
@@ -78,14 +68,16 @@ pub fn audit_html(dom: &DomArena) -> HtmlAudit {
         ..Default::default()
     };
 
-    // Track whether a node is inside a non-visible subtree (<head>, <script>, <style>, <noscript>, <template>).
-    // Because `DomArena` is flat pre-order DFS, we can just maintain the max `subtree_end` of active hidden ancestors.
+    // Track whether a node is inside a non-visible subtree (<head>, <script>, <style>, <noscript>, <template>)
+    // or inside an inline <svg> subtree (whose child tags are SVG geometry/filter elements, not unknown HTML tags).
     let mut hidden_until: u32 = 0;
+    let mut svg_until: u32 = 0;
 
     for i in 0..dom.len() {
         let id = NodeId(i as u32);
         let kind = dom.kind(id);
         let in_hidden = (i as u32) < hidden_until;
+        let in_svg = (i as u32) < svg_until;
 
         match kind {
             NodeKind::Element => {
@@ -100,8 +92,11 @@ pub fn audit_html(dom: &DomArena) -> HtmlAudit {
                 {
                     hidden_until = sub_end;
                 }
+                if tag == TagId::Svg && sub_end > svg_until {
+                    svg_until = sub_end;
+                }
 
-                if tag == TagId::Unknown {
+                if tag == TagId::Unknown && !in_svg {
                     let raw_name = dom.tag_name(id);
                     if !raw_name.is_empty() {
                         // Distinguish custom elements (`foo-bar`) from other unknown tags
@@ -112,8 +107,10 @@ pub fn audit_html(dom: &DomArena) -> HtmlAudit {
                         };
                         *out.feature_hits.entry(key).or_insert(0) += 1;
                     }
-                } else if let Some(feat) = unimplemented_media_or_widget_tag(tag) {
-                    *out.feature_hits.entry(feat.to_string()).or_insert(0) += 1;
+                } else if tag != TagId::Unknown {
+                    if let Some(feat) = unimplemented_media_or_widget_tag(tag) {
+                        *out.feature_hits.entry(feat.to_string()).or_insert(0) += 1;
+                    }
                 }
 
                 // Inspect attributes

@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="match" href="../expected/demo-hidden-checked-controls-ref.html">
+<style>
+  html, body { margin: 0; padding: 0; background-color: #ffffff; }
+  .panel { padding: 16px; background-color: #111622; width: 320px; }
+  .row { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+  .ok { width: 120px; height: 24px; background-color: #10b981; }
+  .bad { background-color: #ef4444; color: #ffffff; height: 40px; }
+</style>
+</head>
+<body>
+  <div class="panel">
+    <div hidden class="bad">HIDDEN ERROR</div>
+    <p hidden class="bad">SECOND HIDDEN ERROR</p>
+    <div class="row">
+      <input type="checkbox" checked>
+      <input type="checkbox">
+    </div>
+    <div class="ok"></div>
+  </div>
+</body>
+</html>
